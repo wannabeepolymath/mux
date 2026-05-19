@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
 use crate::protocol::client::ClientMessage;
+use crate::shutdown::ShutdownPhase;
 use crate::types::StreamId;
 
 use router::{BinaryRouter, ClientChannel, WriteWork};
@@ -26,6 +27,7 @@ pub async fn handle_client(
     config: Arc<Config>,
     metrics: Arc<Metrics>,
     client_addr: std::net::SocketAddr,
+    phase_rx: watch::Receiver<ShutdownPhase>,
 ) {
     metrics.active_connections.inc();
     let (ws_sink, mut ws_stream) = ws.split();
@@ -70,6 +72,16 @@ pub async fn handle_client(
                         text,
                         speaker_id,
                     } => {
+                        if matches!(*phase_rx.borrow(), ShutdownPhase::Draining) {
+                            let err_json = serde_json::json!({
+                                "type": "error",
+                                "stream_id": stream_id,
+                                "message": "server shutting down",
+                            });
+                            channel.push_text(err_json.to_string());
+                            continue;
+                        }
+
                         let current = active_count.load(Ordering::Relaxed);
                         if current >= config.max_streams_per_conn {
                             let err_json = serde_json::json!({

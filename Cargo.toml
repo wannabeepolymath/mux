@@ -17,6 +17,9 @@ axum = "0.8"
 prometheus = "0.13"
 clap = { version = "4", features = ["derive"] }
 
+[dev-dependencies]
+tower = "0.5"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

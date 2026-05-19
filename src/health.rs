@@ -10,10 +10,11 @@ use axum::routing::get;
 use prometheus::Encoder;
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::dispatch::DispatchEvent;
 use crate::metrics::Metrics;
+use crate::shutdown::ShutdownPhase;
 
 /// Snapshot of multiplexer health, returned to /health.
 #[derive(Debug, Serialize)]
@@ -40,6 +41,7 @@ pub struct BackendHealth {
 struct AppState {
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     metrics: Arc<Metrics>,
+    phase_rx: watch::Receiver<ShutdownPhase>,
 }
 
 /// Run the HTTP server for /health and /metrics.
@@ -47,10 +49,12 @@ pub async fn run_http_server(
     addr: SocketAddr,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     metrics: Arc<Metrics>,
+    phase_rx: watch::Receiver<ShutdownPhase>,
 ) {
     let state = AppState {
         dispatch_tx,
         metrics,
+        phase_rx,
     };
 
     let app = Router::new()
@@ -73,6 +77,14 @@ pub async fn run_http_server(
 }
 
 async fn health_handler(State(state): State<AppState>) -> Response {
+    if matches!(*state.phase_rx.borrow(), ShutdownPhase::Draining) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "draining" })),
+        )
+            .into_response();
+    }
+
     let (tx, rx) = oneshot::channel();
     if state
         .dispatch_tx
@@ -103,4 +115,41 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
         buffer,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shutdown::ShutdownPhase;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tokio::sync::watch;
+    use tower::ServiceExt;
+
+    fn build_router(phase: ShutdownPhase) -> Router {
+        let (_tx, rx) = watch::channel(phase);
+        let (dispatch_tx, _dispatch_rx) = mpsc::channel(8);
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let state = AppState {
+            dispatch_tx,
+            metrics,
+            phase_rx: rx,
+        };
+        Router::new()
+            .route("/health", get(health_handler))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn health_returns_503_during_draining() {
+        let app = build_router(ShutdownPhase::Draining);
+        let response = app
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("\"status\":\"draining\""));
+    }
 }
