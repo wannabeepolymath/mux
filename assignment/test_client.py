@@ -1127,7 +1127,7 @@ async def run_shutdown_test(ws_url: str) -> int:
             await asyncio.wait_for(websockets.connect(ws_url), timeout=2.0)
             print("FAIL: mux still accepting new connections after SIGTERM")
             return 1
-        except (ConnectionRefusedError, OSError, asyncio.TimeoutError):
+        except (ConnectionRefusedError, OSError, asyncio.TimeoutError, websockets.WebSocketException):
             pass  # expected
 
         # Try a new `start` on connection A — should get error.

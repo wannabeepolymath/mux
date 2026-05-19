@@ -19,7 +19,7 @@ cleanup() {
     done
     wait 2>/dev/null || true
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # Pick a working Python with websockets.
 pick_python() {
