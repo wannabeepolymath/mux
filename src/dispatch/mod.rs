@@ -51,6 +51,10 @@ pub enum DispatchEvent {
     /// active_close (i.e. every path except BackendHung — that one returns
     /// without draining because the server is asleep and won't FIN).
     DrainStarted { backend_id: BackendId },
+    /// Begin graceful shutdown: drain queue with error frames, set
+    /// shutting_down=true, and signal `done_tx` once the queue is empty AND
+    /// no backend is in Busy/Draining.
+    BeginShutdown { done_tx: oneshot::Sender<()> },
 }
 
 // ── Request types ───────────────────────────────────────────────────────
@@ -88,6 +92,8 @@ pub struct Dispatcher {
     next_backend_idx: usize,
     /// In-flight streams with their cancellation handles.
     in_flight: HashMap<StreamId, (oneshot::Sender<()>, ClientChannel)>,
+    shutting_down: bool,
+    drain_done_tx: Option<oneshot::Sender<()>>,
 }
 
 impl Dispatcher {
@@ -124,6 +130,8 @@ impl Dispatcher {
             active_streams: 0,
             next_backend_idx: 0,
             in_flight: HashMap::new(),
+            shutting_down: false,
+            drain_done_tx: None,
         }
     }
 
@@ -163,6 +171,9 @@ impl Dispatcher {
                 }
                 DispatchEvent::DrainStarted { backend_id } => {
                     self.handle_drain_started(backend_id);
+                }
+                DispatchEvent::BeginShutdown { done_tx } => {
+                    self.handle_begin_shutdown(done_tx);
                 }
             }
         }
@@ -559,6 +570,63 @@ impl Dispatcher {
         }
     }
 
+    /// Enter shutdown mode: flush pending queue with error frames and
+    /// remember `done_tx` so we can fire it when the drain condition is met.
+    /// If no streams are in flight when called, fires `done_tx` immediately.
+    fn handle_begin_shutdown(&mut self, done_tx: oneshot::Sender<()>) {
+        if self.shutting_down {
+            tracing::warn!("BeginShutdown received while already shutting down; ignoring");
+            return;
+        }
+        self.shutting_down = true;
+        self.drain_done_tx = Some(done_tx);
+
+        let mut flushed = 0u64;
+        // Use the existing remove_at(0) API; BoundedQueue has no pop_front.
+        while let Some(req) = self.queue.remove_at(0) {
+            req.active_count.fetch_sub(1, Ordering::Relaxed);
+            let err = ServerMessage::Error {
+                stream_id: req.stream_id.0.clone(),
+                message: "server shutting down".into(),
+            };
+            req.channel.push_terminal(&req.stream_id, err.to_json());
+            flushed += 1;
+        }
+        if flushed > 0 {
+            self.metrics
+                .requests_total
+                .with_label_values(&["error"])
+                .inc_by(flushed);
+        }
+        self.metrics.queue_depth.set(0);
+
+        tracing::info!(flushed, "begin shutdown: queue drained, awaiting in-flight");
+        self.maybe_signal_drain_complete();
+    }
+
+    /// Fire `drain_done_tx` if (a) we are shutting down, (b) the queue is
+    /// empty, and (c) no backend is in Busy or Draining. Idle Ready/Connecting/
+    /// Disconnected backends do NOT block — they will be dropped when main
+    /// drops the dispatcher sender.
+    fn maybe_signal_drain_complete(&mut self) {
+        if !self.shutting_down {
+            return;
+        }
+        if self.queue.len() != 0 {
+            return;
+        }
+        let any_in_use = self.backends.iter().any(|b| {
+            matches!(b.state, BackendState::Busy | BackendState::Draining)
+        });
+        if any_in_use {
+            return;
+        }
+        if let Some(tx) = self.drain_done_tx.take() {
+            tracing::info!("drain complete: signalling main");
+            let _ = tx.send(());
+        }
+    }
+
     fn handle_cancel(&mut self, stream_id: &StreamId) {
         // Try in-flight first: signal the forwarding task to abort.
         if let Some((cancel_tx, _channel)) = self.in_flight.remove(stream_id) {
@@ -848,6 +916,41 @@ mod drain_tests {
     }
 
     #[tokio::test]
+    async fn begin_shutdown_with_only_ready_backend_signals_done_immediately() {
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config, metrics);
+
+        // Backend in Ready (warm slot, idle) must not block done.
+        dispatcher.backends[0].state = BackendState::Ready;
+
+        let (done_tx, mut done_rx) = oneshot::channel();
+        dispatcher.handle_begin_shutdown(done_tx);
+
+        assert!(
+            done_rx.try_recv().is_ok(),
+            "idle Ready backend must not block drain completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_shutdown_with_busy_backend_does_not_signal_done() {
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config, metrics);
+
+        dispatcher.backends[0].state = BackendState::Busy;
+
+        let (done_tx, mut done_rx) = oneshot::channel();
+        dispatcher.handle_begin_shutdown(done_tx);
+
+        assert!(
+            done_rx.try_recv().is_err(),
+            "Busy backend must hold drain open"
+        );
+    }
+
+    #[tokio::test]
     async fn drain_started_transitions_busy_to_draining_and_sets_metric() {
         let config = test_config();
         let metrics = Arc::new(Metrics::new().unwrap());
@@ -886,6 +989,62 @@ mod drain_tests {
 
         // State unchanged: defensive guard ignored the event.
         assert_eq!(dispatcher.backends[0].state, BackendState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn begin_shutdown_drains_queue_with_error_frames() {
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config.clone(), metrics.clone());
+
+        use crate::client::router::{BinaryRouter, ClientChannel, WriteWork};
+        use std::sync::atomic::AtomicUsize;
+
+        let router = BinaryRouter::new(4096);
+        let channel = ClientChannel::new(router.clone(), metrics.clone());
+        let active_count = Arc::new(AtomicUsize::new(2));
+
+        for sid in ["s1", "s2"] {
+            let req = PendingRequest {
+                stream_id: StreamId::from(sid),
+                text: "hi".into(),
+                speaker_id: 0,
+                channel: channel.clone(),
+                retries_remaining: 0,
+                created_at: std::time::Instant::now(),
+                active_count: active_count.clone(),
+                tried_backends: Vec::new(),
+            };
+            dispatcher.queue.push_back(req).ok().expect("queue not full");
+        }
+
+        let (done_tx, mut done_rx) = oneshot::channel();
+        dispatcher.handle_begin_shutdown(done_tx);
+
+        // Queue must be empty and active_count decremented twice.
+        assert_eq!(dispatcher.queue.len(), 0);
+        assert_eq!(active_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Each request got exactly one error terminal frame on its stream.
+        let mut terminals: Vec<String> = Vec::new();
+        while let Some(work) = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            router.next_work(),
+        )
+        .await
+        .ok()
+        .flatten()
+        {
+            if let WriteWork::Terminal(t) = work {
+                terminals.push(t);
+            }
+        }
+        assert_eq!(terminals.len(), 2);
+        assert!(terminals.iter().all(|t| t.contains("\"type\":\"error\"")));
+        assert!(terminals.iter().all(|t| t.contains("server shutting down")));
+
+        // done_tx fired immediately because no in-flight streams.
+        assert!(done_rx.try_recv().is_ok());
     }
 
     #[tokio::test]
