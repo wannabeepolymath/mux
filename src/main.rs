@@ -11,12 +11,16 @@ mod shutdown;
 mod types;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use config::{CliArgs, Config};
 use dispatch::Dispatcher;
 use metrics::Metrics;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use shutdown::{run_shutdown, wait_for_signal, ShutdownPhase};
 
 #[tokio::main]
 async fn main() {
@@ -72,16 +76,41 @@ async fn main() {
         }
     };
 
+    let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+
     let dispatcher = Dispatcher::new(config.clone(), metrics.clone());
     let dispatch_tx = dispatcher.sender();
 
-    tokio::spawn(dispatcher.run());
+    let dispatcher_handle = tokio::spawn(dispatcher.run());
 
-    tokio::spawn(health::run_http_server(
+    let health_handle = tokio::spawn(health::run_http_server(
         config.metrics_addr,
         dispatch_tx.clone(),
         metrics.clone(),
+        phase_rx.clone(),
     ));
 
-    server::run_server(listener, dispatch_tx, config, metrics).await;
+    let server_handle = tokio::spawn(server::run_server(
+        listener,
+        dispatch_tx.clone(),
+        config.clone(),
+        metrics.clone(),
+        phase_rx.clone(),
+    ));
+
+    wait_for_signal().await;
+    tracing::info!("shutdown signal received; starting graceful drain");
+
+    run_shutdown(phase_tx, dispatch_tx.clone(), config.shutdown_timeout).await;
+
+    drop(dispatch_tx);
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = dispatcher_handle.await;
+    })
+    .await;
+    server_handle.abort();
+    health_handle.abort();
+
+    tracing::info!("multiplexer exited cleanly");
 }
