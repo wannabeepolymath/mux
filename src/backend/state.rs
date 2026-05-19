@@ -14,13 +14,12 @@ pub enum BackendState {
     Busy,
     /// Forwarding task is draining the close handshake (passive-close window).
     ///
-    /// Currently never assigned — the drain happens inside the spawned forwarding
-    /// task (see `forward::drain_close`), and ownership has already moved out of
-    /// the dispatcher by then. Surfacing this state via `/health` would require a
-    /// dedicated `DrainStarted`/`DrainEnded` event, which the spec acknowledged
-    /// (§3.2) but the plan did not operationalize. Variant kept so the state name
-    /// remains in the enum vocabulary if observability is added later.
-    #[allow(dead_code)]
+    /// Set when the forward task fires `DispatchEvent::DrainStarted` immediately
+    /// before `drain_close` / `active_close`. Cleared (→ `Disconnected`) when
+    /// the matching `StreamCompleted` arrives. The drain itself runs inside the
+    /// spawned forward task — see `forward::drain_close`. The hang path
+    /// (`BackendHung`) does not drain and so skips this state, transitioning
+    /// Busy → Disconnected directly.
     Draining,
     /// No connection, no in-flight connect. Transient — should immediately
     /// be followed by spawning a connect task (unless circuit is open).

@@ -44,6 +44,13 @@ pub enum DispatchEvent {
         backend_id: BackendId,
         error: String,
     },
+    /// Forward task entered the post-terminal WS drain window.
+    /// Dispatcher flips state Busy → Draining; the drain itself runs in the
+    /// forward task and the eventual StreamCompleted will transition Draining
+    /// → Disconnected. Fired for every terminal path that calls drain_close /
+    /// active_close (i.e. every path except BackendHung — that one returns
+    /// without draining because the server is asleep and won't FIN).
+    DrainStarted { backend_id: BackendId },
 }
 
 // ── Request types ───────────────────────────────────────────────────────
@@ -154,6 +161,9 @@ impl Dispatcher {
                 DispatchEvent::ConnectionFailed { backend_id, error } => {
                     self.handle_connection_failed(backend_id, error);
                 }
+                DispatchEvent::DrainStarted { backend_id } => {
+                    self.handle_drain_started(backend_id);
+                }
             }
         }
     }
@@ -204,6 +214,15 @@ impl Dispatcher {
         // Stream is no longer in-flight (either succeeded, failed, or cancelled).
         // Remove the cancel handle now to free resources.
         self.in_flight.remove(&result.stream_id);
+
+        debug_assert!(
+            matches!(
+                self.backends[backend_idx].state,
+                BackendState::Busy | BackendState::Draining,
+            ),
+            "StreamCompleted from backend in unexpected state {:?}",
+            self.backends[backend_idx].state,
+        );
 
         match &result.outcome {
             ForwardOutcome::Success {
@@ -520,6 +539,26 @@ impl Dispatcher {
         }
     }
 
+    /// Reflect the forward task's entry into the post-terminal drain window in
+    /// `BackendConn.state`. Defensive: only flip Busy → Draining. Per-sender
+    /// FIFO on the mpsc means DrainStarted always precedes its matching
+    /// StreamCompleted, so in steady state the backend is always Busy here.
+    fn handle_drain_started(&mut self, backend_id: BackendId) {
+        let backend = &mut self.backends[backend_id.0];
+        if matches!(backend.state, BackendState::Busy) {
+            backend.state = BackendState::Draining;
+            self.metrics
+                .set_backend_state(&backend.addr.to_string(), backend.state.name());
+            tracing::trace!(backend = %backend_id, "entered drain window");
+        } else {
+            tracing::debug!(
+                backend = %backend_id,
+                state = %backend.state,
+                "DrainStarted for backend not in Busy; ignoring"
+            );
+        }
+    }
+
     fn handle_cancel(&mut self, stream_id: &StreamId) {
         // Try in-flight first: signal the forwarding task to abort.
         if let Some(cancel_tx) = self.in_flight.remove(stream_id) {
@@ -600,7 +639,8 @@ impl Dispatcher {
         self.active_streams += 1;
         self.metrics.active_streams.set(self.active_streams as i64);
 
-        let dispatch_tx = self.dispatch_tx.clone();
+        let dispatch_tx_for_forward = self.dispatch_tx.clone();
+        let dispatch_tx_for_completion = self.dispatch_tx.clone();
         let hang_timeout = self.config.hang_timeout;
         let drain_timeout = self.config.drain_timeout;
         let metrics = self.metrics.clone();
@@ -623,9 +663,10 @@ impl Dispatcher {
                 drain_timeout,
                 cancel_rx,
                 metrics,
+                dispatch_tx_for_forward,
             )
             .await;
-            let _ = dispatch_tx
+            let _ = dispatch_tx_for_completion
                 .send(DispatchEvent::StreamCompleted(result))
                 .await;
         });
@@ -779,4 +820,112 @@ impl Dispatcher {
 
 fn round_2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    fn test_config() -> Arc<Config> {
+        Arc::new(Config {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            metrics_addr: "127.0.0.1:0".parse().unwrap(),
+            backend_addrs: vec!["127.0.0.1:9100".parse::<SocketAddr>().unwrap()],
+            hang_timeout: Duration::from_secs(5),
+            circuit_threshold: 3,
+            circuit_cooldown: Duration::from_secs(1),
+            max_queue_depth: 64,
+            max_streams_per_conn: 4,
+            max_retries: 3,
+            drain_timeout: Duration::from_millis(100),
+            connect_timeout: Duration::from_secs(3),
+            client_buffer_bytes: 262144,
+        })
+    }
+
+    #[tokio::test]
+    async fn drain_started_transitions_busy_to_draining_and_sets_metric() {
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config, metrics.clone());
+
+        // Force backend 0 into Busy as if a forward task were running.
+        dispatcher.backends[0].state = BackendState::Busy;
+
+        dispatcher.handle_drain_started(BackendId(0));
+
+        assert_eq!(dispatcher.backends[0].state, BackendState::Draining);
+        let addr = dispatcher.backends[0].addr.to_string();
+        let g = metrics
+            .backend_state
+            .get_metric_with_label_values(&[&addr, "draining"])
+            .unwrap();
+        assert_eq!(g.get(), 1, "draining gauge should be 1");
+        let g_busy = metrics
+            .backend_state
+            .get_metric_with_label_values(&[&addr, "busy"])
+            .unwrap();
+        assert_eq!(g_busy.get(), 0, "busy gauge should be 0 after transition");
+    }
+
+    #[tokio::test]
+    async fn drain_started_is_noop_when_not_busy() {
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config, metrics);
+
+        // Initial state is Disconnected (set in BackendConn::new).
+        let initial = dispatcher.backends[0].state;
+        assert_eq!(initial, BackendState::Disconnected);
+
+        dispatcher.handle_drain_started(BackendId(0));
+
+        // State unchanged: defensive guard ignored the event.
+        assert_eq!(dispatcher.backends[0].state, BackendState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn stream_completed_after_draining_returns_to_disconnected() {
+        // Smoke test: drain → completion path that the integration-time loop
+        // takes. Synthetic, no real backend; verifies the transition chain
+        // Busy → Draining → Disconnected works through the public handlers.
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config.clone(), metrics);
+
+        dispatcher.backends[0].state = BackendState::Busy;
+        dispatcher.active_streams = 1;
+        dispatcher.handle_drain_started(BackendId(0));
+        assert_eq!(dispatcher.backends[0].state, BackendState::Draining);
+
+        // Synthesise a Cancelled outcome so we don't penalise the (fake) backend
+        // and don't go through the retry path.
+        use crate::client::router::{BinaryRouter, ClientChannel};
+        use crate::forward::{ForwardOutcome, ForwardResult};
+        use std::sync::atomic::AtomicUsize;
+
+        let router = BinaryRouter::new(1024);
+        let channel = ClientChannel::new(router, dispatcher.metrics.clone());
+        let result = ForwardResult {
+            backend_id: BackendId(0),
+            stream_id: StreamId::from("s1"),
+            outcome: ForwardOutcome::Cancelled,
+            channel,
+            text: "hello".into(),
+            speaker_id: 0,
+            retries_remaining: 0,
+            created_at: std::time::Instant::now(),
+            active_count: Arc::new(AtomicUsize::new(1)),
+            tried_backends: Vec::new(),
+        };
+        dispatcher.handle_stream_completed(result);
+
+        // After completion, state is Disconnected (and reconnect would be
+        // spawned in a real run; in this isolated test the spawned task is
+        // harmless because no one will respond to it).
+        // The invariant we care about: not still Draining.
+        assert_ne!(dispatcher.backends[0].state, BackendState::Draining);
+    }
 }

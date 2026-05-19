@@ -3,12 +3,12 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::backend::BackendWs;
 use crate::client::router::ClientChannel;
-use crate::dispatch::PendingRequest;
+use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
 use crate::protocol::backend::BackendMessage;
 use crate::protocol::frame::encode_binary_frame;
@@ -49,6 +49,9 @@ pub struct ForwardResult {
 ///
 /// `cancel_rx` lets the dispatcher abort an in-flight stream on client request.
 /// `drain_timeout` bounds the post-terminal read-to-EOF window.
+/// `dispatch_tx` is used to fire `DispatchEvent::DrainStarted` immediately
+/// before each drain so the dispatcher can flip backend state Busy → Draining.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_forwarding(
     backend_id: BackendId,
     mut ws: BackendWs,
@@ -57,6 +60,7 @@ pub async fn run_forwarding(
     drain_timeout: Duration,
     cancel_rx: oneshot::Receiver<()>,
     metrics: Arc<Metrics>,
+    dispatch_tx: mpsc::Sender<DispatchEvent>,
 ) -> ForwardResult {
     let stream_id = request.stream_id.clone();
 
@@ -70,6 +74,8 @@ pub async fn run_forwarding(
         drain_timeout,
         cancel_rx,
         &metrics,
+        backend_id,
+        &dispatch_tx,
     )
     .await;
 
@@ -103,11 +109,14 @@ async fn do_forward(
     drain_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
     metrics: &Arc<Metrics>,
+    backend_id: BackendId,
+    dispatch_tx: &mpsc::Sender<DispatchEvent>,
 ) -> ForwardOutcome {
     // Liveness check: if the warm slot already has buffered data (pre-start
     // error from REFUSE chaos, server crashed during the gap, etc.), handle it
     // before sending start.
     if let Some(early) = check_warm_slot_liveness(ws).await {
+        notify_drain_started(dispatch_tx, backend_id).await;
         drain_close(ws, drain_timeout).await;
         return early;
     }
@@ -122,6 +131,7 @@ async fn do_forward(
         .await
     {
         tracing::warn!(stream = %stream_id, "send start failed: {e}");
+        notify_drain_started(dispatch_tx, backend_id).await;
         drain_close(ws, drain_timeout).await;
         return ForwardOutcome::BackendCrashed;
     }
@@ -136,6 +146,7 @@ async fn do_forward(
                 tracing::debug!(stream = %stream_id, "stream cancelled");
                 // Best-effort: try to send WS Close, then short drain. Backend
                 // doesn't support cancel, so we'll likely end as active closer.
+                notify_drain_started(dispatch_tx, backend_id).await;
                 active_close(ws, drain_timeout).await;
                 return ForwardOutcome::Cancelled;
             }
@@ -143,17 +154,21 @@ async fn do_forward(
                 match read {
                     Err(_elapsed) => {
                         tracing::warn!(stream = %stream_id, "hung — no data in {hang_timeout:?}");
-                        // No drain — server is sleeping and won't FIN.
+                        // No drain — server is sleeping and won't FIN. Skip
+                        // notify_drain_started: there is nothing to drain, so
+                        // the slot transitions Busy → Disconnected directly.
                         return ForwardOutcome::BackendHung;
                     }
                     Ok(None) => {
                         tracing::warn!(stream = %stream_id, "connection closed without done");
                         // Peer already closed; drain is a no-op but cheap.
+                        notify_drain_started(dispatch_tx, backend_id).await;
                         drain_close(ws, drain_timeout).await;
                         return ForwardOutcome::BackendCrashed;
                     }
                     Ok(Some(Err(e))) => {
                         tracing::warn!(stream = %stream_id, "ws error: {e}");
+                        notify_drain_started(dispatch_tx, backend_id).await;
                         drain_close(ws, drain_timeout).await;
                         return ForwardOutcome::BackendCrashed;
                     }
@@ -164,11 +179,13 @@ async fn do_forward(
                             }
                             // Cancel check first — non-blocking, no yield.
                             if cancel_rx.try_recv().is_ok() {
+                                notify_drain_started(dispatch_tx, backend_id).await;
                                 active_close(ws, drain_timeout).await;
                                 return ForwardOutcome::Cancelled;
                             }
                             // Client-gone check.
                             if channel.is_closed() {
+                                notify_drain_started(dispatch_tx, backend_id).await;
                                 active_close(ws, drain_timeout).await;
                                 return ForwardOutcome::ClientGone;
                             }
@@ -188,6 +205,7 @@ async fn do_forward(
                                     let ttfc = first_chunk_time
                                         .map(|t| t.duration_since(request_start))
                                         .unwrap_or_default();
+                                    notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
                                     return ForwardOutcome::Success {
                                         ttfc,
@@ -195,6 +213,7 @@ async fn do_forward(
                                     };
                                 }
                                 BackendMessage::Error { message } => {
+                                    notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
                                     if message.to_lowercase().contains("busy") {
                                         return ForwardOutcome::BackendBusy;
@@ -202,12 +221,14 @@ async fn do_forward(
                                     return ForwardOutcome::BackendError(message);
                                 }
                                 BackendMessage::Unknown(raw) => {
+                                    notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
                                     return ForwardOutcome::MalformedResponse(raw);
                                 }
                             }
                         }
                         Message::Close(_) => {
+                            notify_drain_started(dispatch_tx, backend_id).await;
                             drain_close(ws, drain_timeout).await;
                             return ForwardOutcome::BackendCrashed;
                         }
@@ -273,4 +294,22 @@ async fn drain_close(ws: &mut BackendWs, deadline: Duration) {
         while ws.next().await.is_some() {}
     })
     .await;
+}
+
+/// Notify the dispatcher we're entering the post-terminal drain window so it
+/// can flip backend state Busy → Draining. Use `send().await` (not `try_send`)
+/// — back-pressuring the forward task briefly is preferable to letting the
+/// gauge lie. The dispatcher channel is capped at 256; this send is at most
+/// one per terminal outcome.
+///
+/// Call once per terminal path BEFORE `drain_close` / `active_close`. Do not
+/// embed in `drain_close` itself — `active_close` calls `drain_close` and
+/// double-firing would be a bug.
+async fn notify_drain_started(
+    dispatch_tx: &mpsc::Sender<DispatchEvent>,
+    backend_id: BackendId,
+) {
+    let _ = dispatch_tx
+        .send(DispatchEvent::DrainStarted { backend_id })
+        .await;
 }
