@@ -185,6 +185,20 @@ impl Dispatcher {
     }
 
     fn handle_new_request(&mut self, req: PendingRequest) {
+        if self.shutting_down {
+            req.active_count.fetch_sub(1, Ordering::Relaxed);
+            self.metrics
+                .requests_total
+                .with_label_values(&["error"])
+                .inc();
+            let err = ServerMessage::Error {
+                stream_id: req.stream_id.0.clone(),
+                message: "server shutting down".into(),
+            };
+            req.channel.push_terminal(&req.stream_id, err.to_json());
+            return;
+        }
+
         if req.text.is_empty() {
             req.active_count.fetch_sub(1, Ordering::Relaxed);
             let err = ServerMessage::Error {
@@ -1161,6 +1175,59 @@ mod drain_tests {
 
         // Counter incremented by 2.
         assert_eq!(metrics.shutdown_force_cancelled_total.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn new_request_during_shutdown_is_rejected_with_error() {
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config, metrics.clone());
+
+        use crate::client::router::{BinaryRouter, ClientChannel, WriteWork};
+        use std::sync::atomic::AtomicUsize;
+
+        // Put the dispatcher in shutdown mode (no in-flight, no queue).
+        let (done_tx, _done_rx) = oneshot::channel();
+        dispatcher.handle_begin_shutdown(done_tx);
+
+        let router = BinaryRouter::new(4096);
+        let channel = ClientChannel::new(router.clone(), metrics.clone());
+        let active_count = Arc::new(AtomicUsize::new(1));
+
+        let req = PendingRequest {
+            stream_id: StreamId::from("late"),
+            text: "still trying".into(),
+            speaker_id: 0,
+            channel,
+            retries_remaining: 0,
+            created_at: std::time::Instant::now(),
+            active_count: active_count.clone(),
+            tried_backends: Vec::new(),
+        };
+        dispatcher.handle_new_request(req);
+
+        // Active count decremented.
+        assert_eq!(active_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Queue still empty (request was not enqueued).
+        assert_eq!(dispatcher.queue.len(), 0);
+
+        // Client got exactly one error terminal frame.
+        let mut terminals = Vec::new();
+        while let Some(work) = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            router.next_work(),
+        )
+        .await
+        .ok()
+        .flatten()
+        {
+            if let WriteWork::Terminal(t) = work {
+                terminals.push(t);
+            }
+        }
+        assert_eq!(terminals.len(), 1);
+        assert!(terminals[0].contains("server shutting down"));
     }
 
     #[tokio::test]
