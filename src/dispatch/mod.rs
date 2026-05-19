@@ -55,6 +55,10 @@ pub enum DispatchEvent {
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
     /// no backend is in Busy/Draining.
     BeginShutdown { done_tx: oneshot::Sender<()> },
+    /// Force-cancel every in-flight stream and push a "deadline exceeded"
+    /// error frame to each client channel. Fired by main when the shutdown
+    /// timer expires before the dispatcher signals drain-complete.
+    ForceCancelAll,
 }
 
 // ── Request types ───────────────────────────────────────────────────────
@@ -175,6 +179,7 @@ impl Dispatcher {
                 DispatchEvent::BeginShutdown { done_tx } => {
                     self.handle_begin_shutdown(done_tx);
                 }
+                DispatchEvent::ForceCancelAll => self.handle_force_cancel_all(),
             }
         }
     }
@@ -625,6 +630,23 @@ impl Dispatcher {
         if let Some(tx) = self.drain_done_tx.take() {
             tracing::info!("drain complete: signalling main");
             let _ = tx.send(());
+        }
+    }
+
+    fn handle_force_cancel_all(&mut self) {
+        let drained: Vec<_> = self.in_flight.drain().collect();
+        let count = drained.len() as u64;
+        for (stream_id, (cancel_tx, channel)) in drained {
+            let err = ServerMessage::Error {
+                stream_id: stream_id.0.clone(),
+                message: "server shutting down: deadline exceeded".into(),
+            };
+            channel.push_terminal(&stream_id, err.to_json());
+            let _ = cancel_tx.send(());
+        }
+        if count > 0 {
+            self.metrics.shutdown_force_cancelled_total.inc_by(count);
+            tracing::warn!(count, "shutdown deadline expired; force-cancelled in-flight streams");
         }
     }
 
@@ -1089,6 +1111,56 @@ mod drain_tests {
         // harmless because no one will respond to it).
         // The invariant we care about: not still Draining.
         assert_ne!(dispatcher.backends[0].state, BackendState::Draining);
+    }
+
+    #[tokio::test]
+    async fn force_cancel_all_pushes_error_and_signals_cancel() {
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config, metrics.clone());
+
+        use crate::client::router::{BinaryRouter, ClientChannel, WriteWork};
+
+        let router = BinaryRouter::new(4096);
+        let channel = ClientChannel::new(router.clone(), metrics.clone());
+
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        dispatcher
+            .in_flight
+            .insert(StreamId::from("s1"), (tx1, channel.clone()));
+        dispatcher
+            .in_flight
+            .insert(StreamId::from("s2"), (tx2, channel.clone()));
+
+        dispatcher.handle_force_cancel_all();
+
+        // Both cancel oneshots fired.
+        assert!(rx1.try_recv().is_ok());
+        assert!(rx2.try_recv().is_ok());
+
+        // in_flight is drained.
+        assert!(dispatcher.in_flight.is_empty());
+
+        // Each stream got one error terminal frame mentioning the deadline.
+        let mut terminals = Vec::new();
+        while let Some(work) = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            router.next_work(),
+        )
+        .await
+        .ok()
+        .flatten()
+        {
+            if let WriteWork::Terminal(t) = work {
+                terminals.push(t);
+            }
+        }
+        assert_eq!(terminals.len(), 2);
+        assert!(terminals.iter().all(|t| t.contains("deadline exceeded")));
+
+        // Counter incremented by 2.
+        assert_eq!(metrics.shutdown_force_cancelled_total.get(), 2);
     }
 
     #[tokio::test]
