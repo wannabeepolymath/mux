@@ -460,6 +460,7 @@ impl Dispatcher {
         }
 
         self.try_dispatch();
+        self.maybe_signal_drain_complete();
     }
 
     fn handle_connection_established(
@@ -1088,5 +1089,56 @@ mod drain_tests {
         // harmless because no one will respond to it).
         // The invariant we care about: not still Draining.
         assert_ne!(dispatcher.backends[0].state, BackendState::Draining);
+    }
+
+    #[tokio::test]
+    async fn stream_completion_during_shutdown_signals_done() {
+        // Through-path: BeginShutdown arrives while a backend is Busy,
+        // then the StreamCompleted callback flips the backend out of Busy.
+        // maybe_signal_drain_complete must fire done_tx via that path.
+        let config = test_config();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut dispatcher = Dispatcher::new(config.clone(), metrics.clone());
+
+        dispatcher.backends[0].state = BackendState::Busy;
+        dispatcher.active_streams = 1;
+
+        let (done_tx, mut done_rx) = oneshot::channel();
+        dispatcher.handle_begin_shutdown(done_tx);
+
+        // Busy backend should hold drain open.
+        assert!(
+            done_rx.try_recv().is_err(),
+            "done must not fire while a backend is Busy"
+        );
+
+        // Synthesise a Cancelled outcome to flip the backend out of Busy
+        // without going through retry/penalty paths.
+        use crate::client::router::{BinaryRouter, ClientChannel};
+        use crate::forward::{ForwardOutcome, ForwardResult};
+        use std::sync::atomic::AtomicUsize;
+
+        let router = BinaryRouter::new(1024);
+        let channel = ClientChannel::new(router, dispatcher.metrics.clone());
+        let result = ForwardResult {
+            backend_id: BackendId(0),
+            stream_id: StreamId::from("s1"),
+            outcome: ForwardOutcome::Cancelled,
+            channel,
+            text: "hello".into(),
+            speaker_id: 0,
+            retries_remaining: 0,
+            created_at: std::time::Instant::now(),
+            active_count: Arc::new(AtomicUsize::new(1)),
+            tried_backends: Vec::new(),
+        };
+        dispatcher.handle_stream_completed(result);
+
+        // Backend is no longer Busy/Draining, queue empty, shutting_down=true:
+        // maybe_signal_drain_complete should have fired.
+        assert!(
+            done_rx.try_recv().is_ok(),
+            "done must fire after the last in-flight stream completes during shutdown"
+        );
     }
 }
