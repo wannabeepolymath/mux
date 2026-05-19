@@ -87,7 +87,7 @@ pub struct Dispatcher {
     active_streams: usize,
     next_backend_idx: usize,
     /// In-flight streams with their cancellation handles.
-    in_flight: HashMap<StreamId, oneshot::Sender<()>>,
+    in_flight: HashMap<StreamId, (oneshot::Sender<()>, ClientChannel)>,
 }
 
 impl Dispatcher {
@@ -561,7 +561,7 @@ impl Dispatcher {
 
     fn handle_cancel(&mut self, stream_id: &StreamId) {
         // Try in-flight first: signal the forwarding task to abort.
-        if let Some(cancel_tx) = self.in_flight.remove(stream_id) {
+        if let Some((cancel_tx, _channel)) = self.in_flight.remove(stream_id) {
             let _ = cancel_tx.send(());
             tracing::debug!(stream = %stream_id, "cancelling in-flight stream");
             return;
@@ -646,7 +646,8 @@ impl Dispatcher {
         let metrics = self.metrics.clone();
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.in_flight.insert(req.stream_id.clone(), cancel_tx);
+        self.in_flight
+            .insert(req.stream_id.clone(), (cancel_tx, req.channel.clone()));
 
         tracing::debug!(
             stream = %req.stream_id,
