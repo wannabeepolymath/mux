@@ -7,6 +7,7 @@ mod health;
 mod metrics;
 mod protocol;
 mod server;
+mod shutdown;
 mod types;
 
 use std::sync::Arc;

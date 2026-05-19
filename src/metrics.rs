@@ -33,6 +33,10 @@ pub struct Metrics {
     /// Lifetime count of audio chunks dropped due to per-stream backpressure
     /// (slow consumer + buffer at cap).
     pub backpressure_drops_total: IntCounter,
+
+    /// Lifetime count of in-flight streams force-cancelled because the
+    /// graceful-shutdown deadline expired. Should normally be 0.
+    pub shutdown_force_cancelled_total: IntCounter,
 }
 
 /// All states a backend can be in. The metrics endpoint emits a gauge for each
@@ -105,6 +109,12 @@ impl Metrics {
         ))?;
         registry.register(Box::new(backpressure_drops_total.clone()))?;
 
+        let shutdown_force_cancelled_total = IntCounter::with_opts(Opts::new(
+            "mux_shutdown_force_cancelled_total",
+            "In-flight streams force-cancelled by graceful-shutdown deadline",
+        ))?;
+        registry.register(Box::new(shutdown_force_cancelled_total.clone()))?;
+
         Ok(Self {
             registry,
             requests_total,
@@ -115,6 +125,7 @@ impl Metrics {
             backend_state,
             active_connections,
             backpressure_drops_total,
+            shutdown_force_cancelled_total,
         })
     }
 

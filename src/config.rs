@@ -54,6 +54,11 @@ pub struct CliArgs {
     /// Per-stream client-egress buffer size in bytes (drop-oldest at cap).
     #[arg(long, default_value = "262144")]
     pub client_buffer_bytes: usize,
+
+    /// Maximum time to wait for in-flight streams during graceful shutdown.
+    /// After this, in-flight streams are force-cancelled and the process exits.
+    #[arg(long, default_value = "30")]
+    pub shutdown_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +75,7 @@ pub struct Config {
     pub drain_timeout: Duration,
     pub connect_timeout: Duration,
     pub client_buffer_bytes: usize,
+    pub shutdown_timeout: Duration,
 }
 
 impl Config {
@@ -96,6 +102,7 @@ impl Config {
             drain_timeout: Duration::from_millis(args.drain_timeout_ms),
             connect_timeout: Duration::from_secs(args.connect_timeout_secs),
             client_buffer_bytes: args.client_buffer_bytes,
+            shutdown_timeout: Duration::from_secs(args.shutdown_timeout_secs),
         })
     }
 }

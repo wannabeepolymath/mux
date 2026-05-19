@@ -842,6 +842,7 @@ mod drain_tests {
             drain_timeout: Duration::from_millis(100),
             connect_timeout: Duration::from_secs(3),
             client_buffer_bytes: 262144,
+            shutdown_timeout: Duration::from_secs(5),
         })
     }
 
