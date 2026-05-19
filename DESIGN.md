@@ -337,16 +337,25 @@ prometheus metrics).
    prohibits) or shortening the slow-chaos cycle, neither of which is in the
    multiplexer's hands. Worth re-measuring on the current `main`.
 
-2. **`Draining` state unused.** See §3.1.
+2. **`Draining` state.** Wired in commit 50d6588 — the forward task fires
+   `DispatchEvent::DrainStarted` immediately before `drain_close` /
+   `active_close`, and the dispatcher flips `Busy → Draining` until the
+   matching `StreamCompleted` arrives. Graceful shutdown's drain-complete
+   condition (§3.1) treats `Busy | Draining` as "still in use" so the
+   process doesn't exit while a forward task is mid-passive-close.
 
 3. **No backend `/health` probe in half-open.** See §3.2. The WS handshake is
    the probe.
 
-4. **No graceful shutdown.** `main.rs` exits on `Ctrl-C` immediately. In-flight
-   streams are aborted (their forward tasks are killed when the runtime tears
-   down) but the dispatcher doesn't drain. Adding `tokio::signal::ctrl_c()` to
-   the main `select!` with a quiesce path is straightforward and is a logical
-   next step.
+4. **Graceful shutdown.** SIGINT/SIGTERM trigger a bounded drain
+   (`--shutdown-timeout-secs`, default 30s). The accept loop closes
+   immediately and the listener is dropped (freeing the port). Queued
+   requests are flushed with `error` frames; in-flight streams finish or
+   are force-cancelled at the deadline (with a 500ms client-writer grace
+   window so error frames flush). `/health` returns 503 with
+   `{"status":"draining"}` during the drain so an upstream LB can pull the
+   instance from rotation. See
+   `docs/superpowers/specs/2026-05-19-graceful-shutdown-design.md`.
 
 5. **Default circuit cooldown.** `config.rs` defaults to **1s**, the spec
    says **30s**. Operationally a 1s cooldown is friendlier under transient
