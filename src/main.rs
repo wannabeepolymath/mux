@@ -11,7 +11,6 @@ mod shutdown;
 mod types;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use clap::Parser;
 use config::{CliArgs, Config};
@@ -103,12 +102,15 @@ async fn main() {
 
     run_shutdown(phase_tx, dispatch_tx.clone(), config.shutdown_timeout).await;
 
+    // Drain is complete (happy path) or force-cancelled with the 500ms
+    // writer-flush grace already taken inside run_shutdown (deadline path).
+    // The Dispatcher holds its own self.dispatch_tx (used to enqueue events
+    // to itself, e.g. from connect tasks), so dropping our external senders
+    // does NOT cause recv() to return None — the actor loop would hang and
+    // only be torn down when the runtime exits. Abort the dispatcher handle
+    // directly; at this point there is no useful work it can still do.
     drop(dispatch_tx);
-
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        let _ = dispatcher_handle.await;
-    })
-    .await;
+    dispatcher_handle.abort();
     server_handle.abort();
     health_handle.abort();
 
