@@ -49,8 +49,16 @@ echo ">> Using Python: $PY"
 # Ensure websockets is available.
 if ! "$PY" -c "import websockets" 2>/dev/null; then
     echo ">> Installing websockets..."
-    "$PY" -m pip install -q websockets
+    "$PY" -m pip install -q -r "$ROOT/requirements.txt"
 fi
+
+# A listener left over from an earlier run would be tested instead of this build.
+for port in "$MUX_PORT" "$METRICS_PORT" 9099 $(seq "$BACKEND_BASE_PORT" $((BACKEND_BASE_PORT + BACKEND_WORKERS - 1))); do
+    if (: </dev/tcp/localhost/"$port") 2>/dev/null; then
+        echo "port $port is already in use (find the owner: lsof -nP -iTCP:$port -sTCP:LISTEN)" >&2
+        exit 1
+    fi
+done
 
 # Start 3 mock backends (one mock_backend.py process with --workers 3).
 echo ">> Starting $BACKEND_WORKERS mock backends on ports $BACKEND_BASE_PORT-$((BACKEND_BASE_PORT + BACKEND_WORKERS - 1))..."
@@ -58,22 +66,31 @@ echo ">> Starting $BACKEND_WORKERS mock backends on ports $BACKEND_BASE_PORT-$((
     --workers "$BACKEND_WORKERS" \
     --base-port "$BACKEND_BASE_PORT" \
     --calm &
-pids+=($!)
+backend_pid=$!
+pids+=($backend_pid)
 
-# Wait for all backend ports to open.
-wait_port() {
-    local host=$1 port=$2 timeout=${3:-15} t=0
-    until (echo >/dev/tcp/"$host"/"$port") 2>/dev/null; do
+# Prefer lsof to connecting: it proves the listener is the process we started, and a bare
+# TCP connect makes the mock backend log a handshake traceback per port.
+owns_port() {  # owns_port PID PORT
+    if command -v lsof >/dev/null; then
+        lsof -nP -a -p "$1" -iTCP:"$2" -sTCP:LISTEN >/dev/null 2>&1
+    else
+        (: </dev/tcp/127.0.0.1/"$2") 2>/dev/null
+    fi
+}
+
+wait_port() {  # wait_port PID PORT TIMEOUT_SEC
+    local pid=$1 port=$2 deadline=$((SECONDS + $3))
+    until owns_port "$pid" "$port"; do
+        kill -0 "$pid" 2>/dev/null || { echo "process $pid exited before opening port $port" >&2; return 1; }
+        (( SECONDS < deadline )) || { echo "timed out waiting for port $port" >&2; return 1; }
         sleep 0.2
-        t=$((t+1))
-        if (( t > timeout*5 )); then
-            echo "timed out waiting for $host:$port"; return 1
-        fi
     done
 }
 
+# Wait for all backend ports to open.
 for ((i=0; i<BACKEND_WORKERS; i++)); do
-    wait_port 127.0.0.1 $((BACKEND_BASE_PORT + i)) 15
+    wait_port "$backend_pid" $((BACKEND_BASE_PORT + i)) 15
 done
 echo ">> Backends ready."
 
@@ -94,7 +111,7 @@ echo ">> Starting mux on :$MUX_PORT (metrics :$METRICS_PORT)..."
 mux_pid=$!
 pids+=($mux_pid)
 
-wait_port 127.0.0.1 "$MUX_PORT" 15
+wait_port "$mux_pid" "$MUX_PORT" 15
 echo ">> Mux ready (PID=$mux_pid)."
 
 # Run the python shutdown test.
