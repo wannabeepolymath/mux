@@ -18,3 +18,5 @@ __pycache__/
 
 # Local run logs (run-all.sh, etc.)
 .run-logs/
+# macOS
+.DS_Store
