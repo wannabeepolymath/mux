@@ -216,4 +216,25 @@ mod tests {
             assert_done(&results[id], "x", 2);
         }
     }
+
+    #[tokio::test]
+    async fn cancel_then_start_at_the_stream_limit_is_accepted() {
+        let mux = spawn_mux(5).await;
+        let mut c = TestClient::connect(mux).await;
+        for id in ["s1", "s2", "s3", "s4"] {
+            c.start(id, &text(id, 15)).await;
+        }
+        while !matches!(c.next().await, Frame::Audio(..)) {}
+
+        c.cancel("s1").await;
+        c.start("s5", "five").await;
+        c.start("s6", "six").await;
+
+        let results = c.finish(5).await;
+        assert_done(&results["s5"], "five", 1);
+        assert_eq!(results["s6"].terminal["type"], "error");
+        for id in ["s2", "s3", "s4"] {
+            assert_eq!(results[id].terminal["type"], "done");
+        }
+    }
 }

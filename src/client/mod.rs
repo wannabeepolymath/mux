@@ -2,7 +2,6 @@ mod buffer;
 pub mod router;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use futures_util::{SinkExt, StreamExt};
@@ -40,8 +39,6 @@ pub async fn handle_client(
     let writer_handle = tokio::spawn(client_writer(ws_sink, router.clone()));
 
     tracing::debug!(client = %client_addr, "client connected");
-
-    let active_count = Arc::new(AtomicUsize::new(0));
 
     while let Some(msg_result) = ws_stream.next().await {
         let msg = match msg_result {
@@ -99,22 +96,6 @@ pub async fn handle_client(
                             continue;
                         }
 
-                        let current = active_count.load(Ordering::Relaxed);
-                        if current >= config.max_streams_per_conn {
-                            let err_json = serde_json::json!({
-                                "type": "error",
-                                "stream_id": stream_id,
-                                "message": format!(
-                                    "stream limit exceeded ({} per connection)",
-                                    config.max_streams_per_conn
-                                ),
-                            });
-                            channel.push_text(err_json.to_string());
-                            continue;
-                        }
-
-                        active_count.fetch_add(1, Ordering::Relaxed);
-
                         let req = PendingRequest {
                             conn_id,
                             request_id: RequestId::next(),
@@ -124,7 +105,6 @@ pub async fn handle_client(
                             channel: channel.clone(),
                             retries_remaining: config.max_retries,
                             created_at: Instant::now(),
-                            active_count: active_count.clone(),
                             tried_backends: Vec::new(),
                         };
 

@@ -3,7 +3,6 @@ pub mod queue;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
@@ -73,9 +72,6 @@ pub struct PendingRequest {
     pub channel: ClientChannel,
     pub retries_remaining: u32,
     pub created_at: Instant,
-    /// Shared counter for active streams on the client connection.
-    /// Decremented by the dispatcher when the stream reaches a terminal state.
-    pub active_count: Arc<AtomicUsize>,
     /// Backends already tried for this request (to avoid retrying the same one).
     pub tried_backends: Vec<BackendId>,
 }
@@ -112,7 +108,8 @@ pub struct Dispatcher {
     /// Every request that is queued or in flight, by the name its client knows
     /// it by. An entry goes away when the request reaches a terminal state; a
     /// cancel is terminal at once, so the id is reusable while the cancelled
-    /// attempt is still draining.
+    /// attempt is still draining. Also what the per-connection stream limit
+    /// counts, so events are judged in the order the client sent them.
     live: HashMap<StreamKey, RequestId>,
     shutting_down: bool,
     drain_done_tx: Option<oneshot::Sender<()>>,
@@ -212,7 +209,6 @@ impl Dispatcher {
         // Before any other rejection: those end the stream with a terminal
         // frame, which here would land in the live stream's buffer.
         if self.live.contains_key(&key) {
-            req.active_count.fetch_sub(1, Ordering::Relaxed);
             let err = ServerMessage::Error {
                 stream_id: req.stream_id.0.clone(),
                 message: "stream_id is already active on this connection".into(),
@@ -222,7 +218,6 @@ impl Dispatcher {
         }
 
         if self.shutting_down {
-            req.active_count.fetch_sub(1, Ordering::Relaxed);
             self.metrics
                 .requests_total
                 .with_label_values(&["error"])
@@ -235,8 +230,18 @@ impl Dispatcher {
             return;
         }
 
+        let limit = self.config.max_streams_per_conn;
+        let live = self.live.keys().filter(|(conn, _)| *conn == req.conn_id);
+        if live.count() >= limit {
+            let err = ServerMessage::Error {
+                stream_id: req.stream_id.0.clone(),
+                message: format!("stream limit exceeded ({limit} per connection)"),
+            };
+            req.channel.push_terminal(&req.stream_id, err.to_json());
+            return;
+        }
+
         if req.text.is_empty() {
-            req.active_count.fetch_sub(1, Ordering::Relaxed);
             let err = ServerMessage::Error {
                 stream_id: req.stream_id.0.clone(),
                 message: "Missing 'text' field".into(),
@@ -248,7 +253,6 @@ impl Dispatcher {
         let channel = req.channel.clone();
         let queue_depth = self.queue.len();
         if let Err(req) = self.queue.push_back(req) {
-            req.active_count.fetch_sub(1, Ordering::Relaxed);
             self.metrics
                 .requests_total
                 .with_label_values(&["error"])
@@ -333,7 +337,6 @@ impl Dispatcher {
                     0.0
                 };
 
-                result.active_count.fetch_sub(1, Ordering::Relaxed);
 
                 let done = ServerMessage::Done {
                     stream_id: result.stream_id.0.clone(),
@@ -385,7 +388,6 @@ impl Dispatcher {
                     channel: result.channel,
                     retries_remaining: result.retries_remaining,
                     created_at: result.created_at,
-                    active_count: result.active_count,
                     tried_backends: tried,
                 };
                 self.requeue(retry);
@@ -452,7 +454,6 @@ impl Dispatcher {
                         channel: result.channel,
                         retries_remaining: result.retries_remaining - 1,
                         created_at: result.created_at,
-                        active_count: result.active_count,
                         tried_backends: tried,
                     };
                     self.requeue(retry);
@@ -461,7 +462,6 @@ impl Dispatcher {
                         .requests_total
                         .with_label_values(&["error"])
                         .inc();
-                    result.active_count.fetch_sub(1, Ordering::Relaxed);
                     let err = ServerMessage::Error {
                         stream_id: result.stream_id.0.clone(),
                         message: format!(
@@ -496,7 +496,6 @@ impl Dispatcher {
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
                 }
-                result.active_count.fetch_sub(1, Ordering::Relaxed);
                 tracing::debug!(
                     stream = %result.stream_id,
                     backend = %result.backend_id,
@@ -517,7 +516,6 @@ impl Dispatcher {
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
                 }
-                result.active_count.fetch_sub(1, Ordering::Relaxed);
                 tracing::debug!(
                     stream = %result.stream_id,
                     backend = %result.backend_id,
@@ -661,7 +659,6 @@ impl Dispatcher {
         // Use the existing remove_at(0) API; BoundedQueue has no pop_front.
         while let Some(req) = self.queue.remove_at(0) {
             self.live.remove(&req.key());
-            req.active_count.fetch_sub(1, Ordering::Relaxed);
             let err = ServerMessage::Error {
                 stream_id: req.stream_id.0.clone(),
                 message: "server shutting down".into(),
@@ -738,7 +735,6 @@ impl Dispatcher {
 
         // Otherwise it is in the queue.
         if let Some(req) = self.queue.remove_first(|r| r.request_id == request_id) {
-            req.active_count.fetch_sub(1, Ordering::Relaxed);
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::debug!(stream = %stream_id, "cancelled queued request");
         }
@@ -1089,11 +1085,9 @@ mod drain_tests {
         let mut dispatcher = Dispatcher::new(config.clone(), metrics.clone());
 
         use crate::client::router::{BinaryRouter, ClientChannel, WriteWork};
-        use std::sync::atomic::AtomicUsize;
 
         let router = BinaryRouter::new(4096);
         let channel = ClientChannel::new(router.clone(), metrics.clone());
-        let active_count = Arc::new(AtomicUsize::new(2));
 
         for (i, sid) in ["s1", "s2"].into_iter().enumerate() {
             let req = PendingRequest {
@@ -1105,7 +1099,6 @@ mod drain_tests {
                 channel: channel.clone(),
                 retries_remaining: 0,
                 created_at: std::time::Instant::now(),
-                active_count: active_count.clone(),
                 tried_backends: Vec::new(),
             };
             dispatcher.live.insert(req.key(), req.request_id);
@@ -1115,10 +1108,9 @@ mod drain_tests {
         let (done_tx, mut done_rx) = oneshot::channel();
         dispatcher.handle_begin_shutdown(done_tx);
 
-        // Queue must be empty and active_count decremented twice.
+        // Queue must be empty and both streams released.
         assert_eq!(dispatcher.queue.len(), 0);
         assert!(dispatcher.live.is_empty());
-        assert_eq!(active_count.load(std::sync::atomic::Ordering::Relaxed), 0);
 
         // Each request got exactly one error terminal frame on its stream.
         let mut terminals: Vec<String> = Vec::new();
@@ -1160,7 +1152,6 @@ mod drain_tests {
         // and don't go through the retry path.
         use crate::client::router::{BinaryRouter, ClientChannel};
         use crate::forward::{ForwardOutcome, ForwardResult};
-        use std::sync::atomic::AtomicUsize;
 
         let router = BinaryRouter::new(1024);
         let channel = ClientChannel::new(router, dispatcher.metrics.clone());
@@ -1175,7 +1166,6 @@ mod drain_tests {
             speaker_id: 0,
             retries_remaining: 0,
             created_at: std::time::Instant::now(),
-            active_count: Arc::new(AtomicUsize::new(1)),
             tried_backends: Vec::new(),
         };
         dispatcher.handle_stream_completed(result);
@@ -1248,7 +1238,6 @@ mod drain_tests {
         let mut dispatcher = Dispatcher::new(config, metrics.clone());
 
         use crate::client::router::{BinaryRouter, ClientChannel, WriteWork};
-        use std::sync::atomic::AtomicUsize;
 
         // Put the dispatcher in shutdown mode (no in-flight, no queue).
         let (done_tx, _done_rx) = oneshot::channel();
@@ -1256,7 +1245,6 @@ mod drain_tests {
 
         let router = BinaryRouter::new(4096);
         let channel = ClientChannel::new(router.clone(), metrics.clone());
-        let active_count = Arc::new(AtomicUsize::new(1));
 
         let req = PendingRequest {
             conn_id: ConnId(1),
@@ -1267,13 +1255,12 @@ mod drain_tests {
             channel,
             retries_remaining: 0,
             created_at: std::time::Instant::now(),
-            active_count: active_count.clone(),
             tried_backends: Vec::new(),
         };
         dispatcher.handle_new_request(req);
 
-        // Active count decremented.
-        assert_eq!(active_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The stream takes no slot.
+        assert!(dispatcher.live.is_empty());
 
         // Queue still empty (request was not enqueued).
         assert_eq!(dispatcher.queue.len(), 0);
@@ -1321,7 +1308,6 @@ mod drain_tests {
         // without going through retry/penalty paths.
         use crate::client::router::{BinaryRouter, ClientChannel};
         use crate::forward::{ForwardOutcome, ForwardResult};
-        use std::sync::atomic::AtomicUsize;
 
         let router = BinaryRouter::new(1024);
         let channel = ClientChannel::new(router, dispatcher.metrics.clone());
@@ -1336,7 +1322,6 @@ mod drain_tests {
             speaker_id: 0,
             retries_remaining: 0,
             created_at: std::time::Instant::now(),
-            active_count: Arc::new(AtomicUsize::new(1)),
             tried_backends: Vec::new(),
         };
         dispatcher.handle_stream_completed(result);
@@ -1361,7 +1346,6 @@ mod identity_tests {
     struct Fixture {
         dispatcher: Dispatcher,
         conns: HashMap<u64, (Arc<BinaryRouter>, ClientChannel)>,
-        active_count: Arc<AtomicUsize>,
         cancel_rx: oneshot::Receiver<()>,
     }
 
@@ -1376,7 +1360,6 @@ mod identity_tests {
             let mut f = Self {
                 dispatcher: Dispatcher::new(config, metrics),
                 conns: HashMap::new(),
-                active_count: Arc::new(AtomicUsize::new(0)),
                 cancel_rx: oneshot::channel().1,
             };
             f.start(1, 1);
@@ -1396,7 +1379,6 @@ mod identity_tests {
 
         /// Submit a request the way the client reader does.
         fn submit(&mut self, conn: u64, request: u64, stream: &str, text: &str) {
-            self.active_count.fetch_add(1, Ordering::Relaxed);
             let channel = self.channel(conn);
             self.dispatcher.handle_new_request(PendingRequest {
                 conn_id: ConnId(conn),
@@ -1407,7 +1389,6 @@ mod identity_tests {
                 channel,
                 retries_remaining: 1,
                 created_at: Instant::now(),
-                active_count: self.active_count.clone(),
                 tried_backends: Vec::new(),
             });
         }
@@ -1452,13 +1433,8 @@ mod identity_tests {
                 speaker_id: 0,
                 retries_remaining: retries,
                 created_at: Instant::now(),
-                active_count: self.active_count.clone(),
                 tried_backends: Vec::new(),
             });
-        }
-
-        fn slots(&self) -> usize {
-            self.active_count.load(Ordering::Relaxed)
         }
 
         /// What waits for the client: text frames by type, chunks by payload.
@@ -1501,7 +1477,6 @@ mod identity_tests {
         f.start(2, 3);
         f.complete(1, 1, success(), 1);
         assert_eq!(f.dispatcher.live, HashMap::from([(key(2), RequestId(3))]));
-        assert_eq!(f.slots(), 1);
     }
 
     #[tokio::test]
@@ -1520,8 +1495,7 @@ mod identity_tests {
             assert!(f.frames(1).is_empty());
             assert_eq!(f.dispatcher.queue.len(), 1, "only the new request");
             assert_eq!(f.dispatcher.live, HashMap::from([(key(1), RequestId(2))]));
-            assert_eq!(f.slots(), 1);
-        }
+            }
     }
 
     #[tokio::test]
@@ -1530,9 +1504,8 @@ mod identity_tests {
         f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
         f.start(1, 2);
         assert_eq!(f.frames(1), ["error"], "duplicate while awaiting retry");
-        assert_eq!(f.slots(), 1);
         f.dispatcher.handle_cancel(key(1));
-        assert_eq!((f.dispatcher.queue.len(), f.slots()), (0, 0));
+        assert_eq!(f.dispatcher.queue.len(), 0);
         assert!(f.dispatcher.live.is_empty());
 
         let mut f = Fixture::new();
@@ -1561,5 +1534,57 @@ mod identity_tests {
         f.run_next();
         f.complete(1, 1, success(), 0);
         assert_eq!(f.frames(1), ["done"]);
+    }
+
+    /// However streams end, the connection can then open exactly
+    /// `max_streams_per_conn` new ones.
+    #[tokio::test]
+    async fn stream_slots_are_exact_after_every_ending() {
+        type Ending = fn(&mut Fixture);
+        let endings: [(&str, Ending); 8] = [
+            ("done", |f| f.complete(1, 1, success(), 1)),
+            ("retries exhausted", |f| {
+                f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
+                f.run_next();
+                f.complete(1, 1, ForwardOutcome::BackendCrashed, 0);
+            }),
+            ("cancel while queued for a retry", |f| {
+                f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
+                f.dispatcher.handle_cancel(key(1));
+            }),
+            ("cancel in flight, still draining", |f| {
+                f.dispatcher.handle_cancel(key(1));
+            }),
+            ("cancel in flight, drained", |f| {
+                f.dispatcher.handle_cancel(key(1));
+                f.dispatcher.handle_cancel(key(1));
+                f.complete(1, 1, ForwardOutcome::Cancelled, 1);
+            }),
+            ("duplicate id", |f| {
+                f.start(1, 2);
+                f.complete(1, 1, success(), 1);
+            }),
+            ("queue full", |f| {
+                let depth = f.dispatcher.config.max_queue_depth as u64;
+                (2..2 + depth).for_each(|i| f.start(i, i));
+                f.submit(1, 100, "s2", "hi");
+                (2..2 + depth).for_each(|i| f.dispatcher.handle_cancel(key(i)));
+                f.complete(1, 1, success(), 1);
+            }),
+            ("empty text", |f| {
+                f.submit(1, 2, "s2", "");
+                f.complete(1, 1, success(), 1);
+            }),
+        ];
+        for (label, end) in endings {
+            let mut f = Fixture::new();
+            end(&mut f);
+            f.frames(1);
+            for (i, id) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+                f.submit(1, 200 + i as u64, id, "hi");
+            }
+            let expected = ["queued", "queued", "queued", "queued", "error"];
+            assert_eq!(f.frames(1), expected, "after {label}");
+        }
     }
 }

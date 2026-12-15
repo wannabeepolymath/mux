@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -44,7 +43,6 @@ pub struct ForwardResult {
     pub speaker_id: u32,
     pub retries_remaining: u32,
     pub created_at: Instant,
-    pub active_count: Arc<AtomicUsize>,
     pub tried_backends: Vec<BackendId>,
 }
 
@@ -102,7 +100,6 @@ pub async fn run_forwarding(
         speaker_id: request.speaker_id,
         retries_remaining: request.retries_remaining,
         created_at: request.created_at,
-        active_count: request.active_count,
         tried_backends: request.tried_backends,
     }
 }
@@ -372,7 +369,6 @@ mod tests {
                 channel: ClientChannel::new(BinaryRouter::new(4096), metrics.clone()),
                 retries_remaining: 0,
                 created_at: Instant::now(),
-                active_count: Arc::new(AtomicUsize::new(1)),
                 tried_backends: Vec::new(),
             };
             let (cancel_tx, cancel_rx) = oneshot::channel();
