@@ -89,7 +89,7 @@ run_inline() {
     wait $!
 }
 
-# Kill our tmux session, if there is one, and wait for its panes' processes to exit.
+# Kill the tmux session, if there is one, and wait for its panes' processes to exit.
 stop_session() {
     local pids t=0
     pids=$(tmux list-panes -s -t "=$SESSION" -F '#{pane_pid}' 2>/dev/null) || return 0
@@ -97,8 +97,11 @@ stop_session() {
     while kill -0 $pids 2>/dev/null && (( t++ < 25 )); do sleep 0.2; done
 }
 
-tmux_start_failed() {
+# Runs on every exit from tmux mode. @owner is our PID from the moment we create the session
+# until someone attaches to it. Otherwise the session belongs to another run, or to the user.
+stop_unattached_session() {
     local pane
+    [[ "$(tmux show-options -qv -t "=$SESSION:" @owner 2>/dev/null)" == "$$" ]] || return 0
     for pane in $(tmux list-panes -s -t "=$SESSION" -F '#{pane_id}' 2>/dev/null); do
         tmux capture-pane -p -S - -t "$pane" | grep -v '^$' || true
     done
@@ -106,12 +109,13 @@ tmux_start_failed() {
 }
 
 run_tmux() {
-    local window="=$SESSION:" back_pid mux_pid
-    stop_on_exit tmux_start_failed
+    local window="=$SESSION:" back_pid mux_pid attach=attach-session
+    stop_on_exit stop_unattached_session
 
     # Commands are passed to tmux as separate arguments, so no shell re-parses them.
     # remain-on-exit keeps the output of a process that dies.
     back_pid=$(tmux new-session -d -P -F '#{pane_pid}' -s "$SESSION" -n backend "${BACK_CMD[@]}" \; \
+        set-option -t "$window" @owner "$$" \; \
         set-option -w -t "$window" remain-on-exit on)
     echo ">> Waiting for backends..."
     wait_ports "$back_pid" 30 "${BACK_PORTS[@]}"
@@ -124,8 +128,11 @@ run_tmux() {
     tmux set-option   -t "$window" mouse on >/dev/null
 
     echo ">> tmux session '$SESSION' started (backend / mux / tests)"
-    echo ">> Attaching. Detach with Ctrl-b d. Kill with: tmux kill-session -t $SESSION"
-    exec tmux attach -t "=$SESSION"
+    echo ">> Attaching (without a terminal, use --no-tmux). Detach with Ctrl-b d. Kill with: tmux kill-session -t $SESSION"
+    # Not `exec`: if attaching fails, the exit handler has to stop the session. tmux skips the
+    # second command in that case. Inside tmux, attaching is refused and switching works.
+    [[ -z "${TMUX:-}" ]] || attach=switch-client
+    tmux "$attach" -t "=$SESSION" \; set-option -u -t "$window" @owner
 }
 
 if [[ $USE_TMUX -eq 1 ]]; then
