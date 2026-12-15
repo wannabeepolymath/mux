@@ -32,6 +32,8 @@ pub enum DispatchEvent {
         conn_id: ConnId,
         stream_id: StreamId,
     },
+    /// A client connection ended; no other event for it follows.
+    ClientDisconnected(ConnId),
     /// Health endpoint requested a snapshot of the dispatcher's state.
     QueryHealth(oneshot::Sender<HealthSnapshot>),
     /// Connect task succeeded — hand over the warm ws.
@@ -182,6 +184,7 @@ impl Dispatcher {
                 DispatchEvent::CancelStream { conn_id, stream_id } => {
                     self.handle_cancel((conn_id, stream_id));
                 }
+                DispatchEvent::ClientDisconnected(id) => self.handle_client_disconnected(id),
                 DispatchEvent::QueryHealth(reply) => {
                     let _ = reply.send(self.snapshot());
                 }
@@ -331,7 +334,6 @@ impl Dispatcher {
                 } else {
                     0.0
                 };
-
 
                 let done = ServerMessage::Done {
                     stream_id: result.stream_id.0.clone(),
@@ -741,6 +743,29 @@ impl Dispatcher {
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::debug!(stream = %stream_id, "cancelled queued request");
         }
+    }
+
+    /// Drop everything the connection still has queued or in flight. Its router
+    /// is closed, so there is nobody to send a frame to.
+    fn handle_client_disconnected(&mut self, conn_id: ConnId) {
+        let before = self.live.len();
+        self.live.retain(|(conn, _), _| *conn != conn_id);
+        if self.live.len() == before {
+            return;
+        }
+        while self.queue.remove_first(|r| r.conn_id == conn_id).is_some() {}
+        self.metrics.queue_depth.set(self.queue.len() as i64);
+
+        let gone = self.in_flight.extract_if(|_, f| f.key.0 == conn_id);
+        for (_, in_flight) in gone {
+            let _ = in_flight.cancel_tx.send(());
+        }
+        tracing::debug!(
+            released = before - self.live.len(),
+            "client disconnected, streams released"
+        );
+        // During shutdown a queued retry may have been the last thing left.
+        self.maybe_signal_drain_complete();
     }
 
     /// Attempt to match queued requests with available backends.
@@ -1499,7 +1524,7 @@ mod identity_tests {
             assert!(f.frames(1).is_empty());
             assert_eq!(f.dispatcher.queue.len(), 1, "only the new request");
             assert_eq!(f.dispatcher.live, HashMap::from([(key(1), RequestId(2))]));
-            }
+        }
     }
 
     #[tokio::test]
@@ -1659,5 +1684,36 @@ mod identity_tests {
         f.audio(1, 1, "late");
         f.complete(1, 1, success(), 1);
         assert_eq!(f.frames(1), ["error"]);
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_only_that_connections_requests() {
+        let mut f = Fixture::new();
+        f.submit(1, 2, "s2", "hi");
+        f.start(2, 3); // same stream_id as the in-flight one
+        f.dispatcher.handle_client_disconnected(ConnId(1));
+
+        assert!(f.cancel_rx.try_recv().is_ok());
+        assert!(f.dispatcher.in_flight.is_empty());
+        assert_eq!(f.dispatcher.queue.len(), 1);
+        assert_eq!(f.dispatcher.live, HashMap::from([(key(2), RequestId(3))]));
+
+        // The attempt was already draining a failure: still no retry.
+        f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
+        assert_eq!(f.dispatcher.queue.len(), 1);
+        f.run_next();
+        f.complete(2, 3, success(), 1);
+        assert_eq!(f.frames(2), ["queued", "done"]);
+    }
+
+    #[tokio::test]
+    async fn disconnect_of_the_last_queued_retry_completes_the_shutdown_drain() {
+        let mut f = Fixture::new();
+        let (done_tx, mut done_rx) = oneshot::channel();
+        f.dispatcher.handle_begin_shutdown(done_tx);
+        f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
+        assert!(done_rx.try_recv().is_err(), "a retry is still queued");
+        f.dispatcher.handle_client_disconnected(ConnId(1));
+        assert!(done_rx.try_recv().is_ok());
     }
 }

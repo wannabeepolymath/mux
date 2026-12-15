@@ -36,14 +36,20 @@ pub async fn handle_client(
     let router = BinaryRouter::new(config.client_buffer_bytes);
     let channel = ClientChannel::new(router.clone(), metrics.clone());
 
-    let writer_handle = tokio::spawn(client_writer(ws_sink, router.clone()));
+    let mut writer_handle = tokio::spawn(client_writer(ws_sink, router.clone()));
 
     tracing::debug!(client = %client_addr, "client connected");
 
-    while let Some(msg_result) = ws_stream.next().await {
+    loop {
+        let msg_result = tokio::select! {
+            msg_result = ws_stream.next() => msg_result,
+            // Only a failed write ends the writer before the router is closed.
+            _ = &mut writer_handle => break,
+        };
         let msg = match msg_result {
-            Ok(m) => m,
-            Err(e) => {
+            None => break,
+            Some(Ok(m)) => m,
+            Some(Err(e)) => {
                 tracing::debug!(client = %client_addr, "ws read error: {e}");
                 break;
             }
@@ -142,7 +148,14 @@ pub async fn handle_client(
     }
 
     router.close();
-    let _ = writer_handle.await;
+    // Before waiting for the writer, which a slow client can hold up.
+    let _ = dispatch_tx
+        .send(DispatchEvent::ClientDisconnected(conn_id))
+        .await;
+    // A handle that the select already took the result of must not be polled.
+    if !writer_handle.is_finished() {
+        let _ = writer_handle.await;
+    }
     metrics.active_connections.dec();
     tracing::debug!(client = %client_addr, "client handler finished");
 }
@@ -164,5 +177,53 @@ async fn client_writer(
             router.close();
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    /// The server's write side is shut down while the client stays connected
+    /// and silent, so only the failed write can end the connection.
+    #[tokio::test]
+    async fn failed_write_reports_the_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/v1/ws/speech");
+        let client = tokio::spawn(async move { tokio_tungstenite::connect_async(url).await });
+        let server_side = listener.accept().await.unwrap().0.into_std().unwrap();
+        let write_side = server_side.try_clone().unwrap();
+        let server_side = TcpStream::from_std(server_side).unwrap();
+        let ws = tokio_tungstenite::accept_async(server_side).await.unwrap();
+        let (mut client, _) = client.await.unwrap().unwrap();
+
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel(16);
+        let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+        let config = crate::test_support::config(Vec::new());
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let handler = handle_client(ws, dispatch_tx, config, metrics, addr, phase_rx);
+        let handler = tokio::spawn(handler);
+
+        let start = r#"{"type":"start","stream_id":"s1","text":"hi"}"#;
+        client.send(Message::text(start)).await.unwrap();
+        let Some(DispatchEvent::NewRequest(req)) = dispatch_rx.recv().await else {
+            panic!("expected the request");
+        };
+        write_side.shutdown(std::net::Shutdown::Write).unwrap();
+        req.channel.push_text("cannot be written".into());
+
+        let event = timeout(Duration::from_secs(1), dispatch_rx.recv()).await;
+        let Ok(Some(DispatchEvent::ClientDisconnected(conn_id))) = event else {
+            panic!("no disconnect after a failed write");
+        };
+        assert_eq!(conn_id, req.conn_id);
+        timeout(Duration::from_secs(1), handler)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

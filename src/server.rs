@@ -236,4 +236,28 @@ mod tests {
             assert_eq!(results[id].terminal["type"], "done");
         }
     }
+
+    #[tokio::test]
+    async fn disconnect_frees_a_silent_backend_for_other_connections() {
+        for close_message in [false, true] {
+            let mux = spawn_mux(1).await;
+            let mut gone = TestClient::connect(mux).await;
+            let mut other = TestClient::connect(mux).await;
+            gone.start("s1", "hang").await;
+            gone.start("s2", "hang").await;
+            gone.expect_text("queued").await;
+            gone.expect_text("queued").await;
+            other.start("s1", "b b").await;
+            other.expect_text("queued").await;
+
+            // The 3 s limit on each frame is well inside the 5 s hang timeout,
+            // and "s2" must not take the backend first.
+            if close_message {
+                gone.send_close().await;
+            } else {
+                drop(gone);
+            }
+            assert_done(&other.finish(1).await["s1"], "b", 2);
+        }
+    }
 }

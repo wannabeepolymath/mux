@@ -38,7 +38,7 @@ pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
 
 /// Backend that answers a `start` with one binary chunk per word of its text
 /// (the chunk is the word itself), 20 ms apart, then `done` with the word
-/// count as `audio_duration`, then closes.
+/// count as `audio_duration`, then closes. The text "hang" gets no answer.
 pub async fn spawn_backend() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -55,6 +55,10 @@ async fn serve_one_request(tcp: TcpStream) -> Option<()> {
     let start = ws.next().await?.ok()?.into_text().ok()?;
     let start: Value = serde_json::from_str(&start).ok()?;
     let words: Vec<&str> = start["text"].as_str()?.split_whitespace().collect();
+    if words == ["hang"] {
+        while ws.next().await?.is_ok() {}
+        return None;
+    }
 
     let queued = json!({"type": "queued", "queue_depth": 0});
     ws.send(Message::text(queued.to_string())).await.ok()?;
@@ -120,6 +124,11 @@ impl TestClient {
 
     pub async fn cancel(&mut self, stream_id: &str) {
         let msg = json!({"type": "cancel", "stream_id": stream_id});
+        self.0.send(Message::text(msg.to_string())).await.unwrap();
+    }
+
+    pub async fn send_close(&mut self) {
+        let msg = json!({"type": "close"});
         self.0.send(Message::text(msg.to_string())).await.unwrap();
     }
 
