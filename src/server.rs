@@ -65,11 +65,127 @@ pub async fn run_server(
 /// forward tasks against in-process backends.
 #[cfg(test)]
 mod tests {
-    use crate::test_support::{StreamResult, TestClient, spawn_mux};
+    use crate::test_support::{Frame, StreamResult, TestClient, spawn_mux};
+
+    fn text(word: &str, n: usize) -> String {
+        vec![word; n].join(" ")
+    }
 
     fn assert_done(result: &StreamResult, word: &str, n: usize) {
         assert_eq!(result.terminal["type"], "done", "{result:?}");
         assert_eq!(result.words, vec![word; n]);
+    }
+
+    #[tokio::test]
+    async fn eight_connections_with_the_same_stream_id_all_complete() {
+        let mux = spawn_mux(8).await;
+        let mut clients = Vec::new();
+        for i in 0..8 {
+            let mut c = TestClient::connect(mux).await;
+            c.start("soak-0", &text(&format!("conn{i}"), 10)).await;
+            clients.push(c);
+        }
+        for (i, c) in clients.iter_mut().enumerate() {
+            assert_done(&c.finish(1).await["soak-0"], &format!("conn{i}"), 10);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_leaves_same_id_on_another_connection_running() {
+        let mux = spawn_mux(2).await;
+        let mut short = TestClient::connect(mux).await;
+        let mut long = TestClient::connect(mux).await;
+        short.start("req-1", "a").await;
+        short.expect_text("queued").await;
+        long.start("req-1", &text("b", 25)).await;
+
+        // `short` completes about 400 ms before `long` does.
+        assert_done(&long.finish(1).await["req-1"], "b", 25);
+        assert_done(&short.finish(1).await["req-1"], "a", 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_does_not_reach_another_connections_in_flight_stream() {
+        let mux = spawn_mux(2).await;
+        let mut victim = TestClient::connect(mux).await;
+        let mut other = TestClient::connect(mux).await;
+        victim.start("s1", &text("v", 20)).await;
+        victim.expect_text("queued").await;
+
+        other.cancel("s1").await;
+        assert_done(&victim.finish(1).await["s1"], "v", 20);
+    }
+
+    #[tokio::test]
+    async fn cancel_of_a_queued_request_removes_only_that_connections() {
+        let mux = spawn_mux(1).await;
+        let mut holder = TestClient::connect(mux).await;
+        let mut first = TestClient::connect(mux).await;
+        let mut second = TestClient::connect(mux).await;
+        holder.start("hold", &text("h", 15)).await;
+        while !matches!(holder.next().await, Frame::Audio(..)) {}
+        first.start("s1", "a a").await;
+        first.expect_text("queued").await;
+        second.start("s1", "b b").await;
+        second.expect_text("queued").await;
+
+        second.cancel("s1").await;
+        // Accepted only if the cancel removed `second`'s own request.
+        second.start("s1", "c c c").await;
+
+        assert_done(&first.finish(1).await["s1"], "a", 2);
+        assert_done(&second.finish(1).await["s1"], "c", 3);
+    }
+
+    #[tokio::test]
+    async fn duplicate_live_id_is_rejected_and_slots_stay_exact() {
+        let mux = spawn_mux(4).await;
+        let mut c = TestClient::connect(mux).await;
+        c.start("s1", &text("one", 15)).await;
+        c.expect_text("queued").await;
+
+        // The empty text must not route its error through the live stream.
+        for dup in ["dup dup", ""] {
+            c.start("s1", dup).await;
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], "s1");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains("already active"), "{message}");
+        }
+        let done = c.expect_text("done").await;
+        assert_eq!(done["audio_duration"], 15.0, "first stream must finish");
+
+        // Exactly four slots are free again, and the id is reusable.
+        for id in ["s1", "s2", "s3", "s4", "s5"] {
+            c.start(id, &text(id, 10)).await;
+        }
+        let results = c.finish(5).await;
+        for id in ["s1", "s2", "s3", "s4"] {
+            assert_done(&results[id], id, 10);
+        }
+        let fifth = &results["s5"].terminal;
+        assert_eq!(fifth["type"], "error");
+        assert!(fifth["message"].as_str().unwrap().contains("stream limit"));
+    }
+
+    #[tokio::test]
+    async fn id_reused_after_cancel_survives_the_old_completion() {
+        let mux = spawn_mux(2).await;
+        let mut c = TestClient::connect(mux).await;
+        c.start("s1", &text("old", 50)).await;
+        while !matches!(c.next().await, Frame::Audio(..)) {}
+
+        c.cancel("s1").await;
+        // Runs well past the old request's drain, so its completion lands
+        // while the new one is live.
+        c.start("s1", &text("new", 20)).await;
+
+        let result = c.finish(1).await.remove("s1").unwrap();
+        assert_eq!(result.terminal["type"], "done", "{result:?}");
+        assert_eq!(result.terminal["audio_duration"], 20.0);
+        // Audio buffered before the cancel may still be delivered first.
+        let new = result.words.iter().filter(|w| *w == "new").count();
+        assert_eq!(new, 20);
     }
 
     #[tokio::test]

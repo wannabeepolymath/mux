@@ -17,7 +17,7 @@ use crate::metrics::Metrics;
 use crate::protocol::client::ClientMessage;
 use crate::protocol::frame::MAX_STREAM_ID_BYTES;
 use crate::shutdown::ShutdownPhase;
-use crate::types::StreamId;
+use crate::types::{ConnId, RequestId, StreamId};
 
 use router::{BinaryRouter, ClientChannel, WriteWork};
 
@@ -31,6 +31,7 @@ pub async fn handle_client(
     phase_rx: watch::Receiver<ShutdownPhase>,
 ) {
     metrics.active_connections.inc();
+    let conn_id = ConnId::next();
     let (ws_sink, mut ws_stream) = ws.split();
 
     let router = BinaryRouter::new(config.client_buffer_bytes);
@@ -115,6 +116,8 @@ pub async fn handle_client(
                         active_count.fetch_add(1, Ordering::Relaxed);
 
                         let req = PendingRequest {
+                            conn_id,
+                            request_id: RequestId::next(),
                             stream_id: StreamId(stream_id),
                             text,
                             speaker_id,
@@ -135,6 +138,7 @@ pub async fn handle_client(
                     ClientMessage::Cancel { stream_id } => {
                         if dispatch_tx
                             .send(DispatchEvent::CancelStream {
+                                conn_id,
                                 stream_id: StreamId(stream_id),
                             })
                             .await

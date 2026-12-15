@@ -1,7 +1,5 @@
 use std::collections::VecDeque;
 
-use crate::types::StreamId;
-
 /// A bounded FIFO queue for pending TTS requests.
 #[derive(Debug)]
 pub struct BoundedQueue<T> {
@@ -52,37 +50,17 @@ impl<T> BoundedQueue<T> {
     pub fn remove_at(&mut self, idx: usize) -> Option<T> {
         self.inner.remove(idx)
     }
-}
 
-impl<T: HasStreamId> BoundedQueue<T> {
-    /// Remove an item by stream_id (for cancellation). Returns the item if found.
-    pub fn remove_by_stream_id(&mut self, stream_id: &StreamId) -> Option<T> {
-        let pos = self
-            .inner
-            .iter()
-            .position(|item| item.stream_id() == stream_id)?;
+    /// Remove and return the first item matching `pred` (for cancellation).
+    pub fn remove_first(&mut self, pred: impl FnMut(&T) -> bool) -> Option<T> {
+        let pos = self.inner.iter().position(pred)?;
         self.inner.remove(pos)
     }
-}
-
-/// Trait for items that carry a stream_id, enabling removal by ID.
-pub trait HasStreamId {
-    fn stream_id(&self) -> &StreamId;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[derive(Debug)]
-    struct TestItem {
-        id: StreamId,
-    }
-    impl HasStreamId for TestItem {
-        fn stream_id(&self) -> &StreamId {
-            &self.id
-        }
-    }
 
     #[test]
     fn basic_fifo() {
@@ -114,14 +92,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_by_stream_id() {
-        let mut q: BoundedQueue<TestItem> = BoundedQueue::new(5);
-        q.push_back(TestItem { id: "a".into() }).unwrap();
-        q.push_back(TestItem { id: "b".into() }).unwrap();
-        q.push_back(TestItem { id: "c".into() }).unwrap();
+    fn remove_first_takes_only_the_match() {
+        let mut q = BoundedQueue::new(5);
+        q.push_back("a").unwrap();
+        q.push_back("b").unwrap();
+        q.push_back("c").unwrap();
 
-        let removed = q.remove_by_stream_id(&StreamId::from("b"));
-        assert!(removed.is_some());
+        assert_eq!(q.remove_first(|item| *item == "b"), Some("b"));
+        assert_eq!(q.remove_first(|item| *item == "b"), None);
         assert_eq!(q.len(), 2);
     }
 }

@@ -17,9 +17,7 @@ use crate::forward::{self, ForwardOutcome, ForwardResult};
 use crate::health::{BackendHealth, HealthSnapshot};
 use crate::metrics::Metrics;
 use crate::protocol::client::ServerMessage;
-use crate::types::{BackendId, StreamId};
-
-use queue::HasStreamId;
+use crate::types::{BackendId, ConnId, RequestId, StreamId};
 
 // ── Events sent TO the Dispatcher ───────────────────────────────────────
 
@@ -30,8 +28,11 @@ pub enum DispatchEvent {
     StreamCompleted(ForwardResult),
     /// A backend has recovered from a post-failure cooldown and is ready again.
     BackendRecovered(BackendId),
-    /// A client cancelled a stream.
-    CancelStream { stream_id: StreamId },
+    /// A client cancelled one of its own streams.
+    CancelStream {
+        conn_id: ConnId,
+        stream_id: StreamId,
+    },
     /// Health endpoint requested a snapshot of the dispatcher's state.
     QueryHealth(oneshot::Sender<HealthSnapshot>),
     /// Connect task succeeded — hand over the warm ws.
@@ -64,6 +65,8 @@ pub enum DispatchEvent {
 // ── Request types ───────────────────────────────────────────────────────
 
 pub struct PendingRequest {
+    pub conn_id: ConnId,
+    pub request_id: RequestId,
     pub stream_id: StreamId,
     pub text: String,
     pub speaker_id: u32,
@@ -77,10 +80,20 @@ pub struct PendingRequest {
     pub tried_backends: Vec<BackendId>,
 }
 
-impl HasStreamId for PendingRequest {
-    fn stream_id(&self) -> &StreamId {
-        &self.stream_id
+/// A stream as the client names it: unique among live requests only.
+type StreamKey = (ConnId, StreamId);
+
+impl PendingRequest {
+    fn key(&self) -> StreamKey {
+        (self.conn_id, self.stream_id.clone())
     }
+}
+
+/// Dispatcher-side handle on a running forward task.
+struct InFlight {
+    key: StreamKey,
+    cancel_tx: oneshot::Sender<()>,
+    channel: ClientChannel,
 }
 
 // ── Dispatcher actor ────────────────────────────────────────────────────
@@ -94,8 +107,13 @@ pub struct Dispatcher {
     dispatch_rx: mpsc::Receiver<DispatchEvent>,
     active_streams: usize,
     next_backend_idx: usize,
-    /// In-flight streams with their cancellation handles.
-    in_flight: HashMap<StreamId, (oneshot::Sender<()>, ClientChannel)>,
+    /// In-flight requests with their cancellation handles.
+    in_flight: HashMap<RequestId, InFlight>,
+    /// Every request that is queued or in flight, by the name its client knows
+    /// it by. An entry goes away when the request reaches a terminal state; a
+    /// cancel is terminal at once, so the id is reusable while the cancelled
+    /// attempt is still draining.
+    live: HashMap<StreamKey, RequestId>,
     shutting_down: bool,
     drain_done_tx: Option<oneshot::Sender<()>>,
 }
@@ -134,6 +152,7 @@ impl Dispatcher {
             active_streams: 0,
             next_backend_idx: 0,
             in_flight: HashMap::new(),
+            live: HashMap::new(),
             shutting_down: false,
             drain_done_tx: None,
         }
@@ -163,7 +182,9 @@ impl Dispatcher {
                 DispatchEvent::NewRequest(req) => self.handle_new_request(req),
                 DispatchEvent::StreamCompleted(result) => self.handle_stream_completed(result),
                 DispatchEvent::BackendRecovered(id) => self.handle_backend_recovered(id),
-                DispatchEvent::CancelStream { stream_id } => self.handle_cancel(&stream_id),
+                DispatchEvent::CancelStream { conn_id, stream_id } => {
+                    self.handle_cancel((conn_id, stream_id));
+                }
                 DispatchEvent::QueryHealth(reply) => {
                     let _ = reply.send(self.snapshot());
                 }
@@ -185,6 +206,21 @@ impl Dispatcher {
     }
 
     fn handle_new_request(&mut self, req: PendingRequest) {
+        let key = req.key();
+        let request_id = req.request_id;
+
+        // Before any other rejection: those end the stream with a terminal
+        // frame, which here would land in the live stream's buffer.
+        if self.live.contains_key(&key) {
+            req.active_count.fetch_sub(1, Ordering::Relaxed);
+            let err = ServerMessage::Error {
+                stream_id: req.stream_id.0.clone(),
+                message: "stream_id is already active on this connection".into(),
+            };
+            req.channel.push_text(err.to_json());
+            return;
+        }
+
         if self.shutting_down {
             req.active_count.fetch_sub(1, Ordering::Relaxed);
             self.metrics
@@ -234,16 +270,28 @@ impl Dispatcher {
             req.channel.push_terminal(&req.stream_id, err.to_json());
             return;
         }
+        self.live.insert(key, request_id);
 
         self.metrics.queue_depth.set(self.queue.len() as i64);
         self.try_dispatch();
     }
 
-    fn handle_stream_completed(&mut self, result: ForwardResult) {
+    fn handle_stream_completed(&mut self, mut result: ForwardResult) {
         let backend_idx = result.backend_id.0;
         // Stream is no longer in-flight (either succeeded, failed, or cancelled).
         // Remove the cancel handle now to free resources.
-        self.in_flight.remove(&result.stream_id);
+        self.in_flight.remove(&result.request_id);
+
+        let key = (result.conn_id, result.stream_id.clone());
+        let owner = self.live.get(&key);
+        if owner.is_some_and(|id| *id != result.request_id) {
+            // Cancelled, and the client already reused the id. However this
+            // attempt ended, a frame or a retry would hit the newer stream.
+            result.outcome = ForwardOutcome::Cancelled;
+        } else {
+            // Terminal unless an arm below requeues it.
+            self.live.remove(&key);
+        }
 
         debug_assert!(
             matches!(
@@ -330,6 +378,8 @@ impl Dispatcher {
                     tried.push(result.backend_id);
                 }
                 let retry = PendingRequest {
+                    conn_id: result.conn_id,
+                    request_id: result.request_id,
                     stream_id: result.stream_id,
                     text: result.text,
                     speaker_id: result.speaker_id,
@@ -339,8 +389,7 @@ impl Dispatcher {
                     active_count: result.active_count,
                     tried_backends: tried,
                 };
-                let _ = self.queue.push_front(retry);
-                self.metrics.queue_depth.set(self.queue.len() as i64);
+                self.requeue(retry);
 
                 self.spawn_reconnect_if_circuit_allows(result.backend_id);
             }
@@ -396,6 +445,8 @@ impl Dispatcher {
                         tried.push(result.backend_id);
                     }
                     let retry = PendingRequest {
+                        conn_id: result.conn_id,
+                        request_id: result.request_id,
                         stream_id: result.stream_id,
                         text: result.text,
                         speaker_id: result.speaker_id,
@@ -405,8 +456,7 @@ impl Dispatcher {
                         active_count: result.active_count,
                         tried_backends: tried,
                     };
-                    let _ = self.queue.push_front(retry);
-                    self.metrics.queue_depth.set(self.queue.len() as i64);
+                    self.requeue(retry);
                 } else {
                     self.metrics
                         .requests_total
@@ -480,6 +530,16 @@ impl Dispatcher {
 
         self.try_dispatch();
         self.maybe_signal_drain_complete();
+    }
+
+    /// Put a request back at the head of the queue for another attempt.
+    fn requeue(&mut self, retry: PendingRequest) {
+        let key = retry.key();
+        let request_id = retry.request_id;
+        if self.queue.push_front(retry).is_ok() {
+            self.live.insert(key, request_id);
+        }
+        self.metrics.queue_depth.set(self.queue.len() as i64);
     }
 
     fn handle_connection_established(
@@ -604,6 +664,7 @@ impl Dispatcher {
         let mut flushed = 0u64;
         // Use the existing remove_at(0) API; BoundedQueue has no pop_front.
         while let Some(req) = self.queue.remove_at(0) {
+            self.live.remove(&req.key());
             req.active_count.fetch_sub(1, Ordering::Relaxed);
             let err = ServerMessage::Error {
                 stream_id: req.stream_id.0.clone(),
@@ -648,15 +709,17 @@ impl Dispatcher {
     }
 
     fn handle_force_cancel_all(&mut self) {
-        let drained: Vec<_> = self.in_flight.drain().collect();
+        let drained: Vec<_> = self.in_flight.drain().map(|(_, f)| f).collect();
         let count = drained.len() as u64;
-        for (stream_id, (cancel_tx, channel)) in drained {
+        for in_flight in drained {
+            self.live.remove(&in_flight.key);
+            let (_, stream_id) = &in_flight.key;
             let err = ServerMessage::Error {
                 stream_id: stream_id.0.clone(),
                 message: "server shutting down: deadline exceeded".into(),
             };
-            channel.push_terminal(&stream_id, err.to_json());
-            let _ = cancel_tx.send(());
+            in_flight.channel.push_terminal(stream_id, err.to_json());
+            let _ = in_flight.cancel_tx.send(());
         }
         if count > 0 {
             self.metrics.shutdown_force_cancelled_total.inc_by(count);
@@ -664,16 +727,21 @@ impl Dispatcher {
         }
     }
 
-    fn handle_cancel(&mut self, stream_id: &StreamId) {
+    fn handle_cancel(&mut self, key: StreamKey) {
+        let Some(request_id) = self.live.remove(&key) else {
+            return;
+        };
+        let (_, stream_id) = key;
+
         // Try in-flight first: signal the forwarding task to abort.
-        if let Some((cancel_tx, _channel)) = self.in_flight.remove(stream_id) {
-            let _ = cancel_tx.send(());
+        if let Some(in_flight) = self.in_flight.remove(&request_id) {
+            let _ = in_flight.cancel_tx.send(());
             tracing::debug!(stream = %stream_id, "cancelling in-flight stream");
             return;
         }
 
-        // Otherwise, try removing from the queue.
-        if let Some(req) = self.queue.remove_by_stream_id(stream_id) {
+        // Otherwise it is in the queue.
+        if let Some(req) = self.queue.remove_first(|r| r.request_id == request_id) {
             req.active_count.fetch_sub(1, Ordering::Relaxed);
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::debug!(stream = %stream_id, "cancelled queued request");
@@ -751,8 +819,14 @@ impl Dispatcher {
         let metrics = self.metrics.clone();
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.in_flight
-            .insert(req.stream_id.clone(), (cancel_tx, req.channel.clone()));
+        self.in_flight.insert(
+            req.request_id,
+            InFlight {
+                key: req.key(),
+                cancel_tx,
+                channel: req.channel.clone(),
+            },
+        );
 
         tracing::debug!(
             stream = %req.stream_id,
@@ -931,25 +1005,9 @@ fn round_2(v: f64) -> f64 {
 #[cfg(test)]
 mod drain_tests {
     use super::*;
-    use std::net::SocketAddr;
-    use std::time::Duration;
 
     fn test_config() -> Arc<Config> {
-        Arc::new(Config {
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            metrics_addr: "127.0.0.1:0".parse().unwrap(),
-            backend_addrs: vec!["127.0.0.1:9100".parse::<SocketAddr>().unwrap()],
-            hang_timeout: Duration::from_secs(5),
-            circuit_threshold: 3,
-            circuit_cooldown: Duration::from_secs(1),
-            max_queue_depth: 64,
-            max_streams_per_conn: 4,
-            max_retries: 3,
-            drain_timeout: Duration::from_millis(100),
-            connect_timeout: Duration::from_secs(3),
-            client_buffer_bytes: 262144,
-            shutdown_timeout: Duration::from_secs(5),
-        })
+        crate::test_support::config(vec!["127.0.0.1:9100".parse().unwrap()])
     }
 
     #[tokio::test]
@@ -1041,8 +1099,10 @@ mod drain_tests {
         let channel = ClientChannel::new(router.clone(), metrics.clone());
         let active_count = Arc::new(AtomicUsize::new(2));
 
-        for sid in ["s1", "s2"] {
+        for (i, sid) in ["s1", "s2"].into_iter().enumerate() {
             let req = PendingRequest {
+                conn_id: ConnId(1),
+                request_id: RequestId(i as u64),
                 stream_id: StreamId::from(sid),
                 text: "hi".into(),
                 speaker_id: 0,
@@ -1052,6 +1112,7 @@ mod drain_tests {
                 active_count: active_count.clone(),
                 tried_backends: Vec::new(),
             };
+            dispatcher.live.insert(req.key(), req.request_id);
             dispatcher.queue.push_back(req).ok().expect("queue not full");
         }
 
@@ -1060,6 +1121,7 @@ mod drain_tests {
 
         // Queue must be empty and active_count decremented twice.
         assert_eq!(dispatcher.queue.len(), 0);
+        assert!(dispatcher.live.is_empty());
         assert_eq!(active_count.load(std::sync::atomic::Ordering::Relaxed), 0);
 
         // Each request got exactly one error terminal frame on its stream.
@@ -1108,6 +1170,8 @@ mod drain_tests {
         let channel = ClientChannel::new(router, dispatcher.metrics.clone());
         let result = ForwardResult {
             backend_id: BackendId(0),
+            conn_id: ConnId(1),
+            request_id: RequestId(1),
             stream_id: StreamId::from("s1"),
             outcome: ForwardOutcome::Cancelled,
             channel,
@@ -1140,12 +1204,15 @@ mod drain_tests {
 
         let (tx1, mut rx1) = oneshot::channel();
         let (tx2, mut rx2) = oneshot::channel();
-        dispatcher
-            .in_flight
-            .insert(StreamId::from("s1"), (tx1, channel.clone()));
-        dispatcher
-            .in_flight
-            .insert(StreamId::from("s2"), (tx2, channel.clone()));
+        for (i, sid, cancel_tx) in [(1, "s1", tx1), (2, "s2", tx2)] {
+            let in_flight = InFlight {
+                key: (ConnId(1), StreamId::from(sid)),
+                cancel_tx,
+                channel: channel.clone(),
+            };
+            dispatcher.live.insert(in_flight.key.clone(), RequestId(i));
+            dispatcher.in_flight.insert(RequestId(i), in_flight);
+        }
 
         dispatcher.handle_force_cancel_all();
 
@@ -1155,6 +1222,7 @@ mod drain_tests {
 
         // in_flight is drained.
         assert!(dispatcher.in_flight.is_empty());
+        assert!(dispatcher.live.is_empty());
 
         // Each stream got one error terminal frame mentioning the deadline.
         let mut terminals = Vec::new();
@@ -1195,6 +1263,8 @@ mod drain_tests {
         let active_count = Arc::new(AtomicUsize::new(1));
 
         let req = PendingRequest {
+            conn_id: ConnId(1),
+            request_id: RequestId(1),
             stream_id: StreamId::from("late"),
             text: "still trying".into(),
             speaker_id: 0,
@@ -1261,6 +1331,8 @@ mod drain_tests {
         let channel = ClientChannel::new(router, dispatcher.metrics.clone());
         let result = ForwardResult {
             backend_id: BackendId(0),
+            conn_id: ConnId(1),
+            request_id: RequestId(1),
             stream_id: StreamId::from("s1"),
             outcome: ForwardOutcome::Cancelled,
             channel,
@@ -1279,5 +1351,168 @@ mod drain_tests {
             done_rx.try_recv().is_ok(),
             "done must fire after the last in-flight stream completes during shutdown"
         );
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::client::router::{BinaryRouter, WriteWork};
+    use futures_util::FutureExt;
+
+    /// One connection and a dispatcher whose only backend is running
+    /// request 1, stream "s1", with one retry left.
+    struct Fixture {
+        dispatcher: Dispatcher,
+        router: Arc<BinaryRouter>,
+        channel: ClientChannel,
+        active_count: Arc<AtomicUsize>,
+        cancel_rx: oneshot::Receiver<()>,
+    }
+
+    fn key(conn: u64) -> StreamKey {
+        (ConnId(conn), StreamId::from("s1"))
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let config = crate::test_support::config(vec!["127.0.0.1:9100".parse().unwrap()]);
+            let metrics = Arc::new(Metrics::new().unwrap());
+            let mut dispatcher = Dispatcher::new(config, metrics.clone());
+            let router = BinaryRouter::new(4096);
+            let channel = ClientChannel::new(router.clone(), metrics);
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+
+            dispatcher.backends[0].state = BackendState::Busy;
+            dispatcher.live.insert(key(1), RequestId(1));
+            let in_flight = InFlight {
+                key: key(1),
+                cancel_tx,
+                channel: channel.clone(),
+            };
+            dispatcher.in_flight.insert(RequestId(1), in_flight);
+            Self {
+                dispatcher,
+                router,
+                channel,
+                active_count: Arc::new(AtomicUsize::new(1)),
+                cancel_rx,
+            }
+        }
+
+        /// Submit stream "s1" the way the client reader does.
+        fn start(&mut self, conn: u64, request: u64) {
+            self.active_count.fetch_add(1, Ordering::Relaxed);
+            self.dispatcher.handle_new_request(PendingRequest {
+                conn_id: ConnId(conn),
+                request_id: RequestId(request),
+                stream_id: StreamId::from("s1"),
+                text: "hi".into(),
+                speaker_id: 0,
+                channel: self.channel.clone(),
+                retries_remaining: 1,
+                created_at: Instant::now(),
+                active_count: self.active_count.clone(),
+                tried_backends: Vec::new(),
+            });
+        }
+
+        /// Request 1's forward task reports `outcome`.
+        fn complete_first(&mut self, outcome: ForwardOutcome, retries_remaining: u32) {
+            self.dispatcher.handle_stream_completed(ForwardResult {
+                backend_id: BackendId(0),
+                conn_id: ConnId(1),
+                request_id: RequestId(1),
+                stream_id: StreamId::from("s1"),
+                outcome,
+                channel: self.channel.clone(),
+                text: "hi".into(),
+                speaker_id: 0,
+                retries_remaining,
+                created_at: Instant::now(),
+                active_count: self.active_count.clone(),
+                tried_backends: Vec::new(),
+            });
+        }
+
+        fn slots(&self) -> usize {
+            self.active_count.load(Ordering::Relaxed)
+        }
+
+        /// Types of the frames waiting for the client.
+        fn frames(&self) -> Vec<String> {
+            let mut kinds = Vec::new();
+            while let Some(Some(WriteWork::Text(json) | WriteWork::Terminal(json))) =
+                self.router.next_work().now_or_never()
+            {
+                let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+                kinds.push(v["type"].as_str().unwrap().to_owned());
+            }
+            kinds
+        }
+    }
+
+    fn success() -> ForwardOutcome {
+        ForwardOutcome::Success {
+            ttfc: std::time::Duration::from_millis(1),
+            audio_duration: 1.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_and_cancel_touch_only_their_own_connection() {
+        let mut f = Fixture::new();
+        f.start(2, 2); // same stream_id, other connection, queued
+        assert_eq!(f.dispatcher.live.len(), 2);
+
+        f.dispatcher.handle_cancel(key(3));
+        assert_eq!(f.dispatcher.queue.len(), 1);
+
+        f.dispatcher.handle_cancel(key(2));
+        assert_eq!(f.dispatcher.queue.len(), 0);
+        assert!(f.cancel_rx.try_recv().is_err());
+        assert!(f.dispatcher.in_flight.contains_key(&RequestId(1)));
+
+        f.start(2, 3);
+        f.complete_first(success(), 1);
+        assert_eq!(f.dispatcher.live, HashMap::from([(key(2), RequestId(3))]));
+        assert_eq!(f.slots(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_completion_after_reuse_sends_nothing_and_is_not_retried() {
+        for outcome in [
+            success(),
+            ForwardOutcome::BackendCrashed,
+            ForwardOutcome::BackendBusy,
+        ] {
+            let mut f = Fixture::new();
+            f.dispatcher.handle_cancel(key(1));
+            f.start(1, 2);
+            assert_eq!(f.frames(), ["queued"]);
+            f.complete_first(outcome, 1);
+
+            assert!(f.frames().is_empty());
+            assert_eq!(f.dispatcher.queue.len(), 1, "only the new request");
+            assert_eq!(f.dispatcher.live, HashMap::from([(key(1), RequestId(2))]));
+            assert_eq!(f.slots(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn id_stays_live_between_retries_and_is_freed_by_the_final_error() {
+        let mut f = Fixture::new();
+        f.complete_first(ForwardOutcome::BackendCrashed, 1);
+        f.start(1, 2);
+        assert_eq!(f.frames(), ["error"], "duplicate while awaiting retry");
+        assert_eq!(f.slots(), 1);
+        f.dispatcher.handle_cancel(key(1));
+        assert_eq!((f.dispatcher.queue.len(), f.slots()), (0, 0));
+        assert!(f.dispatcher.live.is_empty());
+
+        let mut f = Fixture::new();
+        f.complete_first(ForwardOutcome::BackendCrashed, 0);
+        assert_eq!(f.frames(), ["error"]);
+        assert!(f.dispatcher.live.is_empty());
     }
 }

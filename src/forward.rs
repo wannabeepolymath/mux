@@ -13,7 +13,7 @@ use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
 use crate::protocol::backend::BackendMessage;
 use crate::protocol::frame::encode_binary_frame;
-use crate::types::{BackendId, StreamId};
+use crate::types::{BackendId, ConnId, RequestId, StreamId};
 
 /// Outcome of a forwarding attempt.
 #[derive(Debug)]
@@ -35,6 +35,8 @@ pub enum ForwardOutcome {
 /// Full result returned to the Dispatcher, carrying request data back for retries.
 pub struct ForwardResult {
     pub backend_id: BackendId,
+    pub conn_id: ConnId,
+    pub request_id: RequestId,
     pub stream_id: StreamId,
     pub outcome: ForwardOutcome,
     pub channel: ClientChannel,
@@ -91,6 +93,8 @@ pub async fn run_forwarding(
 
     ForwardResult {
         backend_id,
+        conn_id: request.conn_id,
+        request_id: request.request_id,
         stream_id,
         outcome,
         channel: request.channel,
@@ -360,6 +364,8 @@ mod tests {
         for round in 0..12u64 {
             let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             let request = PendingRequest {
+                conn_id: ConnId::next(),
+                request_id: RequestId::next(),
                 stream_id: StreamId::from("s1"),
                 text: "hello".into(),
                 speaker_id: 0,
