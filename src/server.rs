@@ -60,3 +60,44 @@ pub async fn run_server(
     }
     // Listener drops here, freeing the port.
 }
+
+/// Stream identity, end to end: real client sockets, reader, dispatcher and
+/// forward tasks against in-process backends.
+#[cfg(test)]
+mod tests {
+    use crate::test_support::{StreamResult, TestClient, spawn_mux};
+
+    fn assert_done(result: &StreamResult, word: &str, n: usize) {
+        assert_eq!(result.terminal["type"], "done", "{result:?}");
+        assert_eq!(result.words, vec![word; n]);
+    }
+
+    #[tokio::test]
+    async fn stream_id_length_is_validated_in_bytes() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux).await;
+        let longest = format!("a{}", "é".repeat(127));
+        let too_long = "é".repeat(128);
+        assert_eq!((longest.len(), too_long.len()), (255, 256));
+
+        for bad in ["", &too_long] {
+            c.start(bad, "x").await;
+            c.cancel(bad).await;
+            for _ in 0..2 {
+                let err = c.expect_text("error").await;
+                assert_eq!(err["stream_id"], "");
+                let message = err["message"].as_str().unwrap();
+                assert!(message.contains("1 to 255 bytes"), "{message}");
+            }
+        }
+
+        // Rejected starts took no slot and the connection still works.
+        for id in [longest.as_str(), "b", "c", "d"] {
+            c.start(id, "x x").await;
+        }
+        let results = c.finish(4).await;
+        for id in [longest.as_str(), "b", "c", "d"] {
+            assert_done(&results[id], "x", 2);
+        }
+    }
+}

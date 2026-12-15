@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
 use crate::protocol::client::ClientMessage;
+use crate::protocol::frame::MAX_STREAM_ID_BYTES;
 use crate::shutdown::ShutdownPhase;
 use crate::types::StreamId;
 
@@ -67,6 +68,21 @@ pub async fn handle_client(
                 };
 
                 match parsed {
+                    // The id is not echoed: "" and over-long ids cannot tag a frame.
+                    ClientMessage::Start { stream_id, .. }
+                    | ClientMessage::Cancel { stream_id }
+                        if !(1..=MAX_STREAM_ID_BYTES).contains(&stream_id.len()) =>
+                    {
+                        let err_json = serde_json::json!({
+                            "type": "error",
+                            "stream_id": "",
+                            "message": format!(
+                                "invalid stream_id: must be 1 to {MAX_STREAM_ID_BYTES} bytes of UTF-8, got {}",
+                                stream_id.len()
+                            ),
+                        });
+                        channel.push_text(err_json.to_string());
+                    }
                     ClientMessage::Start {
                         stream_id,
                         text,

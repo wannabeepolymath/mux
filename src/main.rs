@@ -8,6 +8,8 @@ mod metrics;
 mod protocol;
 mod server;
 mod shutdown;
+#[cfg(test)]
+mod test_support;
 mod types;
 
 use std::sync::Arc;

@@ -198,9 +198,11 @@ async fn do_forward(
                                 return ForwardOutcome::ClientGone;
                             }
                             let chunk_start = Instant::now();
-                            let tagged = encode_binary_frame(&stream_id.0, &data);
-                            // Non-blocking push; drop-oldest applied inside the buffer.
-                            channel.push_chunk(stream_id, tagged);
+                            // None is unreachable: the client reader bounds the id.
+                            if let Some(tagged) = encode_binary_frame(&stream_id.0, &data) {
+                                // Non-blocking push; drop-oldest applied inside the buffer.
+                                channel.push_chunk(stream_id, tagged);
+                            }
                             metrics
                                 .chunk_forward_seconds
                                 .observe(chunk_start.elapsed().as_secs_f64());
