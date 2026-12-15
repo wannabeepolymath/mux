@@ -5,12 +5,14 @@ Chaos-resilient WebSocket multiplexer for streaming TTS.
 This repo contains:
 - `src/`: Rust multiplexer (client WebSocket server + backend dispatcher + forwarding + metrics/health)
 - `assignment/`: `mock_backend.py` and `test_client.py` used for evaluation, unmodified
-- `scripts/`: graceful-shutdown end-to-end test (`test-graceful-shutdown.sh`, which runs `shutdown_test.py`)
+- `scripts/`: graceful-shutdown end-to-end test (`test-graceful-shutdown.sh`, which runs `shutdown_test.py`),
+  and `lib.sh`, the start-up and cleanup code it shares with `run-all.sh`
 
 ## Prereqs
 
 - Rust (latest stable) + Cargo
 - Python 3.10+ (3.11+ recommended)
+- `lsof` (or `ss` on Linux), used by the scripts to check which process owns a port
 - `tmux` (optional, only for the one-command runner below)
 
 Python dependency:
@@ -30,13 +32,19 @@ separated and you can detach without killing anything.
 ./run-all.sh --calm         # backends without chaos
 ./run-all.sh --all          # full test suite
 ./run-all.sh -- --soak 120  # forward anything after `--` to test_client.py
-./run-all.sh --no-tmux      # background procs + foreground tests, logs in .run-logs/
+./run-all.sh --no-tmux      # no tmux: test output in this terminal, other logs in .run-logs/
 ```
 
 Inside tmux: detach with `Ctrl-b d`, reattach with `tmux attach -t tts-mux`,
-kill with `tmux kill-session -t tts-mux`. The script waits for each port to
-open before starting the next stage (no fixed sleeps), and refuses to start if
-one of its ports is already in use.
+kill with `tmux kill-session -t tts-mux`. Without a terminal to attach to (CI,
+for example) the script stops everything it started and fails; use `--no-tmux`
+there. That mode waits for the tests, stops everything and exits with their status.
+
+Before each stage the script waits until the process it started is itself
+listening on all of its ports: the workers and the mock health port, then the
+multiplexer's WebSocket and metrics ports. It does not request `/health` or
+`/metrics`. It stops with an error if that process exits or takes too long, or
+if a port it needs is already in use.
 
 If you'd rather run each piece by hand, the sections below cover that.
 
