@@ -4,7 +4,8 @@ Chaos-resilient WebSocket multiplexer for streaming TTS.
 
 This repo contains:
 - `src/`: Rust multiplexer (client WebSocket server + backend dispatcher + forwarding + metrics/health)
-- `assignment/`: `mock_backend.py` and `test_client.py` used for evaluation
+- `assignment/`: `mock_backend.py` and `test_client.py` used for evaluation, unmodified
+- `scripts/`: graceful-shutdown end-to-end test (`test-graceful-shutdown.sh`, which runs `shutdown_test.py`)
 
 ## Prereqs
 
@@ -15,7 +16,7 @@ This repo contains:
 Python dependency:
 
 ```bash
-python -m pip install --upgrade websockets>=13.0
+python -m pip install -r requirements.txt
 ```
 
 ## Quick start (one command)
@@ -34,7 +35,8 @@ separated and you can detach without killing anything.
 
 Inside tmux: detach with `Ctrl-b d`, reattach with `tmux attach -t tts-mux`,
 kill with `tmux kill-session -t tts-mux`. The script waits for each port to
-open before starting the next stage (no fixed sleeps).
+open before starting the next stage (no fixed sleeps), and refuses to start if
+one of its ports is already in use.
 
 If you'd rather run each piece by hand, the sections below cover that.
 
