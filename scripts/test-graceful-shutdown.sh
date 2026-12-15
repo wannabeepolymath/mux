@@ -99,4 +99,4 @@ echo ">> Mux ready (PID=$mux_pid)."
 
 # Run the python shutdown test.
 export MUX_PID=$mux_pid
-"$PY" "$ROOT/assignment/test_client.py" "ws://localhost:$MUX_PORT/v1/ws/speech" --shutdown-test
+"$PY" "$ROOT/scripts/shutdown_test.py" "ws://localhost:$MUX_PORT/v1/ws/speech"

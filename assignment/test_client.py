@@ -7,28 +7,28 @@ stream multiplexing, backpressure handling, and performance.
 
 Usage:
     # Correctness basics
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech
+    python test_client.py ws://localhost:9000/v1/ws/speech
 
     # Chaos survival (run with default chaotic mock)
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech --chaos --requests 200
+    python test_client.py ws://localhost:9000/v1/ws/speech --chaos --requests 200
 
     # Stream multiplexing
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech --multiplex
+    python test_client.py ws://localhost:9000/v1/ws/speech --multiplex
 
     # Slow consumer backpressure
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech --slow-consumer
+    python test_client.py ws://localhost:9000/v1/ws/speech --slow-consumer
 
     # Soak test (sustained load, memory check)
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech --soak 600
+    python test_client.py ws://localhost:9000/v1/ws/speech --soak 600
 
     # Kill a backend mid-test (tests circuit breaker)
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech --kill-backend 9107
+    python test_client.py ws://localhost:9000/v1/ws/speech --kill-backend 9107
 
     # Full suite
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech --all
+    python test_client.py ws://localhost:9000/v1/ws/speech --all
 
     # Performance comparison
-    python assignment/test_client.py ws://localhost:9000/v1/ws/speech --compare ws://localhost:9100/v1/ws/speech
+    python test_client.py ws://localhost:9000/v1/ws/speech --compare ws://localhost:9100/v1/ws/speech
 """
 
 import argparse
@@ -160,15 +160,8 @@ async def send_single_request(
         total_bytes = 0
         chunks = 0
 
-        deadline = start + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                result.error = "timeout"
-                return result
-            try:
-                message = await asyncio.wait_for(ws.recv(), timeout=remaining)
-            except asyncio.TimeoutError:
+        async for message in ws:
+            if time.monotonic() - start > timeout:
                 result.error = "timeout"
                 return result
 
@@ -794,10 +787,6 @@ async def suite_slow_consumer(url: str) -> SuiteResult:
 async def suite_soak(url: str, duration_seconds: int = 120, concurrency: int = 8) -> SuiteResult:
     suite = SuiteResult(name=f"Soak Test ({duration_seconds}s, {concurrency} concurrent)", passed=True, total_tests=1)
 
-    # Per-request wall-clock limit must cover queueing behind peer streams at the mux/backend,
-    # not just processing time (otherwise steady snapshots look fine while stragglers time out).
-    req_timeout = max(120.0, float(duration_seconds) + 120.0)
-
     results = []
     sem = asyncio.Semaphore(concurrency)
     stop = asyncio.Event()
@@ -809,14 +798,11 @@ async def suite_soak(url: str, duration_seconds: int = 120, concurrency: int = 8
             async with sem:
                 if stop.is_set():
                     break
-                r = await send_single_request(url, text, stream_id=f"soak-{idx}", timeout=req_timeout)
+                r = await send_single_request(url, text, stream_id=f"soak-{idx}", timeout=30.0)
                 results.append(r)
                 idx += 1
 
-    print(
-        f"  Running soak test for {duration_seconds}s with {concurrency} concurrency "
-        f"(per-request timeout {req_timeout:.0f}s)...",
-    )
+    print(f"  Running soak test for {duration_seconds}s with {concurrency} concurrency...")
     workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
 
     # Sample memory usage periodically (of the test client itself —
@@ -1000,17 +986,8 @@ async def main():
     parser.add_argument("--compare", type=str, metavar="DIRECT_URL", help="Compare overhead vs direct backend")
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--requests", type=int, default=200)
-    parser.add_argument(
-        "--shutdown-test",
-        action="store_true",
-        help="Verify graceful SIGTERM shutdown drains in-flight streams.",
-    )
 
     args = parser.parse_args()
-
-    # Shutdown test runs standalone — skip default correctness selection.
-    if args.shutdown_test:
-        sys.exit(await run_shutdown_test(args.url))
 
     # Default: run correctness if no suite specified
     if not any([args.all, args.correctness, args.chaos, args.multiplex,
@@ -1071,98 +1048,6 @@ async def main():
     print("=" * 60 + "\n")
 
     sys.exit(0 if all_passed else 1)
-
-
-async def run_shutdown_test(ws_url: str) -> int:
-    """
-    Verify graceful shutdown by:
-      1) Starting a long-text stream on connection A.
-      2) Reading MUX_PID from env (orchestrator script sets this).
-      3) Sending SIGTERM to the mux.
-      4) Asserting connection A receives at least one chunk + a `done` frame
-         (not `error`), proving the in-flight stream completes naturally.
-      5) Trying to open a brand-new connection B — expecting refused
-         (listener dropped, port freed).
-      6) Sending a new `start` on A after SIGTERM — expecting an `error` text
-         frame mentioning "server shutting down".
-
-    Returns 0 on PASS, 1 on FAIL, 2 on misconfiguration (no MUX_PID).
-    """
-    mux_pid = os.environ.get("MUX_PID")
-    if not mux_pid:
-        print("MUX_PID not set; run via scripts/test-graceful-shutdown.sh")
-        return 2
-    mux_pid = int(mux_pid)
-
-    long_text = "The quick brown fox jumps over the lazy dog. " * 8
-
-    async with websockets.connect(ws_url) as ws_a:
-        # Start a long stream.
-        await ws_a.send(json.dumps({
-            "type": "start",
-            "stream_id": "drain-me",
-            "text": long_text,
-            "speaker_id": 0,
-        }))
-
-        # Wait for `queued` ack.
-        ack = json.loads(await ws_a.recv())
-        assert ack["type"] == "queued", f"expected queued, got {ack}"
-
-        # Wait for the first audio chunk so we know the stream is dispatched.
-        while True:
-            msg = await ws_a.recv()
-            if isinstance(msg, (bytes, bytearray)):
-                break
-            parsed = json.loads(msg)
-            if parsed.get("type") == "error":
-                print(f"FAIL: pre-shutdown error: {parsed}")
-                return 1
-
-        # Stream is in flight. Send SIGTERM to the mux.
-        os.kill(mux_pid, signal.SIGTERM)
-
-        # Try a new connection — should be refused (listener dropped).
-        try:
-            await asyncio.wait_for(websockets.connect(ws_url), timeout=2.0)
-            print("FAIL: mux still accepting new connections after SIGTERM")
-            return 1
-        except (ConnectionRefusedError, OSError, asyncio.TimeoutError, websockets.WebSocketException):
-            pass  # expected
-
-        # Try a new `start` on connection A — should get error.
-        await ws_a.send(json.dumps({
-            "type": "start",
-            "stream_id": "after-sig",
-            "text": "should fail",
-            "speaker_id": 0,
-        }))
-
-        got_after_sig_error = False
-        got_done_for_drain = False
-
-        # Drain the connection until the server closes it.
-        try:
-            while True:
-                msg = await asyncio.wait_for(ws_a.recv(), timeout=60.0)
-                if isinstance(msg, (bytes, bytearray)):
-                    continue
-                parsed = json.loads(msg)
-                if parsed.get("type") == "done" and parsed.get("stream_id") == "drain-me":
-                    got_done_for_drain = True
-                elif parsed.get("type") == "error" and parsed.get("stream_id") == "after-sig":
-                    got_after_sig_error = True
-        except (websockets.ConnectionClosed, asyncio.TimeoutError):
-            pass
-
-        if not got_done_for_drain:
-            print("FAIL: in-flight stream did not receive done after SIGTERM")
-            return 1
-        if not got_after_sig_error:
-            print("FAIL: post-SIGTERM start did not receive error frame")
-            return 1
-        print("PASS: graceful shutdown verified")
-        return 0
 
 
 if __name__ == "__main__":
