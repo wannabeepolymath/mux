@@ -180,12 +180,11 @@ mod tests {
         // while the new one is live.
         c.start("s1", &text("new", 20)).await;
 
-        let result = c.finish(1).await.remove("s1").unwrap();
-        assert_eq!(result.terminal["type"], "done", "{result:?}");
+        // Old audio may already be on the wire, but none follows the new ack.
+        c.expect_text("queued").await;
+        let result = &c.finish(1).await["s1"];
+        assert_done(result, "new", 20);
         assert_eq!(result.terminal["audio_duration"], 20.0);
-        // Audio buffered before the cancel may still be delivered first.
-        let new = result.words.iter().filter(|w| *w == "new").count();
-        assert_eq!(new, 20);
     }
 
     #[tokio::test]

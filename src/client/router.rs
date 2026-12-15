@@ -5,13 +5,15 @@ use bytes::Bytes;
 use tokio::sync::Notify;
 
 use crate::metrics::Metrics;
-use crate::types::StreamId;
+use crate::types::{RequestId, StreamId};
 
 use super::buffer::{StreamBuffer, StreamEvent};
 
 #[derive(Debug)]
 pub(crate) struct RouterState {
-    pub text: VecDeque<String>,
+    /// Frames sent ahead of any stream's; an ack carries its request.
+    pub text: VecDeque<(Option<RequestId>, String)>,
+    /// One entry per stream id that has an owner or unsent frames.
     pub streams: HashMap<StreamId, StreamBuffer>,
     pub drain_order: VecDeque<StreamId>,
     pub closed: bool,
@@ -60,7 +62,7 @@ impl BinaryRouter {
 
             {
                 let mut s = self.state.lock().expect("router mutex poisoned");
-                if let Some(t) = s.text.pop_front() {
+                if let Some((_, t)) = s.text.pop_front() {
                     return Some(WriteWork::Text(t));
                 }
                 if let Some(sid) = s.drain_order.pop_front() {
@@ -71,11 +73,11 @@ impl BinaryRouter {
                     let event = buf
                         .pop()
                         .expect("drain_order only contains non-empty buffers");
-                    let was_terminal = matches!(event, StreamEvent::Terminal(_));
+                    let ended = buf.owner.is_none();
                     let buf_empty = buf.is_empty();
                     if !buf_empty {
                         s.drain_order.push_back(sid.clone());
-                    } else if was_terminal {
+                    } else if ended {
                         s.streams.remove(&sid);
                     }
                     return Some(match event {
@@ -105,18 +107,58 @@ impl ClientChannel {
         Self { router, metrics }
     }
 
-    pub fn push_chunk(&self, stream_id: &StreamId, chunk: Bytes) {
-        let dropped;
+    /// Make `request_id` the owner of `stream_id` and queue its ack.
+    pub fn open(&self, stream_id: &StreamId, request_id: RequestId, ack: String) {
         {
             let mut s = self.router.state.lock().expect("router mutex poisoned");
             if s.closed {
                 return;
             }
             let cap = self.router.cap_bytes;
-            let buf = s
-                .streams
+            s.streams
                 .entry(stream_id.clone())
-                .or_insert_with(|| StreamBuffer::new(cap));
+                .or_insert_with(|| StreamBuffer::new(cap))
+                .owner = Some(request_id);
+            s.text.push_back((Some(request_id), ack));
+        }
+        self.router.notify.notify_one();
+    }
+
+    /// End the stream's current request without a terminal frame: its unsent
+    /// frames are dropped and later chunks from it are ignored.
+    pub fn discard(&self, stream_id: &StreamId) {
+        let mut guard = self.router.state.lock().expect("router mutex poisoned");
+        let s = &mut *guard;
+        let Some(buf) = s.streams.get_mut(stream_id) else {
+            return;
+        };
+        let Some(owner) = buf.owner.take() else {
+            return;
+        };
+        buf.discard_unfinished();
+        if buf.is_empty() {
+            s.streams.remove(stream_id);
+            s.drain_order.retain(|sid| sid != stream_id);
+        }
+        s.text.retain(|(request, _)| *request != Some(owner));
+    }
+
+    /// Queue audio for the client, unless `request_id` no longer owns the
+    /// stream: its attempt may not have noticed yet that it was cancelled.
+    pub fn push_chunk(&self, stream_id: &StreamId, request_id: RequestId, chunk: Bytes) {
+        let dropped;
+        {
+            let mut s = self.router.state.lock().expect("router mutex poisoned");
+            if s.closed {
+                return;
+            }
+            let Some(buf) = s
+                .streams
+                .get_mut(stream_id)
+                .filter(|buf| buf.owner == Some(request_id))
+            else {
+                return;
+            };
             let was_empty = buf.is_empty();
             dropped = buf.push_chunk(chunk);
             if was_empty {
@@ -134,6 +176,8 @@ impl ClientChannel {
         self.router.notify.notify_one();
     }
 
+    /// Queue the stream's last frame. Also ends a request that was rejected
+    /// before it owned the stream, so it is not checked against the owner.
     pub fn push_terminal(&self, stream_id: &StreamId, json: String) {
         {
             let mut s = self.router.state.lock().expect("router mutex poisoned");
@@ -147,6 +191,7 @@ impl ClientChannel {
                 .or_insert_with(|| StreamBuffer::new(cap));
             let was_empty = buf.is_empty();
             buf.push_terminal(json);
+            buf.owner = None;
             if was_empty {
                 s.drain_order.push_back(stream_id.clone());
             }
@@ -160,7 +205,7 @@ impl ClientChannel {
             if s.closed {
                 return;
             }
-            s.text.push_back(json);
+            s.text.push_back((None, json));
         }
         self.router.notify.notify_one();
     }
@@ -187,6 +232,16 @@ mod tests {
         (r, c)
     }
 
+    const REQ: RequestId = RequestId(1);
+
+    /// Open a stream for `REQ` with its ack already sent.
+    async fn open(r: &Arc<BinaryRouter>, c: &ClientChannel, id: &str) -> StreamId {
+        let sid = StreamId::from(id);
+        c.open(&sid, REQ, "ack".into());
+        assert!(matches!(r.next_work().await, Some(WriteWork::Text(_))));
+        sid
+    }
+
     #[tokio::test]
     async fn push_text_drained_immediately() {
         let (r, c) = mk();
@@ -200,8 +255,8 @@ mod tests {
     #[tokio::test]
     async fn push_chunk_then_drain() {
         let (r, c) = mk();
-        let sid = StreamId::from("s1");
-        c.push_chunk(&sid, Bytes::from_static(b"abc"));
+        let sid = open(&r, &c, "s1").await;
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"abc"));
         match r.next_work().await.unwrap() {
             WriteWork::Chunk(b) => assert_eq!(&b[..], b"abc"),
             _ => panic!("expected Chunk"),
@@ -211,9 +266,9 @@ mod tests {
     #[tokio::test]
     async fn chunks_then_terminal_in_order() {
         let (r, c) = mk();
-        let sid = StreamId::from("s1");
-        c.push_chunk(&sid, Bytes::from_static(b"a"));
-        c.push_chunk(&sid, Bytes::from_static(b"b"));
+        let sid = open(&r, &c, "s1").await;
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"a"));
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"b"));
         c.push_terminal(&sid, "done".into());
         assert!(matches!(r.next_work().await.unwrap(), WriteWork::Chunk(_)));
         assert!(matches!(r.next_work().await.unwrap(), WriteWork::Chunk(_)));
@@ -226,12 +281,12 @@ mod tests {
     #[tokio::test]
     async fn two_streams_round_robin() {
         let (r, c) = mk();
-        let s1 = StreamId::from("s1");
-        let s2 = StreamId::from("s2");
-        c.push_chunk(&s1, Bytes::from_static(b"1a"));
-        c.push_chunk(&s2, Bytes::from_static(b"2a"));
-        c.push_chunk(&s1, Bytes::from_static(b"1b"));
-        c.push_chunk(&s2, Bytes::from_static(b"2b"));
+        let s1 = open(&r, &c, "s1").await;
+        let s2 = open(&r, &c, "s2").await;
+        c.push_chunk(&s1, REQ, Bytes::from_static(b"1a"));
+        c.push_chunk(&s2, REQ, Bytes::from_static(b"2a"));
+        c.push_chunk(&s1, REQ, Bytes::from_static(b"1b"));
+        c.push_chunk(&s2, REQ, Bytes::from_static(b"2b"));
 
         let mut out: Vec<Vec<u8>> = Vec::new();
         for _ in 0..4 {
@@ -259,10 +314,10 @@ mod tests {
     async fn drop_oldest_increments_metric() {
         let m = Arc::new(Metrics::new().unwrap());
         let r = BinaryRouter::new(100);
-        let c = ClientChannel::new(r, m.clone());
-        let sid = StreamId::from("s1");
-        c.push_chunk(&sid, Bytes::from(vec![0u8; 60]));
-        c.push_chunk(&sid, Bytes::from(vec![0u8; 60]));
+        let c = ClientChannel::new(r.clone(), m.clone());
+        let sid = open(&r, &c, "s1").await;
+        c.push_chunk(&sid, REQ, Bytes::from(vec![0u8; 60]));
+        c.push_chunk(&sid, REQ, Bytes::from(vec![0u8; 60]));
         assert_eq!(m.backpressure_drops_total.get(), 1);
     }
 
@@ -273,5 +328,24 @@ mod tests {
         r.close();
         assert!(matches!(r.next_work().await, Some(WriteWork::Text(_))));
         assert!(r.next_work().await.is_none());
+    }
+
+    /// Discarding one stream must leave the others' turns intact, and no entry
+    /// may outlive its request.
+    #[tokio::test]
+    async fn discard_leaves_other_streams_and_no_residue() {
+        let (r, c) = mk();
+        let s1 = open(&r, &c, "s1").await;
+        let s2 = open(&r, &c, "s2").await;
+        c.push_chunk(&s1, REQ, Bytes::from_static(b"1a"));
+        c.push_chunk(&s2, REQ, Bytes::from_static(b"2a"));
+        c.discard(&s1);
+        c.push_chunk(&s1, REQ, Bytes::from_static(b"1b"));
+        c.push_terminal(&s2, "done".into());
+
+        assert!(matches!(r.next_work().await, Some(WriteWork::Chunk(b)) if &b[..] == b"2a"));
+        assert!(matches!(r.next_work().await, Some(WriteWork::Terminal(_))));
+        let s = r.state.lock().unwrap();
+        assert!(s.streams.is_empty() && s.drain_order.is_empty() && s.text.is_empty());
     }
 }

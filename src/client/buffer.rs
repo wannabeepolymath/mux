@@ -1,6 +1,8 @@
 use bytes::Bytes;
 use std::collections::VecDeque;
 
+use crate::types::RequestId;
+
 #[derive(Debug)]
 pub enum StreamEvent {
     Chunk(Bytes),
@@ -9,6 +11,8 @@ pub enum StreamEvent {
 
 #[derive(Debug)]
 pub struct StreamBuffer {
+    /// The request now allowed to add chunks; none once it has ended.
+    pub owner: Option<RequestId>,
     queue: VecDeque<StreamEvent>,
     bytes: usize,
     cap_bytes: usize,
@@ -19,6 +23,7 @@ pub struct StreamBuffer {
 impl StreamBuffer {
     pub fn new(cap_bytes: usize) -> Self {
         Self {
+            owner: None,
             queue: VecDeque::new(),
             bytes: 0,
             cap_bytes,
@@ -61,6 +66,15 @@ impl StreamBuffer {
             self.bytes -= b.len();
         }
         Some(event)
+    }
+
+    /// Drop everything after the last terminal: the frames of the request that
+    /// has not finished. What is left belongs to earlier requests.
+    pub fn discard_unfinished(&mut self) {
+        while let Some(StreamEvent::Chunk(chunk)) = self.queue.back() {
+            self.bytes -= chunk.len();
+            self.queue.pop_back();
+        }
     }
 
     pub fn is_empty(&self) -> bool {

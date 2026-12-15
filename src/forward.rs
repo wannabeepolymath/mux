@@ -72,6 +72,7 @@ pub async fn run_forwarding(
     let outcome = do_forward(
         &mut ws,
         &stream_id,
+        request.request_id,
         &request.text,
         request.speaker_id,
         &request.channel,
@@ -108,6 +109,7 @@ pub async fn run_forwarding(
 async fn do_forward(
     ws: &mut BackendWs,
     stream_id: &StreamId,
+    request_id: RequestId,
     text: &str,
     speaker_id: u32,
     channel: &ClientChannel,
@@ -202,7 +204,7 @@ async fn do_forward(
                             // None is unreachable: the client reader bounds the id.
                             if let Some(tagged) = encode_binary_frame(&stream_id.0, &data) {
                                 // Non-blocking push; drop-oldest applied inside the buffer.
-                                channel.push_chunk(stream_id, tagged);
+                                channel.push_chunk(stream_id, request_id, tagged);
                             }
                             metrics
                                 .chunk_forward_seconds

@@ -272,7 +272,7 @@ impl Dispatcher {
             stream_id: key.1.0.clone(),
             queue_depth,
         };
-        channel.push_text(ack.to_json());
+        channel.open(&key.1, request_id, ack.to_json());
         self.live.insert(key, request_id);
 
         self.metrics.queue_depth.set(self.queue.len() as i64);
@@ -729,6 +729,7 @@ impl Dispatcher {
 
         // Try in-flight first: signal the forwarding task to abort.
         if let Some(in_flight) = self.in_flight.remove(&request_id) {
+            in_flight.channel.discard(&stream_id);
             let _ = in_flight.cancel_tx.send(());
             tracing::debug!(stream = %stream_id, "cancelling in-flight stream");
             return;
@@ -736,6 +737,7 @@ impl Dispatcher {
 
         // Otherwise it is in the queue.
         if let Some(req) = self.queue.remove_first(|r| r.request_id == request_id) {
+            req.channel.discard(&stream_id);
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::debug!(stream = %stream_id, "cancelled queued request");
         }
@@ -1414,9 +1416,10 @@ mod identity_tests {
         }
 
         /// The forward task of stream "s1" passes on one chunk.
-        fn audio(&mut self, conn: u64, _request: u64, word: &str) {
+        fn audio(&mut self, conn: u64, request: u64, word: &str) {
             let chunk = bytes::Bytes::copy_from_slice(word.as_bytes());
-            self.channel(conn).push_chunk(&StreamId::from("s1"), chunk);
+            self.channel(conn)
+                .push_chunk(&StreamId::from("s1"), RequestId(request), chunk);
         }
 
         /// The forward task of stream "s1" reports `outcome`.
@@ -1612,5 +1615,49 @@ mod identity_tests {
             assert_eq!(backend.circuit.consecutive_failures(), failures, "{label}");
             assert_eq!(backend.state, BackendState::Connecting, "{label}");
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_discards_buffered_frames_and_shuts_out_the_old_attempt() {
+        let mut f = Fixture::new();
+        f.audio(1, 1, "old");
+        f.dispatcher.handle_cancel(key(1));
+        f.audio(1, 1, "late");
+        assert!(f.frames(1).is_empty());
+
+        // Same id again while the old attempt has still not seen the cancel.
+        f.start(1, 2);
+        f.audio(1, 1, "later");
+        f.complete(1, 1, success(), 1);
+        f.run_next();
+        f.audio(1, 2, "new");
+        f.complete(1, 2, success(), 1);
+        assert_eq!(f.frames(1), ["queued", "new", "done"]);
+
+        // Cancelled before the writer got to its ack.
+        f.start(1, 3);
+        f.dispatcher.handle_cancel(key(1));
+        assert!(f.frames(1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_the_unsent_tail_of_a_finished_stream_with_the_same_id() {
+        let mut f = Fixture::new();
+        f.audio(1, 1, "tail");
+        f.complete(1, 1, success(), 1);
+        f.start(1, 2);
+        f.run_next();
+        f.audio(1, 2, "cancelled");
+        f.dispatcher.handle_cancel(key(1));
+        assert_eq!(f.frames(1), ["tail", "done"]);
+    }
+
+    #[tokio::test]
+    async fn force_cancel_then_success_sends_one_terminal() {
+        let mut f = Fixture::new();
+        f.dispatcher.handle_force_cancel_all();
+        f.audio(1, 1, "late");
+        f.complete(1, 1, success(), 1);
+        assert_eq!(f.frames(1), ["error"]);
     }
 }
