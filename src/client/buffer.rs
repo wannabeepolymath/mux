@@ -200,4 +200,18 @@ mod tests {
         assert_eq!(b.take_and_reset_drop_count(), 0);
         assert_eq!(b.total_drops(), 1);
     }
+
+    #[test]
+    fn discard_unfinished_stops_at_the_last_terminal() {
+        let mut b = StreamBuffer::new(300);
+        b.push_chunk(chunk(100));
+        b.push_terminal("done".into());
+        b.push_chunk(chunk(50));
+        b.push_chunk(chunk(50));
+        b.discard_unfinished();
+        assert_eq!(b.bytes(), 100, "discarded bytes must not count to the cap");
+        assert!(matches!(b.pop(), Some(StreamEvent::Chunk(_))));
+        assert!(matches!(b.pop(), Some(StreamEvent::Terminal(_))));
+        assert!(b.is_empty());
+    }
 }

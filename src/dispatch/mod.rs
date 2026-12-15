@@ -1689,6 +1689,11 @@ mod identity_tests {
     #[tokio::test]
     async fn disconnect_releases_only_that_connections_requests() {
         let mut f = Fixture::new();
+        f.start(3, 4);
+        f.dispatcher.handle_client_disconnected(ConnId(3));
+        assert!(f.cancel_rx.try_recv().is_err());
+        assert!(f.dispatcher.in_flight.contains_key(&RequestId(1)));
+
         f.submit(1, 2, "s2", "hi");
         f.start(2, 3); // same stream_id as the in-flight one
         f.dispatcher.handle_client_disconnected(ConnId(1));
