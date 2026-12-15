@@ -279,21 +279,16 @@ impl Dispatcher {
         self.try_dispatch();
     }
 
-    fn handle_stream_completed(&mut self, mut result: ForwardResult) {
+    fn handle_stream_completed(&mut self, result: ForwardResult) {
         let backend_idx = result.backend_id.0;
-        // Stream is no longer in-flight (either succeeded, failed, or cancelled).
-        // Remove the cancel handle now to free resources.
-        self.in_flight.remove(&result.request_id);
-
-        let key = (result.conn_id, result.stream_id.clone());
-        let owner = self.live.get(&key);
-        if owner.is_some_and(|id| *id != result.request_id) {
-            // Cancelled, and the client already reused the id. However this
-            // attempt ended, a frame or a retry would hit the newer stream.
-            result.outcome = ForwardOutcome::Cancelled;
-        } else {
+        // Without an entry the request already ended for its client: cancelled,
+        // force-cancelled or disconnected. The outcome then only counts for the
+        // backend: no frame, no retry, and the id may belong to a newer request.
+        let in_flight = self.in_flight.remove(&result.request_id);
+        let wanted = in_flight.is_some();
+        if let Some(in_flight) = in_flight {
             // Terminal unless an arm below requeues it.
-            self.live.remove(&key);
+            self.live.remove(&in_flight.key);
         }
 
         debug_assert!(
@@ -344,9 +339,11 @@ impl Dispatcher {
                     total_time: round_2(total_time),
                     rtf: round_2(rtf),
                 };
-                result
-                    .channel
-                    .push_terminal(&result.stream_id, done.to_json());
+                if wanted {
+                    result
+                        .channel
+                        .push_terminal(&result.stream_id, done.to_json());
+                }
 
                 tracing::debug!(
                     stream = %result.stream_id,
@@ -372,25 +369,27 @@ impl Dispatcher {
                 tracing::debug!(
                     stream = %result.stream_id,
                     backend = %result.backend_id,
-                    "backend busy, requeue without penalty"
+                    "backend busy, no penalty"
                 );
 
-                let mut tried = result.tried_backends;
-                if !tried.contains(&result.backend_id) {
-                    tried.push(result.backend_id);
+                if wanted {
+                    let mut tried = result.tried_backends;
+                    if !tried.contains(&result.backend_id) {
+                        tried.push(result.backend_id);
+                    }
+                    let retry = PendingRequest {
+                        conn_id: result.conn_id,
+                        request_id: result.request_id,
+                        stream_id: result.stream_id,
+                        text: result.text,
+                        speaker_id: result.speaker_id,
+                        channel: result.channel,
+                        retries_remaining: result.retries_remaining,
+                        created_at: result.created_at,
+                        tried_backends: tried,
+                    };
+                    self.requeue(retry);
                 }
-                let retry = PendingRequest {
-                    conn_id: result.conn_id,
-                    request_id: result.request_id,
-                    stream_id: result.stream_id,
-                    text: result.text,
-                    speaker_id: result.speaker_id,
-                    channel: result.channel,
-                    retries_remaining: result.retries_remaining,
-                    created_at: result.created_at,
-                    tried_backends: tried,
-                };
-                self.requeue(retry);
 
                 self.spawn_reconnect_if_circuit_allows(result.backend_id);
             }
@@ -436,7 +435,9 @@ impl Dispatcher {
                     "forwarding failed"
                 );
 
-                if result.retries_remaining > 0 {
+                if !wanted {
+                    tracing::debug!(stream = %result.stream_id, "stream already ended, not retrying");
+                } else if result.retries_remaining > 0 {
                     self.metrics
                         .requests_total
                         .with_label_values(&["retry"])
@@ -1585,6 +1586,31 @@ mod identity_tests {
             }
             let expected = ["queued", "queued", "queued", "queued", "error"];
             assert_eq!(f.frames(1), expected, "after {label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_the_post_failure_drain_is_final() {
+        // Outcome, and whether it counts as a failure of the backend.
+        for (outcome, failures) in [
+            (ForwardOutcome::BackendCrashed, 1),
+            (ForwardOutcome::BackendHung, 1),
+            (ForwardOutcome::MalformedResponse("x".into()), 1),
+            (ForwardOutcome::BackendBusy, 0),
+            (success(), 0),
+        ] {
+            let label = format!("{outcome:?}");
+            let mut f = Fixture::new();
+            f.dispatcher.handle_drain_started(BackendId(0));
+            f.dispatcher.handle_cancel(key(1));
+            f.complete(1, 1, outcome, 1);
+
+            assert!(f.frames(1).is_empty(), "{label}");
+            assert_eq!(f.dispatcher.queue.len(), 0, "retried after {label}");
+            assert!(f.dispatcher.live.is_empty(), "{label}");
+            let backend = &f.dispatcher.backends[0];
+            assert_eq!(backend.circuit.consecutive_failures(), failures, "{label}");
+            assert_eq!(backend.state, BackendState::Connecting, "{label}");
         }
     }
 }
