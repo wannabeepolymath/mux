@@ -245,14 +245,8 @@ impl Dispatcher {
             return;
         }
 
+        let channel = req.channel.clone();
         let queue_depth = self.queue.len();
-
-        let ack = ServerMessage::Queued {
-            stream_id: req.stream_id.0.clone(),
-            queue_depth,
-        };
-        req.channel.push_text(ack.to_json());
-
         if let Err(req) = self.queue.push_back(req) {
             req.active_count.fetch_sub(1, Ordering::Relaxed);
             self.metrics
@@ -270,6 +264,11 @@ impl Dispatcher {
             req.channel.push_terminal(&req.stream_id, err.to_json());
             return;
         }
+        let ack = ServerMessage::Queued {
+            stream_id: key.1.0.clone(),
+            queue_depth,
+        };
+        channel.push_text(ack.to_json());
         self.live.insert(key, request_id);
 
         self.metrics.queue_depth.set(self.queue.len() as i64);
@@ -534,11 +533,8 @@ impl Dispatcher {
 
     /// Put a request back at the head of the queue for another attempt.
     fn requeue(&mut self, retry: PendingRequest) {
-        let key = retry.key();
-        let request_id = retry.request_id;
-        if self.queue.push_front(retry).is_ok() {
-            self.live.insert(key, request_id);
-        }
+        self.live.insert(retry.key(), retry.request_id);
+        self.queue.push_front(retry);
         self.metrics.queue_depth.set(self.queue.len() as i64);
     }
 
@@ -798,7 +794,7 @@ impl Dispatcher {
                     backend = %backend_id,
                     "dispatch_to called but no warm slot — re-queueing"
                 );
-                let _ = self.queue.push_front(req);
+                self.queue.push_front(req);
                 self.metrics.queue_depth.set(self.queue.len() as i64);
                 return;
             }
@@ -1360,12 +1356,11 @@ mod identity_tests {
     use crate::client::router::{BinaryRouter, WriteWork};
     use futures_util::FutureExt;
 
-    /// One connection and a dispatcher whose only backend is running
-    /// request 1, stream "s1", with one retry left.
+    /// A dispatcher whose only backend is running request 1, stream "s1" of
+    /// connection 1. Connections are created on first use.
     struct Fixture {
         dispatcher: Dispatcher,
-        router: Arc<BinaryRouter>,
-        channel: ClientChannel,
+        conns: HashMap<u64, (Arc<BinaryRouter>, ClientChannel)>,
         active_count: Arc<AtomicUsize>,
         cancel_rx: oneshot::Receiver<()>,
     }
@@ -1378,38 +1373,38 @@ mod identity_tests {
         fn new() -> Self {
             let config = crate::test_support::config(vec!["127.0.0.1:9100".parse().unwrap()]);
             let metrics = Arc::new(Metrics::new().unwrap());
-            let mut dispatcher = Dispatcher::new(config, metrics.clone());
-            let router = BinaryRouter::new(4096);
-            let channel = ClientChannel::new(router.clone(), metrics);
-            let (cancel_tx, cancel_rx) = oneshot::channel();
-
-            dispatcher.backends[0].state = BackendState::Busy;
-            dispatcher.live.insert(key(1), RequestId(1));
-            let in_flight = InFlight {
-                key: key(1),
-                cancel_tx,
-                channel: channel.clone(),
+            let mut f = Self {
+                dispatcher: Dispatcher::new(config, metrics),
+                conns: HashMap::new(),
+                active_count: Arc::new(AtomicUsize::new(0)),
+                cancel_rx: oneshot::channel().1,
             };
-            dispatcher.in_flight.insert(RequestId(1), in_flight);
-            Self {
-                dispatcher,
-                router,
-                channel,
-                active_count: Arc::new(AtomicUsize::new(1)),
-                cancel_rx,
-            }
+            f.start(1, 1);
+            f.run_next();
+            assert_eq!(f.frames(1), ["queued"]);
+            f
         }
 
-        /// Submit stream "s1" the way the client reader does.
-        fn start(&mut self, conn: u64, request: u64) {
+        fn channel(&mut self, conn: u64) -> ClientChannel {
+            let metrics = self.dispatcher.metrics.clone();
+            let (_, channel) = self.conns.entry(conn).or_insert_with(|| {
+                let router = BinaryRouter::new(4096);
+                (router.clone(), ClientChannel::new(router, metrics))
+            });
+            channel.clone()
+        }
+
+        /// Submit a request the way the client reader does.
+        fn submit(&mut self, conn: u64, request: u64, stream: &str, text: &str) {
             self.active_count.fetch_add(1, Ordering::Relaxed);
+            let channel = self.channel(conn);
             self.dispatcher.handle_new_request(PendingRequest {
                 conn_id: ConnId(conn),
                 request_id: RequestId(request),
-                stream_id: StreamId::from("s1"),
-                text: "hi".into(),
+                stream_id: StreamId::from(stream),
+                text: text.into(),
                 speaker_id: 0,
-                channel: self.channel.clone(),
+                channel,
                 retries_remaining: 1,
                 created_at: Instant::now(),
                 active_count: self.active_count.clone(),
@@ -1417,18 +1412,45 @@ mod identity_tests {
             });
         }
 
-        /// Request 1's forward task reports `outcome`.
-        fn complete_first(&mut self, outcome: ForwardOutcome, retries_remaining: u32) {
+        fn start(&mut self, conn: u64, request: u64) {
+            self.submit(conn, request, "s1", "hi");
+        }
+
+        /// Put the request at the head of the queue on the backend, without a
+        /// forward task: the test plays that part.
+        fn run_next(&mut self) {
+            let req = self.dispatcher.queue.remove_at(0).unwrap();
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            self.cancel_rx = cancel_rx;
+            self.dispatcher.backends[0].state = BackendState::Busy;
+            let in_flight = InFlight {
+                key: req.key(),
+                cancel_tx,
+                channel: req.channel,
+            };
+            self.dispatcher.in_flight.insert(req.request_id, in_flight);
+        }
+
+        /// The forward task of stream "s1" passes on one chunk.
+        fn audio(&mut self, conn: u64, _request: u64, word: &str) {
+            let chunk = bytes::Bytes::copy_from_slice(word.as_bytes());
+            self.channel(conn).push_chunk(&StreamId::from("s1"), chunk);
+        }
+
+        /// The forward task of stream "s1" reports `outcome`.
+        fn complete(&mut self, conn: u64, request: u64, outcome: ForwardOutcome, retries: u32) {
+            let channel = self.channel(conn);
+            self.dispatcher.backends[0].state = BackendState::Draining;
             self.dispatcher.handle_stream_completed(ForwardResult {
                 backend_id: BackendId(0),
-                conn_id: ConnId(1),
-                request_id: RequestId(1),
+                conn_id: ConnId(conn),
+                request_id: RequestId(request),
                 stream_id: StreamId::from("s1"),
                 outcome,
-                channel: self.channel.clone(),
+                channel,
                 text: "hi".into(),
                 speaker_id: 0,
-                retries_remaining,
+                retries_remaining: retries,
                 created_at: Instant::now(),
                 active_count: self.active_count.clone(),
                 tried_backends: Vec::new(),
@@ -1439,16 +1461,19 @@ mod identity_tests {
             self.active_count.load(Ordering::Relaxed)
         }
 
-        /// Types of the frames waiting for the client.
-        fn frames(&self) -> Vec<String> {
-            let mut kinds = Vec::new();
-            while let Some(Some(WriteWork::Text(json) | WriteWork::Terminal(json))) =
-                self.router.next_work().now_or_never()
-            {
-                let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-                kinds.push(v["type"].as_str().unwrap().to_owned());
+        /// What waits for the client: text frames by type, chunks by payload.
+        fn frames(&self, conn: u64) -> Vec<String> {
+            let mut frames = Vec::new();
+            while let Some(Some(work)) = self.conns[&conn].0.next_work().now_or_never() {
+                frames.push(match work {
+                    WriteWork::Chunk(b) => String::from_utf8(b.to_vec()).unwrap(),
+                    WriteWork::Text(json) | WriteWork::Terminal(json) => {
+                        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+                        v["type"].as_str().unwrap().to_owned()
+                    }
+                });
             }
-            kinds
+            frames
         }
     }
 
@@ -1474,7 +1499,7 @@ mod identity_tests {
         assert!(f.dispatcher.in_flight.contains_key(&RequestId(1)));
 
         f.start(2, 3);
-        f.complete_first(success(), 1);
+        f.complete(1, 1, success(), 1);
         assert_eq!(f.dispatcher.live, HashMap::from([(key(2), RequestId(3))]));
         assert_eq!(f.slots(), 1);
     }
@@ -1489,10 +1514,10 @@ mod identity_tests {
             let mut f = Fixture::new();
             f.dispatcher.handle_cancel(key(1));
             f.start(1, 2);
-            assert_eq!(f.frames(), ["queued"]);
-            f.complete_first(outcome, 1);
+            assert_eq!(f.frames(1), ["queued"]);
+            f.complete(1, 1, outcome, 1);
 
-            assert!(f.frames().is_empty());
+            assert!(f.frames(1).is_empty());
             assert_eq!(f.dispatcher.queue.len(), 1, "only the new request");
             assert_eq!(f.dispatcher.live, HashMap::from([(key(1), RequestId(2))]));
             assert_eq!(f.slots(), 1);
@@ -1502,17 +1527,39 @@ mod identity_tests {
     #[tokio::test]
     async fn id_stays_live_between_retries_and_is_freed_by_the_final_error() {
         let mut f = Fixture::new();
-        f.complete_first(ForwardOutcome::BackendCrashed, 1);
+        f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
         f.start(1, 2);
-        assert_eq!(f.frames(), ["error"], "duplicate while awaiting retry");
+        assert_eq!(f.frames(1), ["error"], "duplicate while awaiting retry");
         assert_eq!(f.slots(), 1);
         f.dispatcher.handle_cancel(key(1));
         assert_eq!((f.dispatcher.queue.len(), f.slots()), (0, 0));
         assert!(f.dispatcher.live.is_empty());
 
         let mut f = Fixture::new();
-        f.complete_first(ForwardOutcome::BackendCrashed, 0);
-        assert_eq!(f.frames(), ["error"]);
+        f.complete(1, 1, ForwardOutcome::BackendCrashed, 0);
+        assert_eq!(f.frames(1), ["error"]);
         assert!(f.dispatcher.live.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_survives_a_full_queue_and_admission_stays_bounded() {
+        let mut f = Fixture::new();
+        let depth = f.dispatcher.config.max_queue_depth as u64;
+        for i in 2..2 + depth {
+            f.start(i, i);
+            assert_eq!(f.frames(i), ["queued"]);
+        }
+        f.start(100, 100);
+        assert_eq!(f.frames(100), ["error"], "rejected, so no ack");
+
+        f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
+        assert_eq!(f.dispatcher.queue.len() as u64, depth + 1);
+        f.start(101, 101);
+        assert_eq!(f.frames(101), ["error"]);
+        assert_eq!(f.dispatcher.live.len() as u64, depth + 1);
+
+        f.run_next();
+        f.complete(1, 1, success(), 0);
+        assert_eq!(f.frames(1), ["done"]);
     }
 }

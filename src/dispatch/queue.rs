@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-/// A bounded FIFO queue for pending TTS requests.
+/// A FIFO queue for pending TTS requests, bounded for new admissions.
 #[derive(Debug)]
 pub struct BoundedQueue<T> {
     inner: VecDeque<T>,
@@ -32,13 +32,11 @@ impl<T> BoundedQueue<T> {
         Ok(())
     }
 
-    /// Add to the front of the queue (for priority retries). Returns Err if full.
-    pub fn push_front(&mut self, item: T) -> Result<(), T> {
-        if self.is_full() {
-            return Err(item);
-        }
+    /// Add an already admitted request to the front (for priority retries).
+    /// May exceed `max_depth`: each one gave up a backend to get here, so the
+    /// excess is at most the number of backends.
+    pub fn push_front(&mut self, item: T) {
         self.inner.push_front(item);
-        Ok(())
     }
 
     /// Peek at an item by index without removing.
@@ -84,11 +82,13 @@ mod tests {
 
     #[test]
     fn push_front_for_retry() {
-        let mut q = BoundedQueue::new(3);
+        let mut q = BoundedQueue::new(2);
         q.push_back(2).unwrap();
         q.push_back(3).unwrap();
-        q.push_front(1).unwrap();
+        q.push_front(1);
+        assert_eq!(q.len(), 3, "a retry is admitted past the limit");
         assert_eq!(q.peek_at(0).copied(), Some(1));
+        assert_eq!(q.push_back(4), Err(4));
     }
 
     #[test]
