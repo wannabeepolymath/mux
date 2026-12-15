@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -48,6 +49,10 @@ pub struct ForwardResult {
 /// Execute a single forwarding attempt using the warm `ws` connection passed in.
 ///
 /// `cancel_rx` lets the dispatcher abort an in-flight stream on client request.
+/// The dispatcher holds the sender until the attempt completes or it signals a
+/// cancel, so a sender dropped without a send means the dispatcher itself is
+/// gone. Nobody is left to act on a result, so that also ends the attempt as
+/// `Cancelled` and frees the backend.
 /// `drain_timeout` bounds the post-terminal read-to-EOF window.
 /// `dispatch_tx` is used to fire `DispatchEvent::DrainStarted` immediately
 /// before each drain so the dispatcher can flip backend state Busy → Draining.
@@ -178,7 +183,10 @@ async fn do_forward(
                                 first_chunk_time = Some(Instant::now());
                             }
                             // Cancel check first — non-blocking, no yield.
-                            if cancel_rx.try_recv().is_ok() {
+                            // Anything but Empty (a cancel, or the sender gone)
+                            // completes the receiver, and polling it again in
+                            // the select would panic: always return.
+                            if !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty)) {
                                 notify_drain_started(dispatch_tx, backend_id).await;
                                 active_close(ws, drain_timeout).await;
                                 return ForwardOutcome::Cancelled;
@@ -312,4 +320,71 @@ async fn notify_drain_started(
     let _ = dispatch_tx
         .send(DispatchEvent::DrainStarted { backend_id })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::router::BinaryRouter;
+    use tokio::net::TcpListener;
+
+    /// Backend that sends small binary frames back to back until the peer goes.
+    async fn flooding_backend() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let _start = ws.next().await;
+                    while ws.feed(Message::binary(vec![1u8; 64])).await.is_ok() {}
+                });
+            }
+        });
+        addr
+    }
+
+    /// Drops the cancel sender from another thread while frames are arriving,
+    /// so the drop lands between the select's poll of the receiver and the
+    /// check in the Binary arm. Without the fix about half the rounds panic.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_cancel_sender_ends_the_attempt_without_panicking() {
+        let url = format!("ws://{}/v1/ws/speech", flooding_backend().await);
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel(16);
+        tokio::spawn(async move { while dispatch_rx.recv().await.is_some() {} });
+
+        let mut panics = 0;
+        for round in 0..12u64 {
+            let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            let request = PendingRequest {
+                stream_id: StreamId::from("s1"),
+                text: "hello".into(),
+                speaker_id: 0,
+                channel: ClientChannel::new(BinaryRouter::new(4096), metrics.clone()),
+                retries_remaining: 0,
+                created_at: Instant::now(),
+                active_count: Arc::new(AtomicUsize::new(1)),
+                tried_backends: Vec::new(),
+            };
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let attempt = tokio::spawn(run_forwarding(
+                BackendId(0),
+                ws,
+                request,
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+                cancel_rx,
+                metrics.clone(),
+                dispatch_tx.clone(),
+            ));
+            tokio::time::sleep(Duration::from_micros(1000 + round * 100)).await;
+            drop(cancel_tx);
+            match attempt.await {
+                Ok(result) => assert!(matches!(result.outcome, ForwardOutcome::Cancelled)),
+                Err(_) => panics += 1,
+            }
+        }
+        assert_eq!(panics, 0, "forward task panicked");
+    }
 }
