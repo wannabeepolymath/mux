@@ -301,7 +301,8 @@ impl Dispatcher {
         let backend_idx = result.backend_id.0;
         // Without an entry the request already ended for its client: cancelled,
         // force-cancelled or disconnected. The outcome then only counts for the
-        // backend: no frame, no retry, and the id may belong to a newer request.
+        // backend: no frame, no retry, no request metric, and the id may belong
+        // to a newer request.
         let in_flight = self.in_flight.remove(&result.request_id);
         let wanted = in_flight.is_some();
         if let Some(in_flight) = in_flight {
@@ -323,11 +324,13 @@ impl Dispatcher {
                 ttfc,
                 audio_duration,
             } => {
-                self.metrics.ttfc_seconds.observe(ttfc.as_secs_f64());
-                self.metrics
-                    .requests_total
-                    .with_label_values(&["success"])
-                    .inc();
+                if wanted {
+                    self.metrics.ttfc_seconds.observe(ttfc.as_secs_f64());
+                    self.metrics
+                        .requests_total
+                        .with_label_values(&["success"])
+                        .inc();
+                }
 
                 {
                     let backend = &mut self.backends[backend_idx];
@@ -761,6 +764,10 @@ impl Dispatcher {
             let _ = in_flight.cancel_tx.send(());
         }
         if count > 0 {
+            self.metrics
+                .requests_total
+                .with_label_values(&["error"])
+                .inc_by(count);
             self.metrics.shutdown_force_cancelled_total.inc_by(count);
             tracing::warn!(count, "shutdown deadline expired; force-cancelled in-flight streams");
         }
@@ -1527,6 +1534,21 @@ mod identity_tests {
             }
             frames
         }
+
+        /// Requests counted as (success, retry, error), and TTFC observations.
+        fn counted(&self) -> ([u64; 3], u64) {
+            let metrics = &self.dispatcher.metrics;
+            let count = |status| metrics.requests_total.with_label_values(&[status]).get();
+            let ttfc = metrics.ttfc_seconds.get_sample_count();
+            (["success", "retry", "error"].map(count), ttfc)
+        }
+
+        /// The backend's requests, error rate and consecutive failures.
+        fn scored(&self) -> (u64, f64, u32) {
+            let b = &self.dispatcher.backends[0];
+            let failures = b.circuit.consecutive_failures();
+            (b.scoring.total_requests, b.scoring.error_rate(), failures)
+        }
     }
 
     fn success() -> ForwardOutcome {
@@ -1652,6 +1674,51 @@ mod identity_tests {
             f.complete(1, 1, success(), 1);
             assert_eq!(f.tagged_frames(1), ["error ", "one", "two", "done s1"]);
         }
+    }
+
+    /// The request metrics describe what the client saw, the backend's record
+    /// what the attempt did.
+    #[tokio::test]
+    async fn completion_nobody_waits_for_counts_only_for_the_backend() {
+        type Ending = fn(&mut Fixture);
+        // How the request ended for the client, and the error frames it got.
+        let endings: [(&str, Ending, u64); 3] = [
+            ("cancel", |f| f.dispatcher.handle_cancel(key(1)), 0),
+            (
+                "disconnect",
+                |f| f.dispatcher.handle_client_disconnected(ConnId(1)),
+                0,
+            ),
+            (
+                "force-cancel",
+                |f| f.dispatcher.handle_force_cancel_all(),
+                1,
+            ),
+        ];
+        for (label, end, errors) in endings {
+            let mut f = Fixture::new();
+            end(&mut f);
+            f.complete(1, 1, success(), 1);
+            assert_eq!(f.counted(), ([0, 0, errors], 0), "{label}, success");
+            assert_eq!(f.scored(), (1, 0.0, 0), "{label}, success");
+            assert!(f.dispatcher.backends[0].scoring.ttfc_ewma_ms() > 0.0);
+
+            for retries in [1, 0] {
+                let mut f = Fixture::new();
+                end(&mut f);
+                f.complete(1, 1, ForwardOutcome::BackendCrashed, retries);
+                assert_eq!(f.counted(), ([0, 0, errors], 0), "{label}, crash");
+                assert_eq!(f.scored(), (1, 1.0, 1), "{label}, crash");
+            }
+        }
+
+        // A client that still waits is counted.
+        let mut f = Fixture::new();
+        f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
+        assert_eq!(f.counted(), ([0, 1, 0], 0));
+        f.run_next();
+        f.complete(1, 1, success(), 0);
+        assert_eq!(f.counted(), ([1, 1, 0], 1));
     }
 
     #[tokio::test]
