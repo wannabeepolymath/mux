@@ -612,14 +612,15 @@ impl Dispatcher {
     }
 
     /// Count a failed connect. The backend reconnects with backoff, or once the
-    /// circuit is open, after its cooldown.
+    /// outage has outlasted that and opened the circuit, after its cooldown.
     fn handle_connection_failed(&mut self, backend_id: BackendId, error: String) {
         let backend = &mut self.backends[backend_id.0];
         backend.state = BackendState::Disconnected;
         backend.conn = None;
         backend.reconnect_attempt = backend.reconnect_attempt.saturating_add(1);
         let failures = backend.reconnect_attempt;
-        let circuit_just_opened = backend.circuit.record_failed_connect(failures);
+        let outlasted_backoff = failures >= connect::FAILED_CONNECTS_TO_OPEN;
+        let circuit_just_opened = backend.circuit.record_failed_connect(outlasted_backoff);
         self.metrics.set_backend_state(backend);
         tracing::warn!(
             backend = %backend_id,
@@ -1921,7 +1922,9 @@ mod identity_tests {
 
 #[cfg(test)]
 mod warm_slot_tests {
+    use super::connect::FAILED_CONNECTS_TO_OPEN;
     use super::*;
+    use crate::backend::circuit::CircuitBreaker;
     use crate::test_support::{
         FakeBackend, Mux, OnAccept, Seen, TestClient, spawn_scripted_backend,
     };
@@ -1933,7 +1936,7 @@ mod warm_slot_tests {
 
     /// The bounds of the first two backoffs: 100 and 250 ms, less the jitter. A
     /// connect after a backoff never comes sooner, however loaded the machine
-    /// is. The third failure in a row opens the circuit instead.
+    /// is. The later ones are left out only because they take long.
     const BACKOFFS: [Duration; 2] = [Duration::from_millis(75), Duration::from_millis(187)];
 
     /// A dispatcher the test drives by hand, all backends `Connecting` with
@@ -2226,13 +2229,13 @@ mod warm_slot_tests {
     async fn loss_soon_after_the_announcement_backs_off_further_each_time() {
         for loss in [failed, closed] {
             let mut d = dispatcher(1);
-            for attempt in 1..=3 {
+            for attempt in 1..=FAILED_CONNECTS_TO_OPEN {
                 let _job_rx = announce_now(&mut d, 0);
                 let epoch = d.backends[0].epoch;
                 d.handle_connection_lost(BackendId(0), epoch, loss());
                 assert_eq!(d.backends[0].reconnect_attempt, attempt, "{:?}", loss());
                 let (circuit, state) = match attempt {
-                    3 => (CircuitState::Open, BackendState::Disconnected),
+                    FAILED_CONNECTS_TO_OPEN => (CircuitState::Open, BackendState::Disconnected),
                     _ => (CircuitState::Closed, BackendState::Connecting),
                 };
                 assert_eq!(d.backends[0].circuit.state(), circuit);
@@ -2477,7 +2480,7 @@ mod warm_slot_tests {
 
     /// Open the circuit by failed connects and let the cooldown end.
     fn half_open(d: &mut Dispatcher) {
-        for _ in 0..d.config.circuit_threshold {
+        for _ in 0..FAILED_CONNECTS_TO_OPEN {
             lose(d, failed());
         }
         assert_shown(d, "open", "circuit_open");
@@ -2485,25 +2488,47 @@ mod warm_slot_tests {
         assert_shown(d, "half_open", "connecting");
     }
 
+    /// Whatever the threshold for failed requests is.
     #[tokio::test]
-    async fn failed_connects_open_the_circuit_at_the_threshold() {
+    async fn failed_connects_open_the_circuit_only_after_the_longest_backoff() {
+        for threshold in [1, 3, 20] {
+            let mut d = dispatcher_with_short_cooldown();
+            d.backends[0].circuit = CircuitBreaker::new(threshold);
+            for failures in 1..FAILED_CONNECTS_TO_OPEN {
+                let epoch = d.backends[0].epoch;
+                lose(&mut d, failed());
+                assert_shown(&d, "closed", "connecting");
+                assert_eq!(d.backends[0].reconnect_attempt, failures);
+                assert_eq!(d.backends[0].epoch, epoch + 1, "not reconnected");
+            }
+            assert_eq!(further_cooldowns_ended(&mut d).await, 0);
+
+            let epoch = d.backends[0].epoch;
+            lose(&mut d, failed());
+            assert_shown(&d, "open", "circuit_open");
+            assert_eq!(d.backends[0].state, BackendState::Disconnected);
+            assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
+            assert_eq!(d.backends[0].scoring.total_requests, 0);
+            assert_eq!(d.backends[0].scoring.ttfc_ewma_ms(), 0.0);
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+            assert_eq!(d.backends[0].epoch, epoch, "reconnected");
+        }
+    }
+
+    /// The mock's restart takes 1 to 5 s: at most six connects fail.
+    #[tokio::test]
+    async fn short_outage_is_ridden_out_with_the_circuit_closed() {
         let mut d = dispatcher_with_short_cooldown();
-        for failures in 1..d.config.circuit_threshold {
+        for _ in 0..6 {
             lose(&mut d, failed());
             assert_shown(&d, "closed", "connecting");
-            assert_eq!(d.backends[0].reconnect_attempt, failures);
         }
+        run_one(&mut d, success());
+        assert_shown(&d, "closed", "connecting");
+        assert_eq!(d.backends[0].reconnect_attempt, 0);
+        assert_eq!(d.backends[0].scoring.total_requests, 1);
+        assert_eq!(d.backends[0].scoring.error_rate(), 0.0);
         assert_eq!(further_cooldowns_ended(&mut d).await, 0);
-
-        let epoch = d.backends[0].epoch;
-        lose(&mut d, failed());
-        assert_shown(&d, "open", "circuit_open");
-        assert_eq!(d.backends[0].state, BackendState::Disconnected);
-        assert_eq!(d.backends[0].epoch, epoch, "reconnected");
-        assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
-        assert_eq!(d.backends[0].scoring.total_requests, 0);
-        assert_eq!(d.backends[0].scoring.ttfc_ewma_ms(), 0.0);
-        assert_eq!(cooldowns_ended(&mut d).await, 1);
     }
 
     /// Good is a connection that served, or that stayed ready for a while.
@@ -2512,7 +2537,7 @@ mod warm_slot_tests {
         for served in [true, false] {
             let mut d = dispatcher(1);
             for _ in 0..3 {
-                for _ in 1..d.config.circuit_threshold {
+                for _ in 1..FAILED_CONNECTS_TO_OPEN {
                     lose(&mut d, failed());
                 }
                 if served {
@@ -2547,12 +2572,14 @@ mod warm_slot_tests {
         assert_shown(&d, "half_open", "connecting");
     }
 
-    /// The backend keeps every connection for a while and refuses every `start`.
+    /// The backend keeps every connection for a while and refuses every `start`,
+    /// each of another request: one alone would use up its free returns.
     #[tokio::test]
     async fn refused_starts_count_as_failed_connects_however_long_the_slot_idled() {
         let mut d = dispatcher(1);
-        d.handle_new_request(request_with_retries(3));
-        for refusals in 1..=d.config.circuit_threshold {
+        for refusals in 1..=FAILED_CONNECTS_TO_OPEN {
+            d.handle_new_request(request_with_retries(3));
+            assert_eq!(d.backends[0].circuit.state(), CircuitState::Closed);
             assert_eq!(d.backends[0].state, BackendState::Connecting);
             let job = announce(&mut d, 0).try_recv().unwrap();
             complete(&mut d, 0, job, ForwardOutcome::SlotLost(failed()));
@@ -2560,6 +2587,8 @@ mod warm_slot_tests {
             assert_eq!(d.backends[0].scoring.total_requests, 0);
             let head = d.queue.peek_at(0).unwrap();
             assert_eq!(head.retries_remaining, 3);
+            let key = head.key();
+            d.handle_cancel(key);
         }
         assert_shown(&d, "open", "circuit_open");
     }
@@ -2693,15 +2722,6 @@ mod warm_slot_tests {
         }
     }
 
-    async fn mux_with_short_cooldown(backends: Vec<FakeBackend>) -> Mux {
-        let addrs = backends.iter().map(|b| b.addr).collect();
-        let mut config = crate::test_support::config(addrs);
-        Arc::make_mut(&mut config).circuit_cooldown = COOLDOWN;
-        let mut mux = Mux::spawn_with(config).await;
-        mux.backends = backends;
-        mux
-    }
-
     #[tokio::test]
     async fn refused_start_moves_on_uncharged_and_the_backend_backs_off() {
         for text in [
@@ -2741,11 +2761,12 @@ mod warm_slot_tests {
     #[tokio::test]
     async fn request_that_every_backend_refuses_ends_with_an_error() {
         let mut backends = Vec::new();
-        for _ in 0..2 {
+        // Enough that none has to back off for long.
+        for _ in 0..4 {
             let refuse = OnAccept::ErrorAfter(0, "Worker busy — one request at a time");
             backends.push(spawn_scripted_backend(move |_| refuse).await);
         }
-        let mux = mux_with_short_cooldown(backends).await;
+        let mux = Mux::over(backends).await;
         let mut client = TestClient::connect(mux.addr).await;
         client.start("s1", "one two").await;
         let s1 = client.finish(1).await.remove("s1").unwrap();
@@ -2781,23 +2802,36 @@ mod warm_slot_tests {
         }
     }
 
-    /// The backend is down for four connects: three open the circuit, one is the
-    /// probe after the first cooldown.
+    /// Three failed requests open the circuit: failed connects would take the
+    /// whole backoff schedule. The probe after the first cooldown is refused.
     #[tokio::test]
     async fn backend_that_comes_back_is_probed_and_readmitted_by_a_request() {
         let script = |n| match n {
-            0..4 => OnAccept::Refuse("Worker unavailable (restarting)"),
+            0..3 => OnAccept::ErrorAfter(1, "GPU on fire"),
+            3 => OnAccept::Refuse("Worker unavailable (restarting)"),
             _ => OnAccept::Serve,
         };
         let backend = spawn_scripted_backend(script).await;
-        let mux = mux_with_short_cooldown(vec![backend]).await;
+        let mut config = crate::test_support::config(vec![backend.addr]);
+        Arc::make_mut(&mut config).circuit_cooldown = COOLDOWN;
+        Arc::make_mut(&mut config).max_retries = 0;
+        let mut mux = Mux::spawn_with(config).await;
+        mux.backends = vec![backend];
+        let mut client = TestClient::connect(mux.addr).await;
+        for _ in 0..3 {
+            client.start("s1", "one").await;
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], "error");
+        }
         // With no request to make anyone ask.
         mux.all_ready().await;
         assert_eq!(mux.health().await.backends[0].circuit, "half_open");
         let gaps = mux.backends[0].gaps();
         assert_eq!(gaps.len(), 4);
         assert!(gaps[2..].iter().all(|gap| *gap >= COOLDOWN), "{gaps:?}");
-        request_succeeds_first_time(&mux).await;
+        client.start("s1", "one").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
         assert_eq!(mux.health().await.backends[0].circuit, "closed");
     }
 

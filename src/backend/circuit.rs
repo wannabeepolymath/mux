@@ -51,19 +51,20 @@ impl CircuitBreaker {
     #[must_use]
     pub fn record_failure(&mut self) -> bool {
         self.consecutive_failures += 1;
-        self.failed(self.consecutive_failures)
+        self.failed(self.consecutive_failures >= self.threshold)
     }
 
-    /// Record a failed connect, the `in_a_row`-th without a good one between.
-    /// Returns whether that opened the circuit.
+    /// Record a failed connect. It opens a closed circuit only if the outage
+    /// `outlasted_backoff`; the threshold is for requests. Returns whether that
+    /// opened the circuit.
     #[must_use]
-    pub fn record_failed_connect(&mut self, in_a_row: u32) -> bool {
-        self.failed(in_a_row)
+    pub fn record_failed_connect(&mut self, outlasted_backoff: bool) -> bool {
+        self.failed(outlasted_backoff)
     }
 
-    fn failed(&mut self, in_a_row: u32) -> bool {
+    fn failed(&mut self, too_often: bool) -> bool {
         let opens = match self.state {
-            CircuitState::Closed => in_a_row >= self.threshold,
+            CircuitState::Closed => too_often,
             CircuitState::HalfOpen => true,
             CircuitState::Open => false,
         };
@@ -107,7 +108,7 @@ mod tests {
         assert!(!cb.can_attempt());
         // Already open: nobody may start another cooldown.
         assert!(!cb.record_failure());
-        assert!(!cb.record_failed_connect(3));
+        assert!(!cb.record_failed_connect(true));
     }
 
     #[test]
@@ -123,12 +124,14 @@ mod tests {
     #[test]
     fn failed_connects_are_not_failed_requests() {
         let mut cb = CircuitBreaker::new(3);
-        assert!(!cb.record_failed_connect(1));
         assert!(!cb.record_failure());
-        assert!(!cb.record_failed_connect(2));
         assert!(!cb.record_failure());
+        for _ in 0..5 {
+            assert!(!cb.record_failed_connect(false));
+        }
         assert_eq!(cb.consecutive_failures(), 2);
-        assert!(cb.record_failed_connect(3));
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.record_failed_connect(true));
         assert_eq!(cb.consecutive_failures(), 2);
         assert_eq!(cb.state(), CircuitState::Open);
     }
@@ -150,10 +153,10 @@ mod tests {
     fn any_failure_reopens_a_half_open_circuit() {
         for connect in [true, false] {
             let mut cb = CircuitBreaker::new(3);
-            assert!(cb.record_failed_connect(3));
+            assert!(cb.record_failed_connect(true));
             assert!(cb.end_cooldown());
             let reopened = match connect {
-                true => cb.record_failed_connect(1),
+                true => cb.record_failed_connect(false),
                 false => cb.record_failure(),
             };
             assert!(reopened);

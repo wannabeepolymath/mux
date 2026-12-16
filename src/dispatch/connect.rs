@@ -17,28 +17,33 @@ use crate::forward::{self, ForwardOutcome, ForwardResult};
 use crate::metrics::Metrics;
 use crate::types::BackendId;
 
+/// The failed connect in a row that opens a backend's circuit: the first one
+/// made after the longest backoff. Backoff alone rides out a shorter outage; one
+/// that outlasts the whole schedule, roughly 6 to 11 s with the jitter, is left
+/// to the circuit. Not `circuit_threshold`, which counts failed requests.
+pub const FAILED_CONNECTS_TO_OPEN: u32 = 7;
+
 /// Compute the reconnect backoff for a given attempt number.
 ///
 /// Attempt 0 is the immediate first try (no delay). Subsequent attempts
 /// follow an exponential schedule with ±25% jitter, capped at 5s.
-///
-/// Schedule (center values, before jitter):
-///   0 → 0ms,  1 → 100ms,  2 → 250ms,  3 → 500ms,
-///   4 → 1000ms, 5 → 2000ms, 6+ → 5000ms (capped)
 pub fn backoff_for_attempt(attempt: u32) -> Duration {
-    if attempt == 0 {
-        return Duration::ZERO;
-    }
-    let center_ms: u64 = match attempt {
+    let center_ms = backoff_center_ms(attempt);
+    let jitter_ms = jitter_pct(center_ms, 25);
+    Duration::from_millis(center_ms.saturating_add_signed(jitter_ms))
+}
+
+/// The backoff schedule, before jitter. `FAILED_CONNECTS_TO_OPEN` depends on it.
+fn backoff_center_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 => 0,
         1 => 100,
         2 => 250,
         3 => 500,
         4 => 1000,
         5 => 2000,
         _ => 5000,
-    };
-    let jitter_ms = jitter_pct(center_ms, 25);
-    Duration::from_millis(center_ms.saturating_add_signed(jitter_ms))
+    }
 }
 
 /// Symmetric jitter: returns a value in [-pct%, +pct%] of `center_ms`.
@@ -529,6 +534,18 @@ mod tests {
             assert!(matches!(loss, ConnectionLoss::Failed(_)), "{loss:?}");
             assert!(rx.recv().await.is_none());
         }
+    }
+
+    /// The connect that opens the circuit is the first after the longest delay.
+    #[test]
+    fn circuit_opens_after_the_first_longest_backoff() {
+        // The first connect is attempt 0.
+        let last = FAILED_CONNECTS_TO_OPEN - 1;
+        let longest = backoff_center_ms(u32::MAX);
+        assert_eq!(backoff_center_ms(last), longest);
+        assert!(backoff_center_ms(last - 1) < longest);
+        // The 6 to 11 s its comment speaks of, with 25% jitter either way.
+        assert_eq!((0..=last).map(backoff_center_ms).sum::<u64>(), 8850);
     }
 
     #[test]
