@@ -155,6 +155,8 @@ async fn do_forward(
     let request_start = Instant::now();
     let mut first_chunk_time: Option<Instant> = None;
     let mut queued = false;
+    // Only audio moves it: a stuck worker's connection may still send Pings.
+    let mut hung_at = tokio::time::Instant::now() + hang_timeout;
 
     loop {
         tokio::select! {
@@ -167,30 +169,28 @@ async fn do_forward(
                 active_close(ws, drain_timeout).await;
                 return ForwardOutcome::Cancelled;
             }
-            read = tokio::time::timeout(hang_timeout, ws.next()) => {
+            // Before the timer, so that audio that is already here still counts.
+            // The condition keeps other frames from putting the timer off.
+            read = ws.next(), if tokio::time::Instant::now() < hung_at => {
                 match read {
-                    Err(_elapsed) => {
-                        tracing::warn!(stream = %stream_id, "hung — no data in {hang_timeout:?}");
-                        // No drain — server is sleeping and won't FIN. Skip
-                        // notify_drain_started: there is nothing to drain, so
-                        // the slot transitions Busy → Disconnected directly.
-                        return ForwardOutcome::BackendHung;
-                    }
-                    Ok(None) => {
+                    None => {
                         tracing::warn!(stream = %stream_id, "connection closed without done");
                         // Peer already closed; drain is a no-op but cheap.
                         notify_drain_started(dispatch_tx, backend_id).await;
                         drain_close(ws, drain_timeout).await;
                         return ForwardOutcome::BackendCrashed;
                     }
-                    Ok(Some(Err(e))) => {
+                    Some(Err(e)) => {
                         tracing::warn!(stream = %stream_id, "ws error: {e}");
                         notify_drain_started(dispatch_tx, backend_id).await;
                         drain_close(ws, drain_timeout).await;
                         return ForwardOutcome::BackendCrashed;
                     }
-                    Ok(Some(Ok(msg))) => match msg {
+                    Some(Ok(msg)) => match msg {
                         Message::Binary(data) => {
+                            if !data.is_empty() {
+                                hung_at = tokio::time::Instant::now() + hang_timeout;
+                            }
                             if first_chunk_time.is_none() {
                                 first_chunk_time = Some(Instant::now());
                             }
@@ -259,6 +259,13 @@ async fn do_forward(
                     },
                 }
             }
+            _ = tokio::time::sleep_until(hung_at) => {
+                tracing::warn!(stream = %stream_id, "hung — no audio in {hang_timeout:?}");
+                // No drain — server is sleeping and won't FIN. Skip
+                // notify_drain_started: there is nothing to drain, so
+                // the slot transitions Busy → Disconnected directly.
+                return ForwardOutcome::BackendHung;
+            }
         }
     }
 }
@@ -305,11 +312,13 @@ mod tests {
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::test_support::{WAIT, request};
     use futures_util::future::poll_immediate;
+    use std::os::fd::AsFd;
     use std::pin::pin;
     use std::task::{Context, Wake, Waker};
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::sync::Notify;
-    use tokio::task::consume_budget;
+    use tokio::task::{consume_budget, yield_now};
+    use tokio::time::advance;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
     type BackendEnd = WebSocketStream<TcpStream>;
@@ -357,6 +366,182 @@ mod tests {
         );
         let result = tokio::time::timeout(WAIT, run).await;
         result.expect("attempt stuck").outcome
+    }
+
+    const HANG: Duration = Duration::from_secs(5);
+    const STEP: Duration = Duration::from_secs(1);
+
+    /// An attempt on a paused clock, and what the test controls and sees of it.
+    struct Paused {
+        cancel_tx: Option<oneshot::Sender<()>>,
+        metrics: Arc<Metrics>,
+    }
+
+    impl Paused {
+        /// Start an attempt with the hang timeout `HANG`. It yields the result
+        /// and the time the attempt took. As long as it runs the runtime is
+        /// never idle, so the clock moves only when the test advances it.
+        fn run(
+            ws: BackendWs,
+            text: &str,
+        ) -> (Self, impl Future<Output = (ForwardResult, Duration)> + use<>) {
+            let mut request = request();
+            request.text = text.into();
+            request.retries_remaining = 3;
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let metrics = Arc::new(Metrics::new().unwrap());
+            let test = Self {
+                cancel_tx: Some(cancel_tx),
+                metrics: metrics.clone(),
+            };
+            let attempt = async move {
+                let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
+                let drain = Duration::from_millis(1);
+                let id = BackendId(0);
+                let started = tokio::time::Instant::now();
+                let mut run = pin!(run_forwarding(
+                    id, ws, request, HANG, drain, cancel_rx, metrics, dispatch_tx,
+                ));
+                let mut result = None;
+                busy_until(async || {
+                    result = poll_immediate(&mut run).await;
+                    result.is_some()
+                })
+                .await;
+                (result.unwrap(), started.elapsed())
+            };
+            (test, attempt)
+        }
+
+        /// Wait until the attempt has forwarded `n` chunks.
+        async fn forwarded(&self, n: u64) {
+            let count = || self.metrics.chunk_forward_seconds.get_sample_count();
+            busy_until(async || count() >= n).await;
+        }
+    }
+
+    /// Wait without letting the runtime go idle. `WAIT` is real time here: the
+    /// paused clock would never end a test that is stuck.
+    async fn busy_until(mut reached: impl AsyncFnMut() -> bool) {
+        let since = Instant::now();
+        while !reached().await {
+            assert!(since.elapsed() < WAIT, "stuck");
+            yield_now().await;
+        }
+    }
+
+    fn queued() -> Message {
+        Message::text(r#"{"type":"queued","queue_depth":0}"#)
+    }
+
+    fn done() -> Message {
+        Message::text(r#"{"type":"done","audio_duration":1.0}"#)
+    }
+
+    fn ping() -> Message {
+        Message::Ping("keepalive".into())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backend_that_sends_anything_but_audio_is_hung() {
+        for (label, chunks, frame) in [
+            ("pings", 0, ping()),
+            ("pongs", 0, Message::Pong("keepalive".into())),
+            ("queued again", 0, queued()),
+            ("empty chunks", 0, Message::binary("")),
+            ("pings after audio", 1, ping()),
+        ] {
+            let (ws, mut backend) = connection().await;
+            let (test, attempt) = Paused::run(ws, "hi");
+            let ((result, took), ()) = tokio::join!(attempt, async {
+                assert!(backend.next().await.unwrap().unwrap().is_text());
+                backend.send(queued()).await.unwrap();
+                for _ in 0..chunks {
+                    backend.send(Message::binary("audio")).await.unwrap();
+                }
+                test.forwarded(chunks).await;
+                for _ in 0..3 * HANG.as_secs() {
+                    advance(STEP).await;
+                    if backend.send(frame.clone()).await.is_err() {
+                        break;
+                    }
+                }
+                drop(backend);
+            });
+            let outcome = result.outcome;
+            assert!(matches!(outcome, ForwardOutcome::BackendHung), "{label}: {outcome:?}");
+            assert!(took >= HANG && took <= HANG + STEP, "{label}: {took:?}");
+        }
+    }
+
+    /// The attempt does not get to run until the time is up, and then finds
+    /// these frames. Audio still counts, but no number of others puts it off.
+    #[tokio::test(start_paused = true)]
+    async fn frames_waiting_at_the_hang_timeout_count_only_if_they_are_audio() {
+        for (label, frames, hung) in [
+            ("pings", vec![ping(); 50], true),
+            ("audio", vec![Message::binary("audio")], false),
+        ] {
+            let (ws, mut backend) = connection().await;
+            let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+                unreachable!("not a plain connection");
+            };
+            let arrived = std::net::TcpStream::from(tcp.as_fd().try_clone_to_owned().unwrap());
+            let (_test, attempt) = Paused::run(ws, "hi");
+            let mut attempt = pin!(attempt);
+            assert!(poll_immediate(&mut attempt).await.is_none());
+            assert!(backend.next().await.unwrap().unwrap().is_text());
+
+            let last = done();
+            // Every frame has a header of 2 bytes.
+            let bytes = frames.iter().chain([&last]).map(|f| 2 + f.len()).sum();
+            for frame in frames {
+                backend.feed(frame).await.unwrap();
+            }
+            backend.send(last).await.unwrap();
+            let mut buf = vec![0; bytes];
+            busy_until(async || arrived.peek(&mut buf).is_ok_and(|n| n == bytes)).await;
+            advance(HANG).await;
+            drop(arrived); // or the backend would not see the end
+
+            let ((result, _), ()) = tokio::join!(attempt, async {
+                let _ = backend.close(None).await;
+                while let Some(Ok(_)) = backend.next().await {}
+                drop(backend);
+            });
+            let outcome = result.outcome;
+            let as_expected = match outcome {
+                ForwardOutcome::BackendHung => hung,
+                ForwardOutcome::Success { .. } => !hung,
+                _ => false,
+            };
+            assert!(as_expected, "{label}: {outcome:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_but_steady_audio_is_never_hung() {
+        let (ws, mut backend) = connection().await;
+        let (test, attempt) = Paused::run(ws, "hi");
+        let ((result, took), ()) = tokio::join!(attempt, async {
+            assert!(backend.next().await.unwrap().unwrap().is_text());
+            backend.send(queued()).await.unwrap();
+            for n in 1..=10 {
+                advance(HANG / 2).await;
+                backend.send(ping()).await.unwrap();
+                assert!(backend.next().await.unwrap().unwrap().is_pong());
+                advance(HANG / 2 - Duration::from_millis(1)).await;
+                backend.send(Message::binary("audio")).await.unwrap();
+                test.forwarded(n).await;
+            }
+            backend.send(done()).await.unwrap();
+            backend.close(None).await.unwrap();
+            while let Some(Ok(_)) = backend.next().await {}
+            drop(backend);
+        });
+        let outcome = result.outcome;
+        assert!(matches!(outcome, ForwardOutcome::Success { .. }), "{outcome:?}");
+        assert!(took > 9 * HANG);
     }
 
     /// Whether the first poll of the write fails, writes nothing or writes a
