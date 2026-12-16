@@ -401,6 +401,53 @@ mod tests {
         }
     }
 
+    /// The states of all backends, sorted.
+    async fn states(mux: &Mux) -> Vec<String> {
+        let backends = mux.health().await.backends;
+        let mut states: Vec<_> = backends.into_iter().map(|b| b.state).collect();
+        states.sort();
+        states
+    }
+
+    #[tokio::test]
+    async fn one_connection_occupies_no_more_backends_than_its_stream_limit() {
+        let mux = spawn_mux_with(4, |c| c.max_streams_per_conn = 2).await;
+        mux.all_ready().await;
+        let mut greedy = TestClient::connect(mux.addr).await;
+        let mut other = TestClient::connect(mux.addr).await;
+        for i in 0..6 {
+            greedy.start("s1", &format!("until:go{i}")).await;
+            greedy.expect_text("queued").await;
+            greedy.cancel("s1").await;
+        }
+        greedy.start("s1", "x until:x x").await;
+        greedy.expect_text("queued").await;
+        greedy.start("s2", "y y").await;
+        greedy.expect_text("queued").await;
+        assert_eq!(states(&mux).await, ["draining", "draining", "ready", "ready"]);
+
+        // Behind the skipped ones, and served at once.
+        other.start("s1", "o o").await;
+        assert_done(&other.finish(1).await["s1"], "o", 2);
+        assert_eq!(mux.health().await.queue_depth, 2);
+        let starts = || -> usize {
+            let starts = mux.backends.iter().map(|b| b.seen.lock().unwrap().starts);
+            starts.sum()
+        };
+        assert_eq!(starts(), 3, "a skipped request ran");
+
+        // One discard ends, the other does not: the two run one by one.
+        mux.release("go0");
+        mux.started("x until:x x").await;
+        mux.wait_for(|h| h.backends.iter().filter(|b| b.state == "ready").count() == 2)
+            .await;
+        assert_eq!((starts(), mux.health().await.queue_depth), (4, 1));
+        mux.release("x");
+        assert_done(&greedy.finish(1).await["s1"], "x", 2);
+        assert_done(&greedy.finish(1).await["s2"], "y", 2);
+        mux.wait_for(|h| h.active_streams == 1).await;
+    }
+
     #[tokio::test]
     async fn shutdown_waits_for_live_streams_but_not_for_discarded_ones() {
         // Only a discard.

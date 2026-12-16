@@ -720,9 +720,9 @@ impl Dispatcher {
         }
     }
 
-    /// Dropping the handles stops the attempts.
+    /// Dropping the handles stops the attempts. Those that were only being
+    /// discarded were already stopped when the shutdown began.
     fn handle_force_cancel_all(&mut self) {
-        self.discarding.clear();
         let drained: Vec<_> = self.in_flight.drain().map(|(_, f)| f).collect();
         let count = drained.len() as u64;
         for in_flight in drained {
@@ -804,16 +804,25 @@ impl Dispatcher {
     /// Attempt to match queued requests with available backends.
     ///
     /// Walks the queue (not just the head) so a request whose exclusion list
-    /// can't be satisfied right now doesn't block requests behind it.
+    /// can't be satisfied right now doesn't block requests behind it. Nor does
+    /// one whose connection already occupies as many backends as it may have
+    /// streams: a discarded attempt frees its stream at once, but not its
+    /// backend, and a client could take them all by starting and cancelling.
     fn try_dispatch(&mut self) {
         let total_backends = self.backends.len();
         let mut idx = 0;
 
         while idx < self.queue.len() {
-            let exclude = match self.queue.peek_at(idx) {
-                Some(r) => r.tried_backends.clone(),
-                None => break,
+            let Some(next) = self.queue.peek_at(idx) else {
+                break;
             };
+            let attempts = self.in_flight.values().chain(self.discarding.values());
+            let occupied = attempts.filter(|a| a.key.0 == next.conn_id).count();
+            if occupied >= self.config.max_streams_per_conn {
+                idx += 1;
+                continue;
+            }
+            let exclude = next.tried_backends.clone();
 
             // Only fall back to allowing previously-tried backends if EVERY
             // backend has been tried (otherwise we'd dispatch back to the same
