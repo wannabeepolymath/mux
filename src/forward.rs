@@ -314,7 +314,9 @@ async fn notify_drain_started(
 mod tests {
     use super::*;
     use crate::test_support::request;
+    use std::task::{Context, Wake, Waker};
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
 
     /// Run `text` against a backend that resets the connection after `delay`
     /// without reading; the attempt itself starts 50 ms after the handshake.
@@ -367,53 +369,64 @@ mod tests {
         );
     }
 
-    /// Backend that sends small binary frames back to back until the peer goes.
-    async fn flooding_backend() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-                    let _start = ws.next().await;
-                    while ws.feed(Message::binary(vec![1u8; 64])).await.is_ok() {}
-                });
-            }
-        });
-        addr
+    /// A waker that drops the cancel sender together with its last clone.
+    struct SenderInWaker {
+        _cancel_tx: oneshot::Sender<()>,
+        woken: Arc<Notify>,
     }
 
-    /// Drops the cancel sender from another thread while frames are arriving,
-    /// so the drop lands between the select's poll of the receiver and the
-    /// check in the Binary arm. Without the fix about half the rounds panic.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn dropped_cancel_sender_ends_the_attempt_without_panicking() {
-        let url = format!("ws://{}/v1/ws/speech", flooding_backend().await);
-        let metrics = Arc::new(Metrics::new().unwrap());
-        let (dispatch_tx, mut dispatch_rx) = mpsc::channel(16);
-        tokio::spawn(async move { while dispatch_rx.recv().await.is_some() {} });
-
-        let mut panics = 0;
-        for round in 0..12u64 {
-            let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            let (cancel_tx, cancel_rx) = oneshot::channel();
-            let attempt = tokio::spawn(run_forwarding(
-                BackendId(0),
-                ws,
-                request(),
-                Duration::from_secs(5),
-                Duration::from_millis(1),
-                cancel_rx,
-                metrics.clone(),
-                dispatch_tx.clone(),
-            ));
-            tokio::time::sleep(Duration::from_micros(1000 + round * 100)).await;
-            drop(cancel_tx);
-            match attempt.await {
-                Ok(result) => assert!(matches!(result.outcome, ForwardOutcome::Cancelled)),
-                Err(_) => panics += 1,
-            }
+    impl Wake for SenderInWaker {
+        fn wake(self: Arc<Self>) {
+            self.woken.notify_one();
         }
-        assert_eq!(panics, 0, "forward task panicked");
+    }
+
+    /// The sender goes away between the select's poll of the receiver and the
+    /// check in the Binary arm. While the attempt waits for a chunk, the
+    /// receiver, the socket and the hang timer each hold the waker above. The
+    /// poll that finds the chunk replaces the receiver's clone first and lets
+    /// go of the last one, and so of the sender, only after that.
+    #[tokio::test]
+    async fn dropped_cancel_sender_ends_the_attempt_without_panicking() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/ws/speech", listener.local_addr().unwrap());
+        let (ws, backend) = tokio::join!(tokio_tungstenite::connect_async(&url), async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let (ws, mut backend) = (ws.unwrap().0, backend);
+
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
+        let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
+        let mut attempt = Box::pin(run_forwarding(
+            BackendId(0),
+            ws,
+            request(),
+            hang,
+            drain,
+            cancel_rx,
+            metrics.clone(),
+            dispatch_tx,
+        ));
+        assert!(poll_immediate(&mut attempt).await.is_none());
+        let start = backend.next().await.unwrap().unwrap();
+        assert!(start.is_text(), "the attempt is not waiting for a chunk");
+
+        let woken = Arc::new(Notify::new());
+        let waker = Waker::from(Arc::new(SenderInWaker {
+            _cancel_tx: cancel_tx,
+            woken: woken.clone(),
+        }));
+        let polled = attempt.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        drop(waker);
+        backend.send(Message::binary("chunk")).await.unwrap();
+        woken.notified().await;
+
+        let outcome = attempt.await.outcome;
+        assert!(matches!(outcome, ForwardOutcome::Cancelled), "{outcome:?}");
+        assert_eq!(metrics.chunk_forward_seconds.get_sample_count(), 0);
     }
 }

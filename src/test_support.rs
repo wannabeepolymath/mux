@@ -1,7 +1,7 @@
 //! In-process fake backend, multiplexer and client shared by the test modules.
 //! Everything listens on `127.0.0.1:0`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,12 +21,18 @@ use crate::metrics::Metrics;
 use crate::shutdown::ShutdownPhase;
 use crate::types::{ConnId, RequestId, StreamId};
 
+/// How long the helpers wait for something that must happen. Only a failing
+/// test waits this long, so it can be generous to a loaded machine.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// The hang timeout is longer than `WAIT`: a test whose backend is silent
+/// cannot be rescued by hang detection.
 pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
     Arc::new(Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         metrics_addr: "127.0.0.1:0".parse().unwrap(),
         backend_addrs,
-        hang_timeout: Duration::from_secs(5),
+        hang_timeout: 6 * WAIT,
         circuit_threshold: 3,
         circuit_cooldown: Duration::from_secs(1),
         max_queue_depth: 64,
@@ -74,7 +80,11 @@ pub enum OnAccept {
 pub struct Seen {
     pub accepted: Vec<Instant>,
     pub starts: usize,
+    /// The text of every `start` received.
+    pub texts: Vec<String>,
     pub pongs: usize,
+    /// The gates the test has opened, see `spawn_scripted_backend`.
+    released: HashSet<String>,
 }
 
 pub struct FakeBackend {
@@ -85,7 +95,9 @@ pub struct FakeBackend {
 /// Backend that treats its n-th connection (from 0) as `script(n)` says. It
 /// answers a `start` with one binary chunk per word of its text (the chunk is
 /// the word itself), 20 ms apart, then `done` with the word count as
-/// `audio_duration`, then closes. The text "hang" gets no answer.
+/// `audio_duration`, then closes. The text "hang" gets no answer. Two words
+/// are not audio: "until:x" waits for the test to release gate x, and "done"
+/// sends the `done` there, so that what follows delays only the close.
 pub async fn spawn_scripted_backend(
     script: impl Fn(usize) -> OnAccept + Send + 'static,
 ) -> FakeBackend {
@@ -144,27 +156,40 @@ async fn serve_one_request(
         return None;
     };
     let start = start?;
-    seen.lock().unwrap().starts += 1;
+    let start: Value = serde_json::from_str(&start).ok()?;
+    let text = start["text"].as_str()?;
+    {
+        let mut seen = seen.lock().unwrap();
+        seen.starts += 1;
+        seen.texts.push(text.to_owned());
+    }
     if matches!(on_accept, OnAccept::Refuse(_)) {
         return None;
     }
-    let start: Value = serde_json::from_str(&start).ok()?;
-    let words: Vec<&str> = start["text"].as_str()?.split_whitespace().collect();
-    if words == ["hang"] {
+    if text == "hang" {
         while ws.next().await?.is_ok() {}
         return None;
     }
 
     let queued = json!({"type": "queued", "queue_depth": 0});
     ws.send(Message::text(queued.to_string())).await.ok()?;
-    for word in &words {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        ws.send(Message::binary(word.as_bytes().to_vec()))
-            .await
-            .ok()?;
+    let (mut chunks, mut ended) = (0.0, false);
+    for word in text.split_whitespace().chain(["done"]) {
+        if let Some(gate) = word.strip_prefix("until:") {
+            while !seen.lock().unwrap().released.contains(gate) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } else if word != "done" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let chunk = Message::binary(word.as_bytes().to_vec());
+            ws.send(chunk).await.ok()?;
+            chunks += 1.0;
+        } else if !ended {
+            let done = json!({"type": "done", "audio_duration": chunks});
+            ws.send(Message::text(done.to_string())).await.ok()?;
+            ended = true;
+        }
     }
-    let done = json!({"type": "done", "audio_duration": words.len() as f64});
-    ws.send(Message::text(done.to_string())).await.ok()?;
     ws.close(None).await.ok()
 }
 
@@ -172,26 +197,33 @@ async fn serve_one_request(
 pub struct Mux {
     pub addr: SocketAddr,
     pub metrics: Arc<Metrics>,
+    /// The fake backends, if `spawn_mux` started them.
+    pub backends: Vec<FakeBackend>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
 }
 
 impl Mux {
     pub async fn spawn(backends: Vec<SocketAddr>) -> Self {
-        let config = config(backends);
+        Self::spawn_with(config(backends)).await
+    }
+
+    pub async fn spawn_with(config: Arc<Config>) -> Self {
         let metrics = Arc::new(Metrics::new().unwrap());
         let dispatcher = Dispatcher::new(config.clone(), metrics.clone());
         let dispatch_tx = dispatcher.sender();
         tokio::spawn(dispatcher.run());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
         let mux = Self {
             addr: listener.local_addr().unwrap(),
             metrics: metrics.clone(),
+            backends: Vec::new(),
             dispatch_tx: dispatch_tx.clone(),
         };
         tokio::spawn(async move {
             // Held for the server's lifetime: a closed phase channel would spin it.
-            let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+            let _phase_tx = phase_tx;
             crate::server::run_server(listener, dispatch_tx, config, metrics, phase_rx).await;
         });
         mux
@@ -205,39 +237,54 @@ impl Mux {
         rx.await.unwrap()
     }
 
-    /// Wait until every backend is in state "ready"; panics after 3 s.
-    pub async fn all_ready(&self) {
-        let ready = async {
-            while !self
-                .health()
-                .await
-                .backends
-                .iter()
-                .all(|b| b.state == "ready")
-            {
+    /// Wait until `/health` would report what `reached` looks for.
+    pub async fn wait_for(&self, reached: impl Fn(&HealthSnapshot) -> bool) {
+        let poll = async {
+            while !reached(&self.health().await) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(3), ready)
-            .await
-            .expect("backends not ready within 3s");
+        let in_time = tokio::time::timeout(WAIT, poll).await;
+        in_time.expect("state not reached in time");
+    }
+
+    /// Wait until every backend is in state "ready".
+    pub async fn all_ready(&self) {
+        self.wait_for(|h| h.backends.iter().all(|b| b.state == "ready"))
+            .await;
+    }
+
+    /// Wait until a backend has received a `start` with this text. The
+    /// client's `queued` does not tell: it is sent before the dispatch.
+    pub async fn started(&self, text: &str) {
+        let received = |b: &FakeBackend| b.seen.lock().unwrap().texts.iter().any(|t| t == text);
+        let poll = async {
+            while !self.backends.iter().any(received) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(WAIT, poll).await;
+        in_time.unwrap_or_else(|_| panic!("no backend received {text:?}"));
+    }
+
+    /// Open the gate on every backend: "until:x" waits for `release("x")`.
+    pub fn release(&self, gate: &str) {
+        for backend in &self.backends {
+            let mut seen = backend.seen.lock().unwrap();
+            seen.released.insert(gate.to_owned());
+        }
     }
 }
 
 /// A multiplexer in front of `backends` well-behaved fake backends.
-pub async fn spawn_mux(backends: usize) -> SocketAddr {
-    let mut addrs = Vec::new();
+pub async fn spawn_mux(backends: usize) -> Mux {
+    let mut fakes = Vec::new();
     for _ in 0..backends {
-        addrs.push(spawn_scripted_backend(|_| OnAccept::Serve).await.addr);
+        fakes.push(spawn_scripted_backend(|_| OnAccept::Serve).await);
     }
-    Mux::spawn(addrs).await.addr
-}
-
-#[derive(Debug)]
-pub enum Frame {
-    Text(Value),
-    /// Stream id from the frame header, and the payload (a word of the text).
-    Audio(String, String),
+    let mut mux = Mux::spawn(fakes.iter().map(|b| b.addr).collect()).await;
+    mux.backends = fakes;
+    mux
 }
 
 /// What one stream received: its audio words in order, and its terminal frame.
@@ -247,70 +294,94 @@ pub struct StreamResult {
     pub terminal: Value,
 }
 
-pub struct TestClient(WebSocketStream<MaybeTlsStream<TcpStream>>);
+pub struct TestClient {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// Audio read so far, by stream id, since the id's last `queued`.
+    audio: HashMap<String, Vec<String>>,
+}
 
 impl TestClient {
     pub async fn connect(mux: SocketAddr) -> Self {
         let url = format!("ws://{mux}/v1/ws/speech");
-        Self(tokio_tungstenite::connect_async(url).await.unwrap().0)
+        Self {
+            ws: tokio_tungstenite::connect_async(url).await.unwrap().0,
+            audio: HashMap::new(),
+        }
     }
 
     pub async fn start(&mut self, stream_id: &str, text: &str) {
         let msg = json!({"type": "start", "stream_id": stream_id, "text": text, "speaker_id": 0});
-        self.0.send(Message::text(msg.to_string())).await.unwrap();
+        self.ws.send(Message::text(msg.to_string())).await.unwrap();
     }
 
     pub async fn cancel(&mut self, stream_id: &str) {
         let msg = json!({"type": "cancel", "stream_id": stream_id});
-        self.0.send(Message::text(msg.to_string())).await.unwrap();
+        self.ws.send(Message::text(msg.to_string())).await.unwrap();
     }
 
     pub async fn send_close(&mut self) {
         let msg = json!({"type": "close"});
-        self.0.send(Message::text(msg.to_string())).await.unwrap();
+        self.ws.send(Message::text(msg.to_string())).await.unwrap();
     }
 
-    /// Next frame from the multiplexer; panics if none arrives in 3 s.
-    pub async fn next(&mut self) -> Frame {
-        let msg = tokio::time::timeout(Duration::from_secs(3), self.0.next())
+    /// Read one frame, and return it if it is a text frame; audio is added to
+    /// `self.audio`. Panics if none arrives in time.
+    async fn next(&mut self) -> Option<Value> {
+        let msg = tokio::time::timeout(WAIT, self.ws.next())
             .await
-            .expect("no frame from the multiplexer within 3s")
+            .expect("no frame from the multiplexer in time")
             .expect("multiplexer closed the connection")
             .unwrap();
         match msg {
-            Message::Text(t) => Frame::Text(serde_json::from_str(&t).unwrap()),
+            Message::Text(t) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "queued" {
+                    self.audio.remove(v["stream_id"].as_str().unwrap());
+                }
+                Some(v)
+            }
             Message::Binary(b) => {
                 let (id, payload) = b[1..].split_at(b[0] as usize);
                 let utf8 = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
-                Frame::Audio(utf8(id), utf8(payload))
+                let words = self.audio.entry(utf8(id)).or_default();
+                words.push(utf8(payload));
+                None
             }
             other => panic!("unexpected frame {other:?}"),
         }
     }
 
-    /// Skip audio until the next text frame, which must have type `kind`.
+    /// Read past audio until the next text frame, which must have type `kind`.
     pub async fn expect_text(&mut self, kind: &str) -> Value {
         loop {
-            if let Frame::Text(v) = self.next().await {
+            if let Some(v) = self.next().await {
                 assert_eq!(v["type"], kind, "unexpected frame {v}");
                 return v;
             }
         }
     }
 
-    /// Read until `n` streams have received their terminal frame.
+    /// Wait until the dispatcher has handled everything sent so far, and check
+    /// that no other text frame was still on its way.
+    pub async fn sync(&mut self) {
+        self.start("sync", "").await;
+        let err = self.expect_text("error").await;
+        assert_eq!(err["stream_id"], "sync", "unexpected frame {err}");
+    }
+
+    /// Read until `n` streams have received their terminal frame: like the
+    /// harness, takes any `done` or `error` that names a stream for its end.
     pub async fn finish(&mut self, n: usize) -> HashMap<String, StreamResult> {
-        let mut audio: HashMap<String, Vec<String>> = HashMap::new();
         let mut results = HashMap::new();
         while results.len() < n {
             match self.next().await {
-                Frame::Audio(id, word) => audio.entry(id).or_default().push(word),
-                Frame::Text(v) if v["type"] == "queued" => {}
-                Frame::Text(terminal) => {
+                Some(terminal) if terminal["type"] != "queued" => {
                     let id = terminal["stream_id"].as_str().unwrap().to_owned();
-                    let words = audio.remove(&id).unwrap_or_default();
+                    assert_ne!(id, "", "unexpected frame {terminal}");
+                    let words = self.audio.remove(&id).unwrap_or_default();
                     results.insert(id, StreamResult { words, terminal });
                 }
+                _ => {}
             }
         }
         results

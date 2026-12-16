@@ -1579,20 +1579,38 @@ mod identity_tests {
 
     #[tokio::test]
     async fn late_completion_after_reuse_sends_nothing_and_is_not_retried() {
-        for outcome in [
-            success(),
-            ForwardOutcome::BackendCrashed,
-            ForwardOutcome::BackendBusy,
+        // Outcome of the old attempt, and what the backend's record shows for
+        // it alone and after the replacement's success.
+        for (outcome, alone, after_success) in [
+            (success as fn() -> _, (1, 0.0, 0), (2, 0.0, 0)),
+            (|| ForwardOutcome::BackendCrashed, (1, 1.0, 1), (2, 0.5, 1)),
+            (|| ForwardOutcome::BackendBusy, (0, 0.0, 0), (1, 0.0, 0)),
         ] {
+            let label = format!("{:?}", outcome());
+
+            // While the replacement is live.
             let mut f = Fixture::new();
             f.dispatcher.handle_cancel(key(1));
             f.start(1, 2);
             assert_eq!(f.frames(1), ["queued"]);
-            f.complete(1, 1, outcome, 1);
-
-            assert!(f.frames(1).is_empty());
+            f.complete(1, 1, outcome(), 1);
+            assert!(f.frames(1).is_empty(), "{label}");
             assert_eq!(f.dispatcher.queue.len(), 1, "only the new request");
             assert_eq!(f.dispatcher.live, HashMap::from([(key(1), RequestId(2))]));
+            assert_eq!(f.scored(), alone, "{label}");
+
+            // After the replacement ended.
+            let mut f = Fixture::new();
+            f.dispatcher.handle_cancel(key(1));
+            f.start(1, 2);
+            f.run_next();
+            f.complete(1, 2, success(), 1);
+            assert_eq!(f.frames(1), ["queued", "done"]);
+            f.complete(1, 1, outcome(), 1);
+            assert!(f.frames(1).is_empty(), "{label}");
+            assert_eq!(f.dispatcher.queue.len(), 0, "retried after {label}");
+            assert!(f.dispatcher.live.is_empty(), "{label}");
+            assert_eq!(f.scored(), after_success, "{label}");
         }
     }
 
@@ -1911,8 +1929,13 @@ mod identity_tests {
         let (done_tx, mut done_rx) = oneshot::channel();
         f.dispatcher.handle_begin_shutdown(done_tx);
         f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
+        assert_eq!(f.dispatcher.queue.len(), 1);
+        let retry = f.dispatcher.queue.peek_at(0).unwrap();
+        assert_eq!((retry.conn_id, retry.request_id), (ConnId(1), RequestId(1)));
         assert!(done_rx.try_recv().is_err(), "a retry is still queued");
+
         f.dispatcher.handle_client_disconnected(ConnId(1));
+        assert_eq!(f.dispatcher.queue.len(), 0);
         assert!(done_rx.try_recv().is_ok());
     }
 }
