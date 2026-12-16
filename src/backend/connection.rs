@@ -91,12 +91,12 @@ impl BackendConn {
         self.conn.take()
     }
 
-    /// Debug-only check: warm slot must be present iff state is Ready.
+    /// Debug and test check: warm slot must be present iff state is Ready.
     /// The spec invariant — `conn.is_some() ⇔ state == Ready` — is documented
     /// in §3.1 of the design doc; this is the runtime guard.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub fn assert_invariants(&self) {
-        debug_assert_eq!(
+        assert_eq!(
             self.conn.is_some(),
             matches!(self.state, BackendState::Ready),
             "BackendConn invariant violated: conn.is_some()={}, state={:?}",
