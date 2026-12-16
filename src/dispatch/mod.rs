@@ -905,7 +905,10 @@ impl Dispatcher {
             }
             let rank = (
                 tried.contains(&backend.id),
-                // Under chaos all of them may be: then it makes no difference.
+                // One request decides about its circuit. Better now than when the
+                // others are all busy, which may be never.
+                backend.circuit.state() != CircuitState::HalfOpen,
+                // Under chaos all of them may: then it makes no difference.
                 backend.scoring.fails_often(),
                 // 0 without a sample: it comes first, so that it gets one.
                 backend.scoring.ttfc_ewma_ms(),
@@ -2812,6 +2815,55 @@ mod warm_slot_tests {
         run_one(&mut d, served(400, 1.0));
         assert_eq!(shown(&d), 330.0);
         assert_eq!(d.backends[0].scoring.total_requests, 4);
+    }
+
+    /// Two ready backends. The first is half-open after five failed requests and
+    /// has been slow; the second has a clean record and is fast.
+    fn half_open_next_to_a_better_one() -> (Dispatcher, [oneshot::Receiver<SlotJob>; 2]) {
+        let mut d = dispatcher(2);
+        d.backends[0].scoring.record_ttfc(900.0);
+        d.backends[1].scoring.record_ttfc(100.0);
+        for _ in 0..5 {
+            d.backends[0].scoring.record_result(false);
+            let _ = d.backends[0].circuit.record_failure();
+        }
+        d.backends[0].state = BackendState::Disconnected;
+        d.handle_backend_recovered(BackendId(0));
+        assert_eq!(d.backends[0].circuit.state(), CircuitState::HalfOpen);
+        let jobs = [announce(&mut d, 0), announce(&mut d, 1)];
+        (d, jobs)
+    }
+
+    #[tokio::test]
+    async fn half_open_backend_gets_the_next_request_whatever_its_score() {
+        let (mut d, mut jobs) = half_open_next_to_a_better_one();
+        d.handle_new_request(request_with_retries(3));
+        let trial = jobs[0].try_recv().expect("passed over");
+        // One request decides: the next does not wait for it.
+        d.handle_new_request(request_with_retries(3));
+        let other = jobs[1].try_recv().unwrap();
+
+        complete(&mut d, 0, trial, success());
+        assert_eq!(d.backends[0].circuit.state(), CircuitState::Closed);
+        complete(&mut d, 1, other, success());
+        // From here on the score counts again.
+        let mut jobs = [announce(&mut d, 0), announce(&mut d, 1)];
+        d.handle_new_request(request_with_retries(3));
+        assert!(jobs[1].try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn half_open_backend_gets_no_request_that_failed_on_it_if_another_can() {
+        let (mut d, mut jobs) = half_open_next_to_a_better_one();
+        let retry = || {
+            let mut retry = request_with_retries(2);
+            retry.tried_backends = vec![BackendId(0)];
+            retry
+        };
+        d.handle_new_request(retry());
+        assert!(jobs[1].try_recv().is_ok());
+        d.handle_new_request(retry());
+        assert!(jobs[0].try_recv().is_ok());
     }
 
     #[tokio::test]
