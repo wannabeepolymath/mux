@@ -381,7 +381,10 @@ mod tests {
         fn run(
             ws: BackendWs,
             text: &str,
-        ) -> (Self, impl Future<Output = (ForwardResult, Duration)> + use<>) {
+        ) -> (
+            Self,
+            impl Future<Output = (ForwardResult, Duration)> + use<>,
+        ) {
             let mut request = request();
             request.text = text.into();
             request.retries_remaining = 3;
@@ -397,7 +400,14 @@ mod tests {
                 let id = BackendId(0);
                 let started = tokio::time::Instant::now();
                 let mut run = pin!(run_forwarding(
-                    id, ws, request, HANG, drain, cancel_rx, metrics, dispatch_tx,
+                    id,
+                    ws,
+                    request,
+                    HANG,
+                    drain,
+                    cancel_rx,
+                    metrics,
+                    dispatch_tx,
                 ));
                 let mut result = None;
                 busy_until(async || {
@@ -466,7 +476,10 @@ mod tests {
                 drop(backend);
             });
             let outcome = result.outcome;
-            assert!(matches!(outcome, ForwardOutcome::BackendHung), "{label}: {outcome:?}");
+            assert!(
+                matches!(outcome, ForwardOutcome::BackendHung),
+                "{label}: {outcome:?}"
+            );
             assert!(took >= HANG && took <= HANG + STEP, "{label}: {took:?}");
         }
     }
@@ -537,7 +550,10 @@ mod tests {
             drop(backend);
         });
         let outcome = result.outcome;
-        assert!(matches!(outcome, ForwardOutcome::Success { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, ForwardOutcome::Success { .. }),
+            "{outcome:?}"
+        );
         assert!(took > 9 * HANG);
     }
 
@@ -589,7 +605,10 @@ mod tests {
             drop(backend);
         });
         let outcome = result.outcome;
-        assert!(matches!(outcome, ForwardOutcome::Success { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, ForwardOutcome::Success { .. }),
+            "{outcome:?}"
+        );
         assert!(took > HANG * 5 / 4);
     }
 
@@ -604,9 +623,17 @@ mod tests {
     /// An attempt that is at this point, and the backend's end of it.
     async fn attempt_at(
         when: When,
-    ) -> (Paused, BackendEnd, impl Future<Output = (ForwardResult, Duration)>) {
+    ) -> (
+        Paused,
+        BackendEnd,
+        impl Future<Output = (ForwardResult, Duration)>,
+    ) {
         let (ws, mut backend) = connection().await;
-        let size = if when == When::WritingStart { 8 << 20 } else { 2 };
+        let size = if when == When::WritingStart {
+            8 << 20
+        } else {
+            2
+        };
         let (test, attempt) = Paused::run(ws, &"x".repeat(size));
         let mut attempt = Box::pin(attempt);
         let reached = async {
@@ -682,7 +709,10 @@ mod tests {
             let (result, took) = attempt.await;
             let label = format!("{when:?}, discarding={discarding}");
             let outcome = result.outcome;
-            assert!(matches!(outcome, ForwardOutcome::Cancelled), "{label}: {outcome:?}");
+            assert!(
+                matches!(outcome, ForwardOutcome::Cancelled),
+                "{label}: {outcome:?}"
+            );
             assert_eq!(took, Duration::ZERO, "{label}");
         }
     }

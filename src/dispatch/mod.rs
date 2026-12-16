@@ -2233,7 +2233,10 @@ mod warm_slot_tests {
 
             complete(&mut d, 0, job, success());
             assert_shown(&d, "closed", "connecting");
-            assert_eq!((d.backends[0].epoch, d.backends[0].reconnect_attempt), (2, 0));
+            assert_eq!(
+                (d.backends[0].epoch, d.backends[0].reconnect_attempt),
+                (2, 0)
+            );
             assert_eq!(d.backends[0].scoring.total_requests, 1);
             assert_eq!(d.active_streams, 0);
             assert!(d.discarding.is_empty() && d.live.is_empty());

@@ -353,10 +353,11 @@ mod tests {
             assert_done(&other.finish(1).await["s1"], "o", 2);
             mux.all_ready().await;
             // Every connect was welcome, and every exchange a good sample.
-            let seen = mux.backends[0].seen.lock().unwrap();
-            assert_eq!(seen.texts, texts, "{label}");
-            assert_eq!(seen.accepted.len(), texts.len() + 1, "{label}");
-            drop(seen);
+            {
+                let seen = mux.backends[0].seen.lock().unwrap();
+                assert_eq!(seen.texts, texts, "{label}");
+                assert_eq!(seen.accepted.len(), texts.len() + 1, "{label}");
+            }
             let backend = &mux.health().await.backends[0];
             assert_eq!(backend.total_requests, texts.len() as u64, "{label}");
             assert_eq!((backend.error_rate, backend.consecutive_failures), (0.0, 0));
@@ -366,7 +367,10 @@ mod tests {
                 let requests = &mux.metrics.requests_total;
                 requests.with_label_values(&[status]).get()
             };
-            assert_eq!([count("success"), count("retry"), count("error")], [served, 0, 0]);
+            assert_eq!(
+                [count("success"), count("retry"), count("error")],
+                [served, 0, 0]
+            );
             assert_eq!(mux.metrics.ttfc_seconds.get_sample_count(), served);
             let words: usize = texts[1..].iter().map(|t| t.split(' ').count()).sum();
             assert_eq!(chunks(), (forwarded + words) as u64, "{label}");
@@ -424,7 +428,10 @@ mod tests {
         greedy.expect_text("queued").await;
         greedy.start("s2", "y y").await;
         greedy.expect_text("queued").await;
-        assert_eq!(states(&mux).await, ["draining", "draining", "ready", "ready"]);
+        assert_eq!(
+            states(&mux).await,
+            ["draining", "draining", "ready", "ready"]
+        );
 
         // Behind the skipped ones, and served at once.
         other.start("s1", "o o").await;
@@ -487,7 +494,10 @@ mod tests {
             };
             mux.wait_for(|h| h.active_streams == 1).await;
             a_while().await;
-            assert!(drained.try_recv().is_err(), "did not wait for the live stream");
+            assert!(
+                drained.try_recv().is_err(),
+                "did not wait for the live stream"
+            );
             mux.release("live");
             assert_done(&client.finish(1).await["live"], "l", 2);
             let drained = tokio::time::timeout(WAIT, drained).await;
