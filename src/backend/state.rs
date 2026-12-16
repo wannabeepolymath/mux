@@ -22,7 +22,8 @@ pub enum BackendState {
     /// this state, transitioning Busy → Disconnected directly.
     Draining,
     /// No connection, no in-flight connect. Transient — should immediately
-    /// be followed by spawning a connect task (unless circuit is open).
+    /// be followed by spawning a connect task (unless circuit is open). After a
+    /// hand-off to a dead connection, that waits for its `ConnectionLost`.
     Disconnected,
 }
 

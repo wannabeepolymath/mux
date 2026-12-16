@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -66,10 +67,15 @@ pub fn request() -> PendingRequest {
 pub enum OnAccept {
     /// Stay silent until the `start`, then serve it.
     Serve,
-    /// Ping after a delay, as the mock's keepalive does, then serve.
-    PingAfter(Duration),
+    /// Ping at this interval, as the mock's keepalive does, until the `start`;
+    /// then serve it.
+    PingEvery(Duration),
+    /// Ping without a pause, and never read or serve anything.
+    Flood,
     /// Serve, but close if no `start` came in time, as the mock's handler does.
     CloseIdleAfter(Duration),
+    /// Serve, but close if no `start` came before the test released this gate.
+    CloseIdleAt(&'static str),
     /// Send this `error` message and close, as the mock does when it is busy
     /// or restarting.
     Refuse(&'static str),
@@ -79,6 +85,10 @@ pub enum OnAccept {
 #[derive(Default)]
 pub struct Seen {
     pub accepted: Vec<Instant>,
+    /// When it closed a connection that had received no `start`.
+    pub closed_idle: Vec<Instant>,
+    /// Every `start` received, also one that arrived after a refusal or an
+    /// idle close.
     pub starts: usize,
     /// The text of every `start` received.
     pub texts: Vec<String>,
@@ -90,6 +100,25 @@ pub struct Seen {
 pub struct FakeBackend {
     pub addr: SocketAddr,
     pub seen: Arc<Mutex<Seen>>,
+}
+
+impl FakeBackend {
+    /// Wait until what the backend saw satisfies `reached`.
+    pub async fn wait_for(&self, reached: impl Fn(&Seen) -> bool) {
+        let poll = async {
+            while !reached(&self.seen.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(WAIT, poll).await;
+        in_time.expect("backend did not see it in time");
+    }
+
+    /// The time between one connection attempt and the next.
+    pub fn gaps(&self) -> Vec<Duration> {
+        let accepted = &self.seen.lock().unwrap().accepted;
+        accepted.windows(2).map(|w| w[1] - w[0]).collect()
+    }
 }
 
 /// Backend that treats its n-th connection (from 0) as `script(n)` says. It
@@ -120,52 +149,75 @@ pub async fn spawn_scripted_backend(
     backend
 }
 
+async fn gate_opened(seen: &Mutex<Seen>, gate: &str) {
+    while !seen.lock().unwrap().released.contains(gate) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 async fn serve_one_request(
     tcp: TcpStream,
     on_accept: OnAccept,
     seen: Arc<Mutex<Seen>>,
 ) -> Option<()> {
     let mut ws = tokio_tungstenite::accept_async(tcp).await.ok()?;
-    let mut idle_limit = Duration::MAX;
-    match on_accept {
-        OnAccept::Serve => {}
-        OnAccept::PingAfter(delay) => {
-            tokio::time::sleep(delay).await;
-            ws.send(Message::Ping("keepalive".into())).await.ok()?;
+    let idle_end = async {
+        match on_accept {
+            OnAccept::CloseIdleAfter(limit) => tokio::time::sleep(limit).await,
+            OnAccept::CloseIdleAt(gate) => gate_opened(&seen, gate).await,
+            _ => std::future::pending().await,
         }
-        OnAccept::CloseIdleAfter(limit) => idle_limit = limit,
+    };
+    tokio::pin!(idle_end);
+    let mut ping = tokio::time::interval(match on_accept {
+        OnAccept::PingEvery(interval) => interval,
+        _ => Duration::MAX,
+    });
+    // A late ping does not make the next ones come faster.
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ping.tick().await;
+    match on_accept {
+        OnAccept::Flood => loop {
+            ws.send(Message::Ping("flood".into())).await.ok()?;
+        },
         OnAccept::Refuse(message) => {
             let error = json!({"type": "error", "message": message});
             ws.send(Message::text(error.to_string())).await.ok()?;
             ws.close(None).await.ok()?;
         }
+        _ => {}
     }
 
-    let read_start = async {
-        loop {
-            match ws.next().await?.ok()? {
-                Message::Text(start) => return Some(start),
-                Message::Pong(_) => seen.lock().unwrap().pongs += 1,
-                _ => {}
+    let mut closed = matches!(on_accept, OnAccept::Refuse(_));
+    let text = loop {
+        let msg = tokio::select! {
+            msg = ws.next() => msg?.ok()?,
+            _ = ping.tick() => {
+                ws.send(Message::Ping("keepalive".into())).await.ok()?;
+                continue;
             }
+            _ = &mut idle_end, if !closed => {
+                closed = true;
+                seen.lock().unwrap().closed_idle.push(Instant::now());
+                ws.close(None).await.ok()?;
+                continue;
+            }
+        };
+        match msg {
+            Message::Text(start) => {
+                let start: Value = serde_json::from_str(&start).ok()?;
+                let text = start["text"].as_str()?.to_owned();
+                let mut seen = seen.lock().unwrap();
+                seen.starts += 1;
+                seen.texts.push(text.clone());
+                if !closed {
+                    break text;
+                }
+            }
+            Message::Pong(_) => seen.lock().unwrap().pongs += 1,
+            _ => {}
         }
     };
-    let Ok(start) = tokio::time::timeout(idle_limit, read_start).await else {
-        ws.close(None).await.ok()?;
-        while ws.next().await?.is_ok() {}
-        return None;
-    };
-    let start = start?;
-    let start: Value = serde_json::from_str(&start).ok()?;
-    let text = start["text"].as_str()?;
-    {
-        let mut seen = seen.lock().unwrap();
-        seen.starts += 1;
-        seen.texts.push(text.to_owned());
-    }
-    if matches!(on_accept, OnAccept::Refuse(_)) {
-        return None;
-    }
     if text == "hang" {
         while ws.next().await?.is_ok() {}
         return None;
@@ -176,9 +228,7 @@ async fn serve_one_request(
     let (mut chunks, mut ended) = (0.0, false);
     for word in text.split_whitespace().chain(["done"]) {
         if let Some(gate) = word.strip_prefix("until:") {
-            while !seen.lock().unwrap().released.contains(gate) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            gate_opened(&seen, gate).await;
         } else if word != "done" {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let chunk = Message::binary(word.as_bytes().to_vec());
@@ -197,15 +247,18 @@ async fn serve_one_request(
 pub struct Mux {
     pub addr: SocketAddr,
     pub metrics: Arc<Metrics>,
-    /// The fake backends, if `spawn_mux` started them.
+    /// The fake backends, if it was started with `Mux::over` or `spawn_mux`.
     pub backends: Vec<FakeBackend>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     phase_tx: watch::Sender<ShutdownPhase>,
 }
 
 impl Mux {
-    pub async fn spawn(backends: Vec<SocketAddr>) -> Self {
-        Self::spawn_with(config(backends)).await
+    pub async fn over(backends: Vec<FakeBackend>) -> Self {
+        let addrs = backends.iter().map(|b| b.addr).collect();
+        let mut mux = Self::spawn_with(config(addrs)).await;
+        mux.backends = backends;
+        mux
     }
 
     pub async fn spawn_with(config: Arc<Config>) -> Self {
@@ -294,9 +347,7 @@ pub async fn spawn_mux(backends: usize) -> Mux {
     for _ in 0..backends {
         fakes.push(spawn_scripted_backend(|_| OnAccept::Serve).await);
     }
-    let mut mux = Mux::spawn(fakes.iter().map(|b| b.addr).collect()).await;
-    mux.backends = fakes;
-    mux
+    Mux::over(fakes).await
 }
 
 /// What one stream received: its audio words in order, and its terminal frame.

@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::backend::circuit::CircuitState;
 use crate::backend::connection::BackendConn;
 use crate::backend::state::BackendState;
-use crate::backend::{ConnectionLoss, SlotJob, WarmSlot};
+use crate::backend::{ConnectionLoss, MIN_READY_TIME, SlotJob, WarmSlot};
 use crate::client::router::ClientChannel;
 use crate::config::Config;
 use crate::forward::{ForwardOutcome, ForwardResult};
@@ -319,6 +319,11 @@ impl Dispatcher {
             self.backends[backend_idx].state,
         );
 
+        if !matches!(result.outcome, ForwardOutcome::SlotLost(_)) {
+            // The connection took a `start`.
+            self.backends[backend_idx].reconnect_attempt = 0;
+        }
+
         match &result.outcome {
             ForwardOutcome::Success {
                 ttfc,
@@ -591,7 +596,7 @@ impl Dispatcher {
         );
         backend.conn = Some(slot);
         backend.state = BackendState::Ready;
-        backend.reconnect_attempt = 0;
+        backend.ready_since = Some(Instant::now());
         self.metrics
             .set_backend_state(&backend.addr.to_string(), backend.state.name());
         tracing::debug!(backend = %backend_id, "connection ready (warm slot)");
@@ -601,11 +606,8 @@ impl Dispatcher {
     fn handle_connection_lost(&mut self, backend_id: BackendId, epoch: u64, loss: ConnectionLoss) {
         let backend = &self.backends[backend_id.0];
         // Once a request is on the connection, only its StreamCompleted counts.
-        let idle = matches!(
-            backend.state,
-            BackendState::Connecting | BackendState::Ready
-        );
-        if epoch != backend.epoch || !idle {
+        let taken = matches!(backend.state, BackendState::Busy | BackendState::Draining);
+        if epoch != backend.epoch || taken {
             tracing::debug!(backend = %backend_id, ?loss, "stale ConnectionLost; ignoring");
             return;
         }
@@ -613,10 +615,20 @@ impl Dispatcher {
     }
 
     /// Reconnect a backend whose connection was lost with no request sent on
-    /// it. Never a penalty; only a failure backs off.
+    /// it. Never a penalty, but it backs off after a failure, and after a close
+    /// that came before the connection had been ready for `MIN_READY_TIME`.
     fn replace_connection(&mut self, backend_id: BackendId, loss: ConnectionLoss) {
+        let backend = &mut self.backends[backend_id.0];
+        let ready_for = backend.ready_since.map(|since| since.elapsed());
+        let lasted = ready_for.is_some_and(|time| time >= MIN_READY_TIME);
+        if lasted {
+            backend.reconnect_attempt = 0;
+        }
         match loss {
             ConnectionLoss::Failed(error) => self.handle_connection_failed(backend_id, error),
+            ConnectionLoss::Closed(reason) if !lasted => {
+                self.handle_connection_failed(backend_id, reason);
+            }
             ConnectionLoss::Closed(reason) => {
                 tracing::debug!(backend = %backend_id, reason = %reason, "warm slot closed");
                 let backend = &mut self.backends[backend_id.0];
@@ -890,10 +902,13 @@ impl Dispatcher {
             cancel_rx,
         };
         if let Err(job) = slot.send(job) {
-            // Its ConnectionLost is on the way and will be stale.
+            // Its ConnectionLost is on the way. Only that knows whether the
+            // backend refused, so it decides about the reconnect.
+            let backend = &mut self.backends[backend_id.0];
+            backend.state = BackendState::Disconnected;
+            self.metrics
+                .set_backend_state(&backend_addr_str, backend.state.name());
             self.requeue(job.request);
-            let loss = ConnectionLoss::Closed("lost before dispatch".into());
-            self.replace_connection(backend_id, loss);
             return false;
         }
 
@@ -984,6 +999,7 @@ impl Dispatcher {
     fn spawn_connect(&mut self, backend_id: BackendId) {
         let backend = &mut self.backends[backend_id.0];
         backend.epoch += 1;
+        backend.ready_since = None;
         tokio::spawn(crate::dispatch::connect::connect_task(
             backend.addr,
             backend_id,
@@ -1943,16 +1959,31 @@ mod identity_tests {
 #[cfg(test)]
 mod warm_slot_tests {
     use super::*;
-    use crate::test_support::{FakeBackend, Mux, OnAccept, TestClient, spawn_scripted_backend};
+    use crate::test_support::{
+        FakeBackend, Mux, OnAccept, Seen, TestClient, spawn_scripted_backend,
+    };
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
     use std::time::Duration;
-    use tokio::time::sleep;
 
     const MS: Duration = Duration::from_millis(1);
+
+    /// The bounds of the first three backoffs: 100, 250 and 500 ms, less the
+    /// jitter. A connect after a backoff never comes sooner, however loaded
+    /// the machine is.
+    const BACKOFFS: [Duration; 3] = [
+        Duration::from_millis(75),
+        Duration::from_millis(187),
+        Duration::from_millis(375),
+    ];
 
     /// A dispatcher the test drives by hand, all backends `Connecting` with
     /// their first connection. The addresses refuse connects.
     fn dispatcher(backends: usize) -> Dispatcher {
-        let addrs = vec!["127.0.0.1:1".parse().unwrap(); backends];
+        dispatcher_for(vec!["127.0.0.1:1".parse().unwrap(); backends])
+    }
+
+    fn dispatcher_for(addrs: Vec<SocketAddr>) -> Dispatcher {
         let metrics = Arc::new(Metrics::new().unwrap());
         let mut d = Dispatcher::new(crate::test_support::config(addrs), metrics);
         for b in &mut d.backends {
@@ -1963,10 +1994,17 @@ mod warm_slot_tests {
     }
 
     /// Announce the backend's current connection; the test holds its other end.
-    fn announce(d: &mut Dispatcher, backend: usize) -> oneshot::Receiver<SlotJob> {
+    fn announce_now(d: &mut Dispatcher, backend: usize) -> oneshot::Receiver<SlotJob> {
         let (slot, job_rx) = oneshot::channel();
         let epoch = d.backends[backend].epoch;
         d.handle_connection_established(BackendId(backend), epoch, slot);
+        job_rx
+    }
+
+    /// The same for a connection that has been ready for a while.
+    fn announce(d: &mut Dispatcher, backend: usize) -> oneshot::Receiver<SlotJob> {
+        let job_rx = announce_now(d, backend);
+        d.backends[backend].ready_since = Instant::now().checked_sub(MIN_READY_TIME);
         job_rx
     }
 
@@ -1989,6 +2027,16 @@ mod warm_slot_tests {
         ConnectionLoss::Closed("test".into())
     }
 
+    fn failed() -> ConnectionLoss {
+        ConnectionLoss::Failed("test".into())
+    }
+
+    /// The attempt that took this job ends with `outcome`.
+    fn complete(d: &mut Dispatcher, backend: usize, job: SlotJob, outcome: ForwardOutcome) {
+        let result = ForwardResult::new(BackendId(backend), job.request, outcome);
+        d.handle_stream_completed(result);
+    }
+
     #[tokio::test]
     async fn request_handed_to_a_dead_slot_moves_on_unchanged() {
         let mut d = dispatcher(2);
@@ -2001,13 +2049,49 @@ mod warm_slot_tests {
         assert!(job.request.tried_backends.is_empty());
         assert_eq!((d.queue.len(), d.in_flight.len(), d.live.len()), (0, 1, 1));
         assert_eq!(d.active_streams, 1);
-        assert_eq!(d.backends[0].state, BackendState::Connecting);
-        assert_eq!(d.backends[0].epoch, 2, "not reconnected");
-        assert_clean(&d, 0);
+        assert_eq!(d.backends[0].state, BackendState::Disconnected);
 
         // The dead slot's own report crossed with the dispatch.
         d.handle_connection_lost(BackendId(0), 1, closed());
+        assert_eq!(d.backends[0].state, BackendState::Connecting);
+        assert_eq!(d.backends[0].epoch, 2, "not reconnected");
+        assert_clean(&d, 0);
+        d.handle_connection_lost(BackendId(0), 1, closed());
         assert_eq!(d.backends[0].epoch, 2, "reconnected twice");
+    }
+
+    /// The idle task saw the backend refuse and gave the slot up, and a request
+    /// gets to the dispatcher before that report does.
+    #[tokio::test]
+    async fn refusal_that_crosses_with_a_hand_off_still_backs_off() {
+        let refusing = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let mut d = dispatcher_for(vec![refusing.addr, "127.0.0.1:1".parse().unwrap()]);
+        drop(announce(&mut d, 0));
+        let mut live = announce(&mut d, 1);
+        d.handle_new_request(request_with_retries(3));
+
+        let lost_at = Instant::now();
+        d.handle_connection_lost(BackendId(0), 1, failed());
+        assert_eq!(d.backends[0].state, BackendState::Connecting);
+        assert_eq!(d.backends[0].reconnect_attempt, 1);
+        assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
+        assert_eq!(d.backends[0].scoring.total_requests, 0);
+
+        let job = live.try_recv().expect("not dispatched to the live backend");
+        assert_eq!(job.request.retries_remaining, 3);
+        assert!(job.request.tried_backends.is_empty());
+        let success = ForwardOutcome::Success {
+            ttfc: MS,
+            audio_duration: 1.0,
+        };
+        complete(&mut d, 1, job, success);
+        assert!(d.live.is_empty() && d.queue.len() == 0);
+        let retries = d.metrics.requests_total.with_label_values(&["retry"]);
+        assert_eq!(retries.get(), 0);
+
+        refusing.wait_for(|seen| !seen.accepted.is_empty()).await;
+        let accepted = refusing.seen.lock().unwrap().accepted[0];
+        assert!(accepted - lost_at >= BACKOFFS[0], "no backoff");
     }
 
     #[tokio::test]
@@ -2025,7 +2109,8 @@ mod warm_slot_tests {
         d.backends[0].conn = Some(dead);
         d.backends[0].state = BackendState::Ready;
         let mut live = announce(&mut d, 1);
-        assert_eq!(d.backends[0].epoch, 2, "the dead slot was not tried");
+        let tried = d.backends[0].state == BackendState::Disconnected;
+        assert!(tried, "the dead slot was not tried");
         assert_eq!(live.try_recv().unwrap().request.request_id, id);
         assert_eq!(d.queue.len(), 1);
     }
@@ -2065,7 +2150,6 @@ mod warm_slot_tests {
 
     #[tokio::test]
     async fn stale_reports_change_nothing() {
-        let failed = || ConnectionLoss::Failed("test".into());
         let mut d = dispatcher(1);
         let _first = announce(&mut d, 0);
         d.handle_connection_lost(BackendId(0), 1, closed());
@@ -2095,25 +2179,70 @@ mod warm_slot_tests {
         assert_clean(&d, 0);
     }
 
+    /// Refused, or closed at once: either way each connect waits longer than the
+    /// last, though every connection was announced ready.
     #[tokio::test]
-    async fn refusal_after_the_announcement_backs_off() {
-        let mut d = dispatcher(1);
-        let _job_rx = announce(&mut d, 0);
-        d.handle_connection_lost(BackendId(0), 1, ConnectionLoss::Failed("busy".into()));
-        assert_eq!(d.backends[0].reconnect_attempt, 1);
-        assert_eq!(d.backends[0].state, BackendState::Connecting);
-        assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
-        assert_eq!(d.backends[0].scoring.total_requests, 0);
+    async fn loss_soon_after_the_announcement_backs_off_further_each_time() {
+        for loss in [failed, closed] {
+            let mut d = dispatcher(1);
+            for attempt in 1..=3 {
+                let _job_rx = announce_now(&mut d, 0);
+                let epoch = d.backends[0].epoch;
+                d.handle_connection_lost(BackendId(0), epoch, loss());
+                assert_eq!(d.backends[0].reconnect_attempt, attempt, "{:?}", loss());
+                assert_eq!(d.backends[0].state, BackendState::Connecting);
+                assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
+                assert_eq!(d.backends[0].scoring.total_requests, 0);
+            }
+        }
     }
 
-    /// Run one request to its `done` and check that it was the first attempt.
+    #[tokio::test]
+    async fn connection_that_proved_good_ends_the_backoff() {
+        // It stayed ready for long enough. Then a close is ordinary, and a
+        // refusal starts from the first step.
+        for (loss, attempt) in [(closed(), 0), (failed(), 1)] {
+            let mut d = dispatcher(1);
+            d.backends[0].reconnect_attempt = 3;
+            let _job_rx = announce(&mut d, 0);
+            d.handle_connection_lost(BackendId(0), 1, loss);
+            assert_eq!(d.backends[0].reconnect_attempt, attempt);
+            assert_eq!(d.backends[0].state, BackendState::Connecting);
+        }
+
+        // It took a `start`, whatever came of it.
+        for outcome in [ForwardOutcome::Cancelled, ForwardOutcome::BackendCrashed] {
+            let mut d = dispatcher(1);
+            d.backends[0].reconnect_attempt = 3;
+            let mut job_rx = announce_now(&mut d, 0);
+            d.handle_new_request(request_with_retries(3));
+            complete(&mut d, 0, job_rx.try_recv().unwrap(), outcome);
+            assert_eq!(d.backends[0].reconnect_attempt, 0);
+            assert_eq!(d.backends[0].state, BackendState::Connecting);
+        }
+    }
+
+    /// Run one request to its `done`. Checks that a single `start` was sent, to
+    /// one backend, and that it left one good sample and nothing else.
     async fn request_succeeds_first_time(mux: &Mux) {
+        let before = totals(mux).await;
         let mut client = TestClient::connect(mux.addr).await;
         client.start("s1", "one two").await;
         let s1 = client.finish(1).await.remove("s1").unwrap();
         assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
         assert_eq!(s1.words, ["one", "two"]);
+        let (starts, samples) = totals(mux).await;
+        assert_eq!((starts, samples), (before.0 + 1, before.1 + 1));
         assert_no_penalty(mux).await;
+    }
+
+    /// The `start`s all backends received, and the results they are scored on.
+    async fn totals(mux: &Mux) -> (usize, u64) {
+        assert!(!mux.backends.is_empty());
+        let starts = |b: &FakeBackend| b.seen.lock().unwrap().starts;
+        let health = mux.health().await;
+        let samples = health.backends.iter().map(|b| b.total_requests);
+        (mux.backends.iter().map(starts).sum(), samples.sum())
     }
 
     async fn assert_no_penalty(mux: &Mux) {
@@ -2124,101 +2253,152 @@ mod warm_slot_tests {
         }
     }
 
-    fn gaps(backend: &FakeBackend) -> Vec<Duration> {
-        let accepted = &backend.seen.lock().unwrap().accepted;
-        accepted.windows(2).map(|w| w[1] - w[0]).collect()
+    /// Wait for enough connects to see that each one backed off further.
+    async fn assert_backs_off(backend: &FakeBackend) {
+        let enough = |seen: &Seen| seen.accepted.len() > BACKOFFS.len();
+        backend.wait_for(enough).await;
+        let gaps = backend.gaps();
+        let backed_off = gaps.iter().zip(BACKOFFS).all(|(gap, min)| *gap >= min);
+        assert!(backed_off, "{gaps:?}");
     }
 
     #[tokio::test]
     async fn fresh_slot_serves_and_the_backend_returns_to_ready() {
         let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
-        let mux = Mux::spawn(vec![backend.addr]).await;
+        let mux = Mux::over(vec![backend]).await;
         for n in 1..=3 {
             mux.all_ready().await;
             request_succeeds_first_time(&mux).await;
-            assert_eq!(backend.seen.lock().unwrap().starts, n);
+            assert_eq!(mux.backends[0].seen.lock().unwrap().starts, n);
         }
     }
 
+    /// More pings than an idle connection may send in a second, but not faster.
     #[tokio::test]
-    async fn ping_on_an_idle_slot_is_answered_and_harmless() {
-        let backend = spawn_scripted_backend(|_| OnAccept::PingAfter(50 * MS)).await;
-        let mux = Mux::spawn(vec![backend.addr]).await;
-        sleep(150 * MS).await;
+    async fn keepalive_pings_on_an_idle_slot_are_answered_and_harmless() {
+        let backend = spawn_scripted_backend(|_| OnAccept::PingEvery(60 * MS)).await;
+        let mux = Mux::over(vec![backend]).await;
+        mux.backends[0].wait_for(|seen| seen.pongs >= 25).await;
         mux.all_ready().await;
-        {
-            let seen = backend.seen.lock().unwrap();
-            assert_eq!((seen.pongs, seen.accepted.len()), (1, 1));
-        }
+        assert_eq!(mux.backends[0].seen.lock().unwrap().accepted.len(), 1);
         request_succeeds_first_time(&mux).await;
     }
 
     #[tokio::test]
-    async fn slot_closed_while_idle_is_replaced_without_backoff_or_penalty() {
-        let backend = spawn_scripted_backend(|_| OnAccept::CloseIdleAfter(60 * MS)).await;
-        let mux = Mux::spawn(vec![backend.addr]).await;
-        sleep(500 * MS).await;
-        let gaps = gaps(&backend);
-        assert!(gaps.len() >= 4, "not reconnected: {gaps:?}");
-        // The shortest backoff is 75 ms, on top of the 60 ms idle limit.
-        assert!(gaps.iter().all(|g| *g < 130 * MS), "backed off: {gaps:?}");
+    async fn backend_that_floods_or_closes_an_idle_slot_at_once_backs_off() {
+        for on_accept in [OnAccept::Flood, OnAccept::CloseIdleAfter(30 * MS)] {
+            let backend = spawn_scripted_backend(move |_| on_accept).await;
+            let mux = Mux::over(vec![backend]).await;
+            assert_backs_off(&mux.backends[0]).await;
+            assert_no_penalty(&mux).await;
+        }
+    }
+
+    /// One reconnect faster than the shortest backoff proves that there was
+    /// none; on a loaded machine others may take longer.
+    #[tokio::test]
+    async fn slot_closed_after_a_while_is_replaced_without_backoff_or_penalty() {
+        let limit = MIN_READY_TIME + 100 * MS;
+        let backend = spawn_scripted_backend(move |_| OnAccept::CloseIdleAfter(limit)).await;
+        let mux = Mux::over(vec![backend]).await;
+        let at_once = |(closed, next): (&Instant, &Instant)| *next - *closed < BACKOFFS[0];
+        mux.backends[0]
+            .wait_for(|seen| {
+                let next = seen.accepted.iter().skip(1);
+                seen.closed_idle.iter().zip(next).any(at_once)
+            })
+            .await;
         request_succeeds_first_time(&mux).await;
     }
 
     #[tokio::test]
     async fn request_after_every_slot_went_stale_consumes_no_retry() {
-        let mut addrs = Vec::new();
+        let mut backends = Vec::new();
         // One more backend than a request has attempts.
         for _ in 0..5 {
             let script = |n| match n {
-                0 => OnAccept::CloseIdleAfter(50 * MS),
+                0 => OnAccept::CloseIdleAt("stale"),
                 _ => OnAccept::Serve,
             };
-            addrs.push(spawn_scripted_backend(script).await.addr);
+            backends.push(spawn_scripted_backend(script).await);
         }
-        let mux = Mux::spawn(addrs).await;
-        sleep(150 * MS).await;
+        let mux = Mux::over(backends).await;
+        mux.all_ready().await;
+        mux.release("stale");
+        for backend in &mux.backends {
+            let replaced = |seen: &Seen| (seen.closed_idle.len(), seen.accepted.len()) == (1, 2);
+            backend.wait_for(replaced).await;
+        }
         request_succeeds_first_time(&mux).await;
     }
 
+    /// The other backend is kept busy with a request waiting behind it, so the
+    /// refusing one would be given that as soon as it was announced.
     #[tokio::test]
-    async fn backend_that_refuses_on_connect_never_becomes_ready_and_backs_off() {
-        for (message, refusal) in [
-            "Worker unavailable (restarting)",
-            "Worker busy — one request at a time",
-        ]
-        .map(|m| (m, OnAccept::Refuse(m)))
-        .into_iter()
-        // The mock's "refusing" toggle closes without a word.
-        .chain([("plain close", OnAccept::CloseIdleAfter(Duration::ZERO))])
-        {
-            let refusing = spawn_scripted_backend(move |_| refusal).await;
+    async fn backend_that_refuses_on_connect_gets_no_request_and_backs_off() {
+        for refusal in [
+            OnAccept::Refuse("Worker unavailable (restarting)"),
+            OnAccept::Refuse("Worker busy — one request at a time"),
+            // The mock's "refusing" toggle closes without a word.
+            OnAccept::CloseIdleAfter(Duration::ZERO),
+        ] {
             let serving = spawn_scripted_backend(|_| OnAccept::Serve).await;
-            let mux = Mux::spawn(vec![refusing.addr, serving.addr]).await;
+            let refusing = spawn_scripted_backend(move |_| refusal).await;
+            let mux = Mux::over(vec![serving, refusing]).await;
+            let mut client = TestClient::connect(mux.addr).await;
+            client.start("s1", "one until:go").await;
+            mux.started("one until:go").await;
+            client.start("s2", "two").await;
 
-            let watch = async {
-                loop {
-                    let state = mux.health().await.backends.remove(0).state;
-                    assert_ne!(state, "ready", "{message}");
-                    tokio::task::yield_now().await;
-                }
-            };
-            let requests = async {
-                for _ in 0..4 {
-                    request_succeeds_first_time(&mux).await;
-                }
-                sleep(400 * MS).await;
-            };
-            tokio::select! {
-                _ = watch => {}
-                _ = requests => {}
-            }
-
-            assert_eq!(refusing.seen.lock().unwrap().starts, 0);
-            // Backoffs of 100, 250 and 500 ms, each ±25%.
-            let gaps = gaps(&refusing);
-            assert!(gaps.len() >= 2, "gave up: {gaps:?}");
-            assert!(gaps[0] >= 75 * MS && gaps[1] >= 187 * MS, "{gaps:?}");
+            assert_backs_off(&mux.backends[1]).await;
+            assert_eq!(mux.backends[0].seen.lock().unwrap().starts, 1);
+            mux.release("go");
+            let results = client.finish(2).await;
+            assert!(results.values().all(|r| r.terminal["type"] == "done"));
+            let texts = mux.backends[0].seen.lock().unwrap().texts.clone();
+            assert_eq!(texts, ["one until:go", "two"]);
+            assert_eq!(mux.backends[1].seen.lock().unwrap().starts, 0);
+            assert_eq!(totals(&mux).await, (2, 2));
+            assert_no_penalty(&mux).await;
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the dispatcher logs about a backend stays short, however much text
+    /// the backend sent.
+    #[tokio::test]
+    async fn huge_refusal_is_logged_only_up_to_the_limit() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let huge: &str = Box::leak("x".repeat(4 << 20).into_boxed_str());
+        let backend = spawn_scripted_backend(move |_| OnAccept::Refuse(huge)).await;
+        let mux = Mux::over(vec![backend]).await;
+        let connects = |n| move |seen: &Seen| seen.accepted.len() >= n;
+        mux.backends[0].wait_for(connects(2)).await;
+        // Another test's thread may have been the first to log there, and have
+        // had that switched off because it has no subscriber.
+        tracing::callsite::rebuild_interest_cache();
+        mux.backends[0].wait_for(connects(3)).await;
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("before start: {"), "refusal not logged");
+        assert!(log.lines().all(|line| line.len() < 1000));
     }
 }

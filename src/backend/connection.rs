@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -30,8 +31,8 @@ pub struct SlotJob {
 pub enum ConnectionLoss {
     /// The connect failed, or the backend refused or misbehaved: back off.
     Failed(String),
-    /// Closed after it was announced ready, normally by the backend's idle
-    /// policy: reconnect at once.
+    /// Closed by the backend after it was announced ready, normally by its idle
+    /// policy: reconnect at once, unless that came within `MIN_READY_TIME`.
     Closed(String),
 }
 
@@ -43,6 +44,12 @@ pub const MAX_DETAIL_BYTES: usize = 256;
 pub fn clip(text: &str) -> &str {
     &text[..text.floor_char_boundary(MAX_DETAIL_BYTES)]
 }
+
+/// How long a connection must have been ready for its close to count as
+/// ordinary recycling. Idle policies run for seconds (the mock's for 30), so a
+/// backend that closes sooner is not recycling but turning us away, and backs
+/// off. Just above this limit it costs at most one connect per second.
+pub const MIN_READY_TIME: Duration = Duration::from_secs(1);
 
 /// Represents a single backend worker and all its associated metadata.
 pub struct BackendConn {
@@ -56,8 +63,12 @@ pub struct BackendConn {
     /// Identifies the current connection, from its connect attempt on. A
     /// report that carries another epoch is about a connection already replaced.
     pub epoch: u64,
-    /// Consecutive failed connect attempts; drives backoff schedule.
-    /// Reset to 0 on every successful ConnectionEstablished.
+    /// When the current connection was announced ready, if it was.
+    pub ready_since: Option<Instant>,
+    /// Consecutive failed connect attempts; drives backoff schedule. Reset to 0
+    /// once a connection proved good: it took a `start`, or stayed ready for
+    /// `MIN_READY_TIME`. Being announced is not enough, or a backend that
+    /// refuses just after that would never get past the first step.
     pub reconnect_attempt: u32,
 }
 
@@ -66,7 +77,7 @@ impl BackendConn {
         id: BackendId,
         addr: SocketAddr,
         circuit_threshold: u32,
-        circuit_cooldown: std::time::Duration,
+        circuit_cooldown: Duration,
     ) -> Self {
         Self {
             id,
@@ -76,6 +87,7 @@ impl BackendConn {
             scoring: BackendScoring::new(),
             conn: None,
             epoch: 0,
+            ready_since: None,
             reconnect_attempt: 0,
         }
     }
