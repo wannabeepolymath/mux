@@ -1,3 +1,4 @@
+use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,18 +49,13 @@ fn backoff_center_ms(attempt: u32) -> u64 {
 
 /// Symmetric jitter: returns a value in [-pct%, +pct%] of `center_ms`.
 fn jitter_pct(center_ms: u64, pct: u64) -> i64 {
-    use std::time::SystemTime;
     let max = (center_ms * pct / 100) as i64;
     if max == 0 {
         return 0;
     }
-    // Cheap pseudo-random based on nanos (good enough for jitter — we don't
-    // need cryptographic quality here).
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as i64)
-        .unwrap_or(0);
-    (nanos % (2 * max + 1)) - max
+    // Each `RandomState` has its own random keys, so the hash of anything will do.
+    let random = RandomState::new().hash_one(());
+    (random % (2 * max as u64 + 1)) as i64 - max
 }
 
 /// How long a new connection is watched before it is announced ready. A
@@ -565,8 +561,6 @@ mod tests {
             if large > small {
                 larger_count += 1;
             }
-            // Tiny sleep so jitter source advances.
-            std::thread::sleep(Duration::from_micros(50));
         }
         assert!(
             larger_count >= trials * 9 / 10,
@@ -587,6 +581,22 @@ mod tests {
                 b >= Duration::from_millis(3750),
                 "attempt 100 backoff {b:?} below cap-jitter",
             );
+        }
+    }
+
+    /// Backends that fail together call this within the same microsecond.
+    #[test]
+    fn jitter_is_spread_over_its_whole_range() {
+        for center in [100, 250, 500, 5000] {
+            let max = center / 4;
+            let mut eighths = [0; 8];
+            for _ in 0..1000 {
+                let jitter = jitter_pct(center as u64, 25);
+                assert!((-max..=max).contains(&jitter), "{jitter} for {center}");
+                eighths[((jitter + max) * 8 / (2 * max + 1)) as usize] += 1;
+            }
+            // 125 each if it is even.
+            assert!(eighths.iter().all(|n| *n > 50), "{center}: {eighths:?}");
         }
     }
 
