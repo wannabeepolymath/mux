@@ -2,6 +2,11 @@ use std::collections::VecDeque;
 
 const EWMA_ALPHA: f64 = 0.3;
 const WINDOW_SIZE: usize = 20;
+const MAX_ERROR_RATE: f64 = 0.30;
+
+/// Results it takes before the error rate counts against a backend. With fewer,
+/// one or two failures would: that is chance, and the circuit's business.
+const MIN_RESULTS: usize = 5;
 
 /// Tracks per-backend performance metrics for adaptive routing.
 #[derive(Debug)]
@@ -36,6 +41,11 @@ impl BackendScoring {
         }
         let errors = self.recent_results.iter().filter(|&&ok| !ok).count();
         errors as f64 / self.recent_results.len() as f64
+    }
+
+    /// Whether other backends are to be preferred for the error rate.
+    pub fn fails_often(&self) -> bool {
+        self.recent_results.len() >= MIN_RESULTS && self.error_rate() >= MAX_ERROR_RATE
     }
 
     /// Record a time-to-first-chunk observation.
@@ -104,6 +114,24 @@ mod tests {
             s.record_result(false);
         }
         assert!((s.error_rate() - 0.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn fails_often_from_thirty_percent_of_five_results() {
+        for (successes, failures, expected) in [
+            (0, 0, false),
+            (0, 4, false),
+            (3, 2, true),
+            (4, 1, false),
+            (5, 2, false),
+            (7, 3, true),
+        ] {
+            let mut s = BackendScoring::new();
+            (0..successes).for_each(|_| s.record_result(true));
+            (0..failures).for_each(|_| s.record_result(false));
+            let label = format!("{failures} of {}", successes + failures);
+            assert_eq!(s.fails_often(), expected, "{label}");
+        }
     }
 
     #[test]

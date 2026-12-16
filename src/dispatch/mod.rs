@@ -906,7 +906,7 @@ impl Dispatcher {
             let rank = (
                 tried.contains(&backend.id),
                 // Under chaos all of them may be: then it makes no difference.
-                backend.scoring.error_rate() >= 0.30,
+                backend.scoring.fails_often(),
                 // 0 without a sample: it comes first, so that it gets one.
                 backend.scoring.ttfc_ewma_ms(),
             );
@@ -2238,6 +2238,33 @@ mod warm_slot_tests {
         assert_eq!(order(&[1.0, 0.0, 900.0, 0.0]), [1, 3, 0, 2]);
         assert_eq!(order(&[300.0, 200.0, 100.0, 250.0]), [2, 1, 3, 0]);
         assert_eq!(order(&[200.0, 200.0, 200.0]), [0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn error_rate_rules_a_backend_out_only_with_enough_results() {
+        const BAD: &[bool] = &[true, true, true, false, false];
+        for (fast, slow, expected) in [
+            (&[false][..], &[][..], 0),
+            (&[true, true, false, false], &[], 0),
+            (&[true, true, true, true, false], &[], 0),
+            (BAD, &[], 1),
+            // There is none better.
+            (BAD, BAD, 0),
+        ] {
+            let mut d = dispatcher(2);
+            d.backends[0].scoring.record_ttfc(100.0);
+            d.backends[1].scoring.record_ttfc(900.0);
+            for (backend, results) in [fast, slow].into_iter().enumerate() {
+                let scoring = &mut d.backends[backend].scoring;
+                results.iter().for_each(|ok| scoring.record_result(*ok));
+            }
+            let mut jobs = [announce(&mut d, 0), announce(&mut d, 1)];
+            d.handle_new_request(request_with_retries(0));
+            assert!(jobs[expected].try_recv().is_ok(), "{fast:?}, {slow:?}");
+            // The other one is still good enough for the next.
+            d.handle_new_request(request_with_retries(0));
+            assert!(jobs[1 - expected].try_recv().is_ok());
+        }
     }
 
     #[tokio::test]
