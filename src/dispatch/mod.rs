@@ -535,13 +535,13 @@ impl Dispatcher {
         self.maybe_signal_drain_complete();
     }
 
-    /// End the requests that no backend took within the queue timeout.
+    /// End the requests that were not dispatched within the queue timeout.
     fn fail_overdue_requests(&mut self) {
         let limit = self.config.queue_timeout;
         while let Some(request) = self.queue.remove_overdue(limit) {
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::warn!(stream = %request.stream_id, ?limit, "queued for too long");
-            let message = format!("no backend became available within {limit:?}");
+            let message = format!("not dispatched within {limit:?}");
             self.fail_request(request, message);
         }
     }
@@ -3256,7 +3256,7 @@ mod queue_wait_tests {
         loop {
             match client.next_work().await.expect("closed") {
                 WriteWork::Terminal(end) => {
-                    assert!(end.contains("no backend became available"), "{end}");
+                    assert!(end.contains("not dispatched within 30s"), "{end}");
                     return Clock::now();
                 }
                 WriteWork::Text(ack) => assert!(ack.contains("queued"), "{ack}"),

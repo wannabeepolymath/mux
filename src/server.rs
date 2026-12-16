@@ -292,7 +292,7 @@ mod tests {
             assert!(sent.elapsed() >= limit);
             assert_eq!(err["stream_id"], "s1");
             let message = err["message"].as_str().unwrap();
-            assert!(message.contains("no backend became available"), "{message}");
+            assert!(message.contains("not dispatched within 100ms"), "{message}");
             assert_eq!(mux.health().await.queue_depth, 0);
             assert_eq!(mux.metrics.queue_depth.get(), 0);
             let requests = &mux.metrics.requests_total;
