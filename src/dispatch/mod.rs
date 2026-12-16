@@ -198,11 +198,14 @@ impl Dispatcher {
                 self.config.queue_timeout.saturating_sub(waited)
             });
             let event = tokio::select! {
-                event = self.dispatch_rx.recv() => event,
-                _ = tokio::time::sleep(wait_left) => {
-                    self.fail_overdue_requests();
-                    continue;
-                }
+                event = self.dispatch_rx.recv() => Some(event),
+                _ = tokio::time::sleep(wait_left) => None,
+            };
+            // Also before an event: that may dispatch them, and while there is
+            // always another one waiting the sleep may never get its turn.
+            self.fail_overdue_requests();
+            let Some(event) = event else {
+                continue;
             };
             let Some(event) = event else {
                 break;
@@ -3235,6 +3238,10 @@ mod queue_wait_tests {
     const LIMIT: Duration = Duration::from_secs(30);
     const SECOND: Duration = Duration::from_secs(1);
 
+    /// The resolution of tokio's timer. On a real clock the time is between two
+    /// ticks, and even a sleep of no length lasts until the next.
+    const TICK: Duration = Duration::from_millis(1);
+
     fn dispatcher(backends: usize) -> Dispatcher {
         let mut config = config(vec!["127.0.0.1:1".parse().unwrap(); backends]);
         Arc::make_mut(&mut config).queue_timeout = LIMIT;
@@ -3284,6 +3291,69 @@ mod queue_wait_tests {
             let waited = gave_up.expect("waits for ever") - begin;
             assert!(waited >= due && waited < due + SECOND, "{waited:?}");
         }
+    }
+
+    /// Backend 0 gets ready: the first event that `run` will see, if this comes
+    /// before any other.
+    fn announce(d: &Dispatcher) -> oneshot::Receiver<SlotJob> {
+        let (slot, job_rx) = oneshot::channel();
+        let ready = DispatchEvent::ConnectionEstablished {
+            backend_id: BackendId(0),
+            epoch: 1,
+            slot,
+        };
+        d.dispatch_tx.try_send(ready).ok().unwrap();
+        job_rx
+    }
+
+    /// The dispatcher learns of the backend before it notices the time.
+    #[tokio::test(start_paused = true)]
+    async fn overdue_request_is_not_dispatched_even_if_a_backend_is_ready_first() {
+        for (waited, in_time) in [(LIMIT - TICK, true), (LIMIT + TICK / 2, false)] {
+            let mut d = dispatcher(1);
+            let (request, client) = watched();
+            d.handle_new_request(request);
+            advance(waited).await;
+            let job_rx = announce(&d);
+            tokio::spawn(d.run());
+            let dispatched = tokio::select! {
+                job = job_rx => job.is_ok(),
+                _ = gave_up(&client) => false,
+            };
+            assert_eq!(dispatched, in_time, "after {waited:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_that_need_not_wait_is_served_whatever_the_limit() {
+        let mut d = dispatcher(1);
+        Arc::make_mut(&mut d.config).queue_timeout = Duration::ZERO;
+        let job_rx = announce(&d);
+        let start = DispatchEvent::NewRequest(watched().0);
+        d.dispatch_tx.try_send(start).ok().unwrap();
+        tokio::spawn(d.run());
+        assert!(job_rx.await.is_ok(), "not dispatched");
+    }
+
+    /// Events that dispatch nothing, and there is always another one waiting.
+    #[tokio::test(start_paused = true)]
+    async fn overdue_request_ends_however_many_events_are_waiting() {
+        let mut d = dispatcher(0);
+        d.handle_new_request(watched().0);
+        advance(LIMIT + TICK / 2).await;
+        let tx = d.sender();
+        let query = |_| {
+            let (reply, health) = oneshot::channel();
+            tx.try_send(DispatchEvent::QueryHealth(reply)).ok().unwrap();
+            health
+        };
+        let queries: Vec<_> = (0..200).map(query).collect();
+        tokio::spawn(d.run());
+        let mut still_queued = 0;
+        for health in queries {
+            still_queued += health.await.unwrap().queue_depth;
+        }
+        assert_eq!(still_queued, 0, "events handled before it ended");
     }
 
     /// Let backend 0 take the next request in the queue.
