@@ -221,12 +221,15 @@ impl Dispatcher {
         let key = req.key();
         let request_id = req.request_id;
 
-        // Before any other rejection: those end the stream with a terminal
-        // frame, which here would land in the live stream's buffer.
+        // Before any other rejection: those name the stream, and a client takes
+        // an error that names a live stream for the end of that stream.
         if self.live.contains_key(&key) {
             let err = ServerMessage::Error {
-                stream_id: req.stream_id.0.clone(),
-                message: "stream_id is already active on this connection".into(),
+                stream_id: String::new(),
+                message: format!(
+                    "duplicate start for stream_id {:?}: already active on this connection",
+                    req.stream_id.0
+                ),
             };
             req.channel.push_text(err.to_json());
             return;
@@ -1636,6 +1639,19 @@ mod identity_tests {
             "audio",
         ];
         assert_eq!(f.tagged_frames(2), expected);
+    }
+
+    #[tokio::test]
+    async fn duplicate_start_is_answered_without_naming_the_live_stream() {
+        // The empty text must not get its own rejection, which ends the stream.
+        for text in ["hi", ""] {
+            let mut f = Fixture::new();
+            f.audio(1, 1, "one");
+            f.submit(1, 2, "s1", text);
+            f.audio(1, 1, "two");
+            f.complete(1, 1, success(), 1);
+            assert_eq!(f.tagged_frames(1), ["error ", "one", "two", "done s1"]);
+        }
     }
 
     #[tokio::test]

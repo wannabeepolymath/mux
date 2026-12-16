@@ -148,7 +148,7 @@ mod tests {
         for dup in ["dup dup", ""] {
             c.start("s1", dup).await;
             let err = c.expect_text("error").await;
-            assert_eq!(err["stream_id"], "s1");
+            assert_eq!(err["stream_id"], "");
             let message = err["message"].as_str().unwrap();
             assert!(message.contains("already active"), "{message}");
         }
