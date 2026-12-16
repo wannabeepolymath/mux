@@ -1,27 +1,52 @@
 use std::net::SocketAddr;
 
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::dispatch::PendingRequest;
 use crate::types::BackendId;
 
 use super::circuit::CircuitBreaker;
 use super::scoring::BackendScoring;
 use super::state::BackendState;
 
-/// The owned WebSocket connection type held in a backend's warm slot.
+/// A WebSocket connection to a backend, owned by its connect task for life.
 pub type BackendWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// The dispatcher's handle on a warm connection: sending the job hands the
+/// request to the task that owns the socket. The send fails, returning the
+/// job, once that task has given the connection up.
+pub type WarmSlot = oneshot::Sender<SlotJob>;
+
+/// One request for a warm connection to run.
+pub struct SlotJob {
+    pub request: PendingRequest,
+    pub cancel_rx: oneshot::Receiver<()>,
+}
+
+/// Why a connection was lost before a request was sent on it.
+#[derive(Debug, Clone)]
+pub enum ConnectionLoss {
+    /// The connect failed, or the backend refused or misbehaved: back off.
+    Failed(String),
+    /// Closed after it was announced ready, normally by the backend's idle
+    /// policy: reconnect at once.
+    Closed(String),
+}
+
 /// Represents a single backend worker and all its associated metadata.
-#[derive(Debug)]
 pub struct BackendConn {
     pub id: BackendId,
     pub addr: SocketAddr,
     pub state: BackendState,
     pub circuit: CircuitBreaker,
     pub scoring: BackendScoring,
-    /// Warm WebSocket connection. Populated iff `state == Ready`.
-    pub conn: Option<BackendWs>,
+    /// Handle on the warm connection. Populated iff `state == Ready`.
+    pub conn: Option<WarmSlot>,
+    /// Identifies the current connection, from its connect attempt on. A
+    /// report that carries another epoch is about a connection already replaced.
+    pub epoch: u64,
     /// Consecutive failed connect attempts; drives backoff schedule.
     /// Reset to 0 on every successful ConnectionEstablished.
     pub reconnect_attempt: u32,
@@ -41,6 +66,7 @@ impl BackendConn {
             circuit: CircuitBreaker::new(circuit_threshold, circuit_cooldown),
             scoring: BackendScoring::new(),
             conn: None,
+            epoch: 0,
             reconnect_attempt: 0,
         }
     }
@@ -57,7 +83,7 @@ impl BackendConn {
     /// Returns None if no warm slot was available (caller should re-queue).
     /// The state mutation and slot take happen together so the invariant
     /// `conn.is_some() ⇔ state == Ready` is never transiently violated.
-    pub fn take_for_dispatch(&mut self) -> Option<BackendWs> {
+    pub fn take_for_dispatch(&mut self) -> Option<WarmSlot> {
         if !matches!(self.state, BackendState::Ready) || self.conn.is_none() {
             return None;
         }

@@ -10,9 +10,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::backend::circuit::CircuitState;
 use crate::backend::connection::BackendConn;
 use crate::backend::state::BackendState;
+use crate::backend::{ConnectionLoss, SlotJob, WarmSlot};
 use crate::client::router::ClientChannel;
 use crate::config::Config;
-use crate::forward::{self, ForwardOutcome, ForwardResult};
+use crate::forward::{ForwardOutcome, ForwardResult};
 use crate::health::{BackendHealth, HealthSnapshot};
 use crate::metrics::Metrics;
 use crate::protocol::client::ServerMessage;
@@ -36,22 +37,25 @@ pub enum DispatchEvent {
     ClientDisconnected(ConnId),
     /// Health endpoint requested a snapshot of the dispatcher's state.
     QueryHealth(oneshot::Sender<HealthSnapshot>),
-    /// Connect task succeeded — hand over the warm ws.
+    /// Connect task succeeded: it holds the connection and waits for a request.
     ConnectionEstablished {
         backend_id: BackendId,
-        ws: crate::backend::BackendWs,
+        epoch: u64,
+        slot: WarmSlot,
     },
-    /// Connect task failed — schedule retry (subject to circuit state).
-    ConnectionFailed {
+    /// Connect task failed, or its warm connection was lost while idle.
+    ConnectionLost {
         backend_id: BackendId,
-        error: String,
+        epoch: u64,
+        loss: ConnectionLoss,
     },
     /// Forward task entered the post-terminal WS drain window.
     /// Dispatcher flips state Busy → Draining; the drain itself runs in the
     /// forward task and the eventual StreamCompleted will transition Draining
     /// → Disconnected. Fired for every terminal path that calls drain_close /
     /// active_close (i.e. every path except BackendHung — that one returns
-    /// without draining because the server is asleep and won't FIN).
+    /// without draining because the server is asleep and won't FIN — and
+    /// SlotLost, whose connection is already gone).
     DrainStarted { backend_id: BackendId },
     /// Begin graceful shutdown: drain queue with error frames, set
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
@@ -188,11 +192,19 @@ impl Dispatcher {
                 DispatchEvent::QueryHealth(reply) => {
                     let _ = reply.send(self.snapshot());
                 }
-                DispatchEvent::ConnectionEstablished { backend_id, ws } => {
-                    self.handle_connection_established(backend_id, ws);
+                DispatchEvent::ConnectionEstablished {
+                    backend_id,
+                    epoch,
+                    slot,
+                } => {
+                    self.handle_connection_established(backend_id, epoch, slot);
                 }
-                DispatchEvent::ConnectionFailed { backend_id, error } => {
-                    self.handle_connection_failed(backend_id, error);
+                DispatchEvent::ConnectionLost {
+                    backend_id,
+                    epoch,
+                    loss,
+                } => {
+                    self.handle_connection_lost(backend_id, epoch, loss);
                 }
                 DispatchEvent::DrainStarted { backend_id } => {
                     self.handle_drain_started(backend_id);
@@ -355,6 +367,17 @@ impl Dispatcher {
                 );
 
                 self.spawn_reconnect_if_circuit_allows(result.backend_id);
+            }
+
+            ForwardOutcome::SlotLost(loss) => {
+                let loss = loss.clone();
+                let backend_id = result.backend_id;
+                self.active_streams = self.active_streams.saturating_sub(1);
+                self.metrics.active_streams.set(self.active_streams as i64);
+                if wanted {
+                    self.requeue(result.into_request());
+                }
+                self.replace_connection(backend_id, loss);
             }
 
             ForwardOutcome::BackendBusy => {
@@ -539,32 +562,18 @@ impl Dispatcher {
         self.metrics.queue_depth.set(self.queue.len() as i64);
     }
 
-    fn handle_connection_established(
-        &mut self,
-        backend_id: BackendId,
-        ws: crate::backend::BackendWs,
-    ) {
+    fn handle_connection_established(&mut self, backend_id: BackendId, epoch: u64, slot: WarmSlot) {
         let current_state = self.backends[backend_id.0].state;
-        if !matches!(current_state, BackendState::Connecting) {
-            // We received a connection for a backend that wasn't expecting one
-            // (could happen if a connect_task races a circuit-open, or if some
-            // future code spawns redundant connects). Don't overwrite the slot —
-            // drain and drop the unexpected ws in a separate task so we don't
-            // become the active TCP closer.
+        let current = epoch == self.backends[backend_id.0].epoch;
+        if !current || !matches!(current_state, BackendState::Connecting) {
+            // Not the connection this backend is waiting for. Dropping the slot
+            // makes its task close it, as the active closer: an idle backend
+            // has no reason to close first.
             tracing::warn!(
                 backend = %backend_id,
                 state = %current_state,
-                "ConnectionEstablished for backend not in Connecting state; draining + dropping ws"
+                "unexpected ConnectionEstablished; closing the connection"
             );
-            let drain_timeout = self.config.drain_timeout;
-            tokio::spawn(async move {
-                use futures_util::StreamExt;
-                let mut ws = ws;
-                let _ = tokio::time::timeout(drain_timeout, async {
-                    while ws.next().await.is_some() {}
-                })
-                .await;
-            });
             return;
         }
 
@@ -574,13 +583,44 @@ impl Dispatcher {
             "Connecting state must have empty slot, found {:?}",
             backend.conn.as_ref().map(|_| "Some"),
         );
-        backend.conn = Some(ws);
+        backend.conn = Some(slot);
         backend.state = BackendState::Ready;
         backend.reconnect_attempt = 0;
         self.metrics
             .set_backend_state(&backend.addr.to_string(), backend.state.name());
         tracing::debug!(backend = %backend_id, "connection ready (warm slot)");
         self.try_dispatch();
+    }
+
+    fn handle_connection_lost(&mut self, backend_id: BackendId, epoch: u64, loss: ConnectionLoss) {
+        let backend = &self.backends[backend_id.0];
+        // Once a request is on the connection, only its StreamCompleted counts.
+        let idle = matches!(
+            backend.state,
+            BackendState::Connecting | BackendState::Ready
+        );
+        if epoch != backend.epoch || !idle {
+            tracing::debug!(backend = %backend_id, ?loss, "stale ConnectionLost; ignoring");
+            return;
+        }
+        self.replace_connection(backend_id, loss);
+    }
+
+    /// Reconnect a backend whose connection was lost with no request sent on
+    /// it. Never a penalty; only a failure backs off.
+    fn replace_connection(&mut self, backend_id: BackendId, loss: ConnectionLoss) {
+        match loss {
+            ConnectionLoss::Failed(error) => self.handle_connection_failed(backend_id, error),
+            ConnectionLoss::Closed(reason) => {
+                tracing::debug!(backend = %backend_id, reason = %reason, "warm slot closed");
+                let backend = &mut self.backends[backend_id.0];
+                backend.state = BackendState::Disconnected;
+                backend.conn = None;
+                self.metrics
+                    .set_backend_state(&backend.addr.to_string(), backend.state.name());
+                self.spawn_reconnect_if_circuit_allows(backend_id);
+            }
+        }
     }
 
     fn handle_connection_failed(&mut self, backend_id: BackendId, error: String) {
@@ -622,7 +662,7 @@ impl Dispatcher {
             self.metrics.set_backend_state(&addr_str, backend.state.name());
             tracing::debug!(backend = %backend_id, "backend recovered; reconnecting");
             // Important: do not hold &mut backend across the spawn_connect call,
-            // since spawn_connect borrows &self.backends.
+            // since spawn_connect borrows self.backends.
             self.spawn_connect(backend_id);
         }
     }
@@ -804,25 +844,48 @@ impl Dispatcher {
                 .expect("peeked just above, must exist");
 
             self.metrics.queue_depth.set(self.queue.len() as i64);
-            self.dispatch_to(backend_id, req);
-            // Element shifted into our slot; don't increment idx.
+            if !self.dispatch_to(backend_id, req) {
+                // Back at the head, one backend fewer: scan again from there.
+                idx = 0;
+            }
+            // Otherwise the next element shifted into our slot.
         }
     }
 
-    fn dispatch_to(&mut self, backend_id: BackendId, req: PendingRequest) {
+    /// Hand the request to the backend's warm connection. Returns false if that
+    /// was already gone; the request is then back at the head of the queue.
+    fn dispatch_to(&mut self, backend_id: BackendId, req: PendingRequest) -> bool {
         let backend_addr_str = self.backends[backend_id.0].addr.to_string();
-        let ws = match self.backends[backend_id.0].take_for_dispatch() {
-            Some(ws) => ws,
+        let slot = match self.backends[backend_id.0].take_for_dispatch() {
+            Some(slot) => slot,
             None => {
                 tracing::error!(
                     backend = %backend_id,
                     "dispatch_to called but no warm slot — re-queueing"
                 );
-                self.queue.push_front(req);
-                self.metrics.queue_depth.set(self.queue.len() as i64);
-                return;
+                self.requeue(req);
+                return false;
             }
         };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let request_id = req.request_id;
+        let in_flight = InFlight {
+            key: req.key(),
+            cancel_tx,
+            channel: req.channel.clone(),
+        };
+        let job = SlotJob {
+            request: req,
+            cancel_rx,
+        };
+        if let Err(job) = slot.send(job) {
+            // Its ConnectionLost is on the way and will be stale.
+            self.requeue(job.request);
+            let loss = ConnectionLoss::Closed("lost before dispatch".into());
+            self.replace_connection(backend_id, loss);
+            return false;
+        }
 
         // take_for_dispatch already set state to Busy; just sync the metric.
         self.metrics.set_backend_state(
@@ -832,44 +895,13 @@ impl Dispatcher {
         self.active_streams += 1;
         self.metrics.active_streams.set(self.active_streams as i64);
 
-        let dispatch_tx_for_forward = self.dispatch_tx.clone();
-        let dispatch_tx_for_completion = self.dispatch_tx.clone();
-        let hang_timeout = self.config.hang_timeout;
-        let drain_timeout = self.config.drain_timeout;
-        let metrics = self.metrics.clone();
-
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.in_flight.insert(
-            req.request_id,
-            InFlight {
-                key: req.key(),
-                cancel_tx,
-                channel: req.channel.clone(),
-            },
-        );
-
         tracing::debug!(
-            stream = %req.stream_id,
+            stream = %in_flight.key.1,
             backend = %backend_id,
             "dispatching"
         );
-
-        tokio::spawn(async move {
-            let result = forward::run_forwarding(
-                backend_id,
-                ws,
-                req,
-                hang_timeout,
-                drain_timeout,
-                cancel_rx,
-                metrics,
-                dispatch_tx_for_forward,
-            )
-            .await;
-            let _ = dispatch_tx_for_completion
-                .send(DispatchEvent::StreamCompleted(result))
-                .await;
-        });
+        self.in_flight.insert(request_id, in_flight);
+        true
     }
 
     /// Pick the best available backend: lowest TTFC EWMA among those with
@@ -937,18 +969,19 @@ impl Dispatcher {
     }
 
     /// Spawn a connect task for the given backend with the current attempt
-    /// counter. Caller is responsible for setting state to Connecting.
-    fn spawn_connect(&self, backend_id: BackendId) {
-        let addr = self.backends[backend_id.0].addr;
-        let attempt = self.backends[backend_id.0].reconnect_attempt;
-        let dispatch_tx = self.dispatch_tx.clone();
-        let connect_timeout = self.config.connect_timeout;
+    /// counter, under a new epoch. Caller is responsible for setting state to
+    /// Connecting.
+    fn spawn_connect(&mut self, backend_id: BackendId) {
+        let backend = &mut self.backends[backend_id.0];
+        backend.epoch += 1;
         tokio::spawn(crate::dispatch::connect::connect_task(
-            addr,
+            backend.addr,
             backend_id,
-            dispatch_tx,
-            connect_timeout,
-            attempt,
+            backend.epoch,
+            backend.reconnect_attempt,
+            self.config.clone(),
+            self.metrics.clone(),
+            self.dispatch_tx.clone(),
         ));
     }
 
@@ -1720,5 +1753,288 @@ mod identity_tests {
         assert!(done_rx.try_recv().is_err(), "a retry is still queued");
         f.dispatcher.handle_client_disconnected(ConnId(1));
         assert!(done_rx.try_recv().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod warm_slot_tests {
+    use super::*;
+    use crate::test_support::{FakeBackend, Mux, OnAccept, TestClient, spawn_scripted_backend};
+    use std::time::Duration;
+    use tokio::time::sleep;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A dispatcher the test drives by hand, all backends `Connecting` with
+    /// their first connection. The addresses refuse connects.
+    fn dispatcher(backends: usize) -> Dispatcher {
+        let addrs = vec!["127.0.0.1:1".parse().unwrap(); backends];
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut d = Dispatcher::new(crate::test_support::config(addrs), metrics);
+        for b in &mut d.backends {
+            b.state = BackendState::Connecting;
+            b.epoch = 1;
+        }
+        d
+    }
+
+    /// Announce the backend's current connection; the test holds its other end.
+    fn announce(d: &mut Dispatcher, backend: usize) -> oneshot::Receiver<SlotJob> {
+        let (slot, job_rx) = oneshot::channel();
+        let epoch = d.backends[backend].epoch;
+        d.handle_connection_established(BackendId(backend), epoch, slot);
+        job_rx
+    }
+
+    fn assert_clean(d: &Dispatcher, backend: usize) {
+        let b = &d.backends[backend];
+        assert_eq!(b.scoring.total_requests, 0);
+        assert_eq!(b.scoring.ttfc_ewma_ms(), 0.0);
+        assert_eq!(b.circuit.consecutive_failures(), 0);
+        assert_eq!(b.reconnect_attempt, 0);
+        b.assert_invariants();
+    }
+
+    fn request_with_retries(retries: u32) -> PendingRequest {
+        let mut request = crate::test_support::request();
+        request.retries_remaining = retries;
+        request
+    }
+
+    fn closed() -> ConnectionLoss {
+        ConnectionLoss::Closed("test".into())
+    }
+
+    #[tokio::test]
+    async fn request_handed_to_a_dead_slot_moves_on_unchanged() {
+        let mut d = dispatcher(2);
+        drop(announce(&mut d, 0));
+        let mut live = announce(&mut d, 1);
+        d.handle_new_request(request_with_retries(3));
+
+        let job = live.try_recv().expect("not dispatched to the live backend");
+        assert_eq!(job.request.retries_remaining, 3);
+        assert!(job.request.tried_backends.is_empty());
+        assert_eq!((d.queue.len(), d.in_flight.len(), d.live.len()), (0, 1, 1));
+        assert_eq!(d.active_streams, 1);
+        assert_eq!(d.backends[0].state, BackendState::Connecting);
+        assert_eq!(d.backends[0].epoch, 2, "not reconnected");
+        assert_clean(&d, 0);
+
+        // The dead slot's own report crossed with the dispatch.
+        d.handle_connection_lost(BackendId(0), 1, closed());
+        assert_eq!(d.backends[0].epoch, 2, "reconnected twice");
+    }
+
+    #[tokio::test]
+    async fn request_behind_a_blocked_one_also_moves_on_from_a_dead_slot() {
+        let mut d = dispatcher(3);
+        let mut blocked = request_with_retries(3);
+        blocked.tried_backends = vec![BackendId(0), BackendId(1)];
+        d.handle_new_request(blocked);
+        let request = request_with_retries(3);
+        let id = request.request_id;
+        d.handle_new_request(request);
+
+        // Announce backend 0 without dispatching, then backend 1, which does.
+        let (dead, _) = oneshot::channel();
+        d.backends[0].conn = Some(dead);
+        d.backends[0].state = BackendState::Ready;
+        let mut live = announce(&mut d, 1);
+        assert_eq!(d.backends[0].epoch, 2, "the dead slot was not tried");
+        assert_eq!(live.try_recv().unwrap().request.request_id, id);
+        assert_eq!(d.queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn slot_lost_after_the_hand_off_requeues_unchanged_and_keeps_its_place() {
+        let mut d = dispatcher(1);
+        let mut job_rx = announce(&mut d, 0);
+        d.handle_new_request(request_with_retries(3));
+        d.handle_new_request(request_with_retries(3));
+        let request = job_rx.try_recv().unwrap().request;
+        let id = request.request_id;
+        let outcome = ForwardOutcome::SlotLost(closed());
+        d.handle_stream_completed(ForwardResult::new(BackendId(0), request, outcome));
+
+        let head = d.queue.peek_at(0).unwrap();
+        assert_eq!((head.request_id, head.retries_remaining), (id, 3));
+        assert!(head.tried_backends.is_empty());
+        assert_eq!((d.queue.len(), d.in_flight.len(), d.live.len()), (2, 0, 2));
+        assert_eq!(d.active_streams, 0);
+        assert_eq!(d.backends[0].state, BackendState::Connecting);
+        assert_clean(&d, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_is_not_requeued_by_a_lost_slot() {
+        let mut d = dispatcher(1);
+        let mut job_rx = announce(&mut d, 0);
+        d.handle_new_request(request_with_retries(3));
+        let request = job_rx.try_recv().unwrap().request;
+        d.handle_cancel(request.key());
+        let outcome = ForwardOutcome::SlotLost(closed());
+        d.handle_stream_completed(ForwardResult::new(BackendId(0), request, outcome));
+        assert_eq!((d.queue.len(), d.live.len()), (0, 0));
+        assert_clean(&d, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_reports_change_nothing() {
+        let failed = || ConnectionLoss::Failed("test".into());
+        let mut d = dispatcher(1);
+        let _first = announce(&mut d, 0);
+        d.handle_connection_lost(BackendId(0), 1, closed());
+        assert_eq!(d.backends[0].epoch, 2);
+
+        // The first connection again, while its replacement is connecting.
+        d.handle_connection_lost(BackendId(0), 1, failed());
+        let (old_slot, mut old_rx) = oneshot::channel();
+        d.handle_connection_established(BackendId(0), 1, old_slot);
+        let dropped = oneshot::error::TryRecvError::Closed;
+        assert_eq!(old_rx.try_recv().err(), Some(dropped));
+        assert_eq!(d.backends[0].state, BackendState::Connecting);
+
+        // While the replacement is ready.
+        let mut second = announce(&mut d, 0);
+        d.handle_connection_lost(BackendId(0), 1, failed());
+        assert_eq!(d.backends[0].state, BackendState::Ready);
+
+        // While it is busy, for the old connection and for its own.
+        d.handle_new_request(request_with_retries(3));
+        assert!(second.try_recv().is_ok());
+        for epoch in [1, 2] {
+            d.handle_connection_lost(BackendId(0), epoch, failed());
+            assert_eq!(d.backends[0].state, BackendState::Busy);
+        }
+        assert_eq!((d.backends[0].epoch, d.in_flight.len()), (2, 1));
+        assert_clean(&d, 0);
+    }
+
+    #[tokio::test]
+    async fn refusal_after_the_announcement_backs_off() {
+        let mut d = dispatcher(1);
+        let _job_rx = announce(&mut d, 0);
+        d.handle_connection_lost(BackendId(0), 1, ConnectionLoss::Failed("busy".into()));
+        assert_eq!(d.backends[0].reconnect_attempt, 1);
+        assert_eq!(d.backends[0].state, BackendState::Connecting);
+        assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
+        assert_eq!(d.backends[0].scoring.total_requests, 0);
+    }
+
+    /// Run one request to its `done` and check that it was the first attempt.
+    async fn request_succeeds_first_time(mux: &Mux) {
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("s1", "one two").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+        assert_eq!(s1.words, ["one", "two"]);
+        assert_no_penalty(mux).await;
+    }
+
+    async fn assert_no_penalty(mux: &Mux) {
+        let retries = mux.metrics.requests_total.with_label_values(&["retry"]);
+        assert_eq!(retries.get(), 0, "a retry was consumed");
+        for b in mux.health().await.backends {
+            assert_eq!((b.error_rate, b.consecutive_failures), (0.0, 0), "{b:?}");
+        }
+    }
+
+    fn gaps(backend: &FakeBackend) -> Vec<Duration> {
+        let accepted = &backend.seen.lock().unwrap().accepted;
+        accepted.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    #[tokio::test]
+    async fn fresh_slot_serves_and_the_backend_returns_to_ready() {
+        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let mux = Mux::spawn(vec![backend.addr]).await;
+        for n in 1..=3 {
+            mux.all_ready().await;
+            request_succeeds_first_time(&mux).await;
+            assert_eq!(backend.seen.lock().unwrap().starts, n);
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_on_an_idle_slot_is_answered_and_harmless() {
+        let backend = spawn_scripted_backend(|_| OnAccept::PingAfter(50 * MS)).await;
+        let mux = Mux::spawn(vec![backend.addr]).await;
+        sleep(150 * MS).await;
+        mux.all_ready().await;
+        {
+            let seen = backend.seen.lock().unwrap();
+            assert_eq!((seen.pongs, seen.accepted.len()), (1, 1));
+        }
+        request_succeeds_first_time(&mux).await;
+    }
+
+    #[tokio::test]
+    async fn slot_closed_while_idle_is_replaced_without_backoff_or_penalty() {
+        let backend = spawn_scripted_backend(|_| OnAccept::CloseIdleAfter(60 * MS)).await;
+        let mux = Mux::spawn(vec![backend.addr]).await;
+        sleep(500 * MS).await;
+        let gaps = gaps(&backend);
+        assert!(gaps.len() >= 4, "not reconnected: {gaps:?}");
+        // The shortest backoff is 75 ms, on top of the 60 ms idle limit.
+        assert!(gaps.iter().all(|g| *g < 130 * MS), "backed off: {gaps:?}");
+        request_succeeds_first_time(&mux).await;
+    }
+
+    #[tokio::test]
+    async fn request_after_every_slot_went_stale_consumes_no_retry() {
+        let mut addrs = Vec::new();
+        // One more backend than a request has attempts.
+        for _ in 0..5 {
+            let script = |n| match n {
+                0 => OnAccept::CloseIdleAfter(50 * MS),
+                _ => OnAccept::Serve,
+            };
+            addrs.push(spawn_scripted_backend(script).await.addr);
+        }
+        let mux = Mux::spawn(addrs).await;
+        sleep(150 * MS).await;
+        request_succeeds_first_time(&mux).await;
+    }
+
+    #[tokio::test]
+    async fn backend_that_refuses_on_connect_never_becomes_ready_and_backs_off() {
+        for (message, refusal) in [
+            "Worker unavailable (restarting)",
+            "Worker busy — one request at a time",
+        ]
+        .map(|m| (m, OnAccept::Refuse(m)))
+        .into_iter()
+        // The mock's "refusing" toggle closes without a word.
+        .chain([("plain close", OnAccept::CloseIdleAfter(Duration::ZERO))])
+        {
+            let refusing = spawn_scripted_backend(move |_| refusal).await;
+            let serving = spawn_scripted_backend(|_| OnAccept::Serve).await;
+            let mux = Mux::spawn(vec![refusing.addr, serving.addr]).await;
+
+            let watch = async {
+                loop {
+                    let state = mux.health().await.backends.remove(0).state;
+                    assert_ne!(state, "ready", "{message}");
+                    tokio::task::yield_now().await;
+                }
+            };
+            let requests = async {
+                for _ in 0..4 {
+                    request_succeeds_first_time(&mux).await;
+                }
+                sleep(400 * MS).await;
+            };
+            tokio::select! {
+                _ = watch => {}
+                _ = requests => {}
+            }
+
+            assert_eq!(refusing.seen.lock().unwrap().starts, 0);
+            // Backoffs of 100, 250 and 500 ms, each ±25%.
+            let gaps = gaps(&refusing);
+            assert!(gaps.len() >= 2, "gave up: {gaps:?}");
+            assert!(gaps[0] >= 75 * MS && gaps[1] >= 187 * MS, "{gaps:?}");
+        }
     }
 }

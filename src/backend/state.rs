@@ -6,7 +6,7 @@
 /// FIN before our own drop sends ours).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendState {
-    /// Connect handshake in progress (TCP+WS).
+    /// Connect handshake (TCP+WS) or the settle window after it in progress.
     Connecting,
     /// Warm connection in the slot, idle, eligible for dispatch.
     Ready,
@@ -18,8 +18,8 @@ pub enum BackendState {
     /// before `drain_close` / `active_close`. Cleared (→ `Disconnected`) when
     /// the matching `StreamCompleted` arrives. The drain itself runs inside the
     /// spawned forward task — see `forward::drain_close`. The hang path
-    /// (`BackendHung`) does not drain and so skips this state, transitioning
-    /// Busy → Disconnected directly.
+    /// (`BackendHung`) and a connection lost before `start` (`SlotLost`) skip
+    /// this state, transitioning Busy → Disconnected directly.
     Draining,
     /// No connection, no in-flight connect. Transient — should immediately
     /// be followed by spawning a connect task (unless circuit is open).
