@@ -26,7 +26,7 @@ pub enum DispatchEvent {
     NewRequest(PendingRequest),
     /// A forwarding task completed (success or failure).
     StreamCompleted(ForwardResult),
-    /// A backend has recovered from a post-failure cooldown and is ready again.
+    /// A backend's circuit cooldown is over: time to probe it with a connect.
     BackendRecovered(BackendId),
     /// A client cancelled one of its own streams.
     CancelStream {
@@ -139,14 +139,7 @@ impl Dispatcher {
             .backend_addrs
             .iter()
             .enumerate()
-            .map(|(i, &addr)| {
-                BackendConn::new(
-                    BackendId(i),
-                    addr,
-                    config.circuit_threshold,
-                    config.circuit_cooldown,
-                )
-            })
+            .map(|(i, &addr)| BackendConn::new(BackendId(i), addr, config.circuit_threshold))
             .collect();
 
         for backend in &backends {
@@ -511,10 +504,7 @@ impl Dispatcher {
         backend.scoring.record_result(false);
         let penalty_ms = self.config.hang_timeout.as_secs_f64() * 1000.0;
         backend.scoring.record_ttfc(penalty_ms);
-        let was_closed_or_half_open = backend.circuit.can_attempt();
-        backend.circuit.record_failure();
-        let circuit_just_opened =
-            was_closed_or_half_open && matches!(backend.circuit.state(), CircuitState::Open);
+        let circuit_just_opened = backend.circuit.record_failure();
         backend.state = BackendState::Disconnected;
         backend.conn = None;
         self.metrics.set_backend_state(backend);
@@ -560,11 +550,6 @@ impl Dispatcher {
         }
 
         if circuit_just_opened {
-            tracing::info!(
-                backend = %backend_id,
-                cooldown = ?self.config.circuit_cooldown,
-                "circuit opened; scheduling recovery timer"
-            );
             self.spawn_circuit_cooldown_timer(backend_id);
         }
     }
@@ -634,8 +619,8 @@ impl Dispatcher {
     }
 
     /// Reconnect a backend whose connection was lost with no request sent on
-    /// it. Never a penalty, but it backs off after a failure, and after a close
-    /// that came before the connection had been ready for `MIN_READY_TIME`.
+    /// it. Never a failed request, but a failed connect if the backend did more
+    /// than close, or closed before it had been ready for `MIN_READY_TIME`.
     fn replace_connection(&mut self, backend_id: BackendId, loss: ConnectionLoss) {
         let backend = &mut self.backends[backend_id.0];
         let ready_for = backend.ready_since.map(|since| since.elapsed());
@@ -659,43 +644,41 @@ impl Dispatcher {
         }
     }
 
+    /// Count a failed connect. The backend reconnects with backoff, or once the
+    /// circuit is open, after its cooldown.
     fn handle_connection_failed(&mut self, backend_id: BackendId, error: String) {
-        {
-            let backend = &mut self.backends[backend_id.0];
-            backend.state = BackendState::Disconnected;
-            backend.conn = None;
-            backend.reconnect_attempt = backend.reconnect_attempt.saturating_add(1);
-            self.metrics.set_backend_state(backend);
-            tracing::warn!(
-                backend = %backend_id,
-                attempt = backend.reconnect_attempt,
-                error = %error,
-                "connect failed; will retry with backoff"
-            );
+        let backend = &mut self.backends[backend_id.0];
+        backend.state = BackendState::Disconnected;
+        backend.conn = None;
+        backend.reconnect_attempt = backend.reconnect_attempt.saturating_add(1);
+        let failures = backend.reconnect_attempt;
+        let circuit_just_opened = backend.circuit.record_failed_connect(failures);
+        self.metrics.set_backend_state(backend);
+        tracing::warn!(
+            backend = %backend_id,
+            attempt = failures,
+            error = %error,
+            "connect failed"
+        );
+        if circuit_just_opened {
+            self.spawn_circuit_cooldown_timer(backend_id);
         }
-
-        // If circuit is open, do not respawn — wait for BackendRecovered.
-        let circuit_open = !self.backends[backend_id.0].circuit.can_attempt();
-        if circuit_open {
-            tracing::debug!(backend = %backend_id, "circuit open; deferring reconnect");
-            return;
-        }
-
-        self.backends[backend_id.0].state = BackendState::Connecting;
-        self.metrics.set_backend_state(&self.backends[backend_id.0]);
-        self.spawn_connect(backend_id);
+        self.spawn_reconnect_if_circuit_allows(backend_id);
     }
 
+    /// The cooldown is over: half-open the circuit and probe the backend with a
+    /// connect, at once. If that fails the circuit opens again; if not, the
+    /// next request decides.
     fn handle_backend_recovered(&mut self, backend_id: BackendId) {
         let backend = &mut self.backends[backend_id.0];
-        if matches!(backend.state, BackendState::Disconnected) {
-            backend.state = BackendState::Connecting;
-            self.metrics.set_backend_state(backend);
-            tracing::debug!(backend = %backend_id, "backend recovered; reconnecting");
-            // Important: do not hold &mut backend across the spawn_connect call,
-            // since spawn_connect borrows self.backends.
-            self.spawn_connect(backend_id);
+        let waiting = matches!(backend.state, BackendState::Disconnected);
+        if !waiting || !backend.circuit.end_cooldown() {
+            tracing::debug!(backend = %backend_id, "stale BackendRecovered; ignoring");
+            return;
         }
+        backend.reconnect_attempt = 0;
+        tracing::debug!(backend = %backend_id, "cooldown over; probing");
+        self.spawn_reconnect_if_circuit_allows(backend_id);
     }
 
     /// Reflect the forward task's entry into the post-terminal drain window in
@@ -1020,15 +1003,15 @@ impl Dispatcher {
 
     /// Transition backend to Connecting and spawn connect_task, but only if
     /// the circuit is closed/half-open. If circuit is open, leave the backend
-    /// Disconnected — Task 9's cooldown timer will revive it via BackendRecovered.
+    /// Disconnected — the cooldown timer will revive it via BackendRecovered.
     fn spawn_reconnect_if_circuit_allows(&mut self, backend_id: BackendId) {
-        let circuit_open = !self.backends[backend_id.0].circuit.can_attempt();
-        if circuit_open {
+        let backend = &mut self.backends[backend_id.0];
+        if !backend.circuit.can_attempt() {
             tracing::debug!(backend = %backend_id, "circuit open; not reconnecting");
             return;
         }
-        self.backends[backend_id.0].state = BackendState::Connecting;
-        self.metrics.set_backend_state(&self.backends[backend_id.0]);
+        backend.state = BackendState::Connecting;
+        self.metrics.set_backend_state(backend);
         self.spawn_connect(backend_id);
     }
 
@@ -1039,10 +1022,15 @@ impl Dispatcher {
 
     /// One-shot timer: when a backend's circuit just opened, schedule a
     /// BackendRecovered event after the cooldown elapses so the dispatcher
-    /// can transition it back to Connecting.
+    /// can probe it. One per opening: nothing else ends a cooldown.
     fn spawn_circuit_cooldown_timer(&self, backend_id: BackendId) {
         let dispatch_tx = self.dispatch_tx.clone();
         let cooldown = self.config.circuit_cooldown;
+        tracing::info!(
+            backend = %backend_id,
+            ?cooldown,
+            "circuit opened; scheduling recovery timer"
+        );
         tokio::spawn(async move {
             tokio::time::sleep(cooldown).await;
             let _ = dispatch_tx
@@ -1972,14 +1960,10 @@ mod warm_slot_tests {
 
     const MS: Duration = Duration::from_millis(1);
 
-    /// The bounds of the first three backoffs: 100, 250 and 500 ms, less the
-    /// jitter. A connect after a backoff never comes sooner, however loaded
-    /// the machine is.
-    const BACKOFFS: [Duration; 3] = [
-        Duration::from_millis(75),
-        Duration::from_millis(187),
-        Duration::from_millis(375),
-    ];
+    /// The bounds of the first two backoffs: 100 and 250 ms, less the jitter. A
+    /// connect after a backoff never comes sooner, however loaded the machine
+    /// is. The third failure in a row opens the circuit instead.
+    const BACKOFFS: [Duration; 2] = [Duration::from_millis(75), Duration::from_millis(187)];
 
     /// A dispatcher the test drives by hand, all backends `Connecting` with
     /// their first connection. The addresses refuse connects.
@@ -2266,7 +2250,7 @@ mod warm_slot_tests {
     }
 
     /// Refused, or closed at once: either way each connect waits longer than the
-    /// last, though every connection was announced ready.
+    /// last, though every connection was announced ready, until the circuit opens.
     #[tokio::test]
     async fn loss_soon_after_the_announcement_backs_off_further_each_time() {
         for loss in [failed, closed] {
@@ -2276,7 +2260,12 @@ mod warm_slot_tests {
                 let epoch = d.backends[0].epoch;
                 d.handle_connection_lost(BackendId(0), epoch, loss());
                 assert_eq!(d.backends[0].reconnect_attempt, attempt, "{:?}", loss());
-                assert_eq!(d.backends[0].state, BackendState::Connecting);
+                let (circuit, state) = match attempt {
+                    3 => (CircuitState::Open, BackendState::Disconnected),
+                    _ => (CircuitState::Closed, BackendState::Connecting),
+                };
+                assert_eq!(d.backends[0].circuit.state(), circuit);
+                assert_eq!(d.backends[0].state, state);
                 assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
                 assert_eq!(d.backends[0].scoring.total_requests, 0);
             }
@@ -2494,12 +2483,146 @@ mod warm_slot_tests {
         assert_eq!(shown(d), (circuit.to_owned(), vec![state.to_owned()]));
     }
 
+    /// The connect that is running, or the idle connection, is lost.
+    fn lose(d: &mut Dispatcher, loss: ConnectionLoss) {
+        let epoch = d.backends[0].epoch;
+        d.handle_connection_lost(BackendId(0), epoch, loss);
+    }
+
     /// Run a request on a connection that is announced now.
     fn run_one(d: &mut Dispatcher, outcome: ForwardOutcome) {
         d.handle_new_request(request_with_retries(0));
         let job = announce_now(d, 0).try_recv().unwrap();
         assert_eq!(d.backends[0].state, BackendState::Busy);
         complete(d, 0, job, outcome);
+    }
+
+    fn success() -> ForwardOutcome {
+        ForwardOutcome::Success {
+            ttfc: MS,
+            audio_duration: 1.0,
+        }
+    }
+
+    /// Open the circuit by failed connects and let the cooldown end.
+    fn half_open(d: &mut Dispatcher) {
+        for _ in 0..d.config.circuit_threshold {
+            lose(d, failed());
+        }
+        assert_shown(d, "open", "circuit_open");
+        d.handle_backend_recovered(BackendId(0));
+        assert_shown(d, "half_open", "connecting");
+    }
+
+    #[tokio::test]
+    async fn failed_connects_open_the_circuit_at_the_threshold() {
+        let mut d = dispatcher_with_short_cooldown();
+        for failures in 1..d.config.circuit_threshold {
+            lose(&mut d, failed());
+            assert_shown(&d, "closed", "connecting");
+            assert_eq!(d.backends[0].reconnect_attempt, failures);
+        }
+        assert_eq!(further_cooldowns_ended(&mut d).await, 0);
+
+        let epoch = d.backends[0].epoch;
+        lose(&mut d, failed());
+        assert_shown(&d, "open", "circuit_open");
+        assert_eq!(d.backends[0].state, BackendState::Disconnected);
+        assert_eq!(d.backends[0].epoch, epoch, "reconnected");
+        assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
+        assert_eq!(d.backends[0].scoring.total_requests, 0);
+        assert_eq!(d.backends[0].scoring.ttfc_ewma_ms(), 0.0);
+        assert_eq!(cooldowns_ended(&mut d).await, 1);
+    }
+
+    /// Good is a connection that served, or that stayed ready for a while.
+    #[tokio::test]
+    async fn good_connection_restarts_the_count_of_failed_connects() {
+        for served in [true, false] {
+            let mut d = dispatcher(1);
+            for _ in 0..3 {
+                for _ in 1..d.config.circuit_threshold {
+                    lose(&mut d, failed());
+                }
+                if served {
+                    run_one(&mut d, success());
+                } else {
+                    let _job_rx = announce(&mut d, 0);
+                    lose(&mut d, closed());
+                }
+                assert_shown(&d, "closed", "connecting");
+                assert_eq!(d.backends[0].reconnect_attempt, 0);
+                assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
+            }
+        }
+    }
+
+    /// The mock closes a connection that stayed idle for 30 s.
+    #[tokio::test]
+    async fn ordinary_idle_closes_never_count_toward_the_circuit() {
+        let mut d = dispatcher_with_short_cooldown();
+        for _ in 0..3 * d.config.circuit_threshold {
+            let _job_rx = announce(&mut d, 0);
+            assert_shown(&d, "closed", "ready");
+            lose(&mut d, closed());
+            assert_shown(&d, "closed", "connecting");
+            assert_clean(&d, 0);
+        }
+        assert_eq!(further_cooldowns_ended(&mut d).await, 0);
+
+        half_open(&mut d);
+        let _job_rx = announce(&mut d, 0);
+        lose(&mut d, closed());
+        assert_shown(&d, "half_open", "connecting");
+    }
+
+    #[tokio::test]
+    async fn failed_probe_connect_opens_the_circuit_for_another_cooldown() {
+        let mut d = dispatcher_with_short_cooldown();
+        half_open(&mut d);
+        assert_eq!(cooldowns_ended(&mut d).await, 1);
+        for _ in 0..2 {
+            assert_eq!(d.backends[0].reconnect_attempt, 0, "probe backs off");
+            let epoch = d.backends[0].epoch;
+            lose(&mut d, failed());
+            assert_shown(&d, "open", "circuit_open");
+            assert_eq!(d.backends[0].epoch, epoch, "reconnected");
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+            d.handle_backend_recovered(BackendId(0));
+            assert_eq!(d.backends[0].epoch, epoch + 1, "no probe");
+            assert_shown(&d, "half_open", "connecting");
+        }
+    }
+
+    #[tokio::test]
+    async fn next_request_decides_about_a_half_open_circuit() {
+        let mut d = dispatcher(1);
+        half_open(&mut d);
+        run_one(&mut d, success());
+        assert_shown(&d, "closed", "connecting");
+
+        // Whatever the failure count: it is 1 here.
+        for outcome in [
+            ForwardOutcome::BackendCrashed,
+            ForwardOutcome::BackendHung,
+            ForwardOutcome::MalformedResponse("x".into()),
+            ForwardOutcome::BackendError("x".into()),
+        ] {
+            let mut d = dispatcher_with_short_cooldown();
+            half_open(&mut d);
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+            run_one(&mut d, outcome);
+            assert_eq!(d.backends[0].circuit.consecutive_failures(), 1);
+            assert_shown(&d, "open", "circuit_open");
+            assert_eq!(d.backends[0].state, BackendState::Disconnected);
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+        }
+
+        // A cancel says nothing about the backend.
+        let mut d = dispatcher(1);
+        half_open(&mut d);
+        run_one(&mut d, ForwardOutcome::Cancelled);
+        assert_shown(&d, "half_open", "connecting");
     }
 
     #[tokio::test]
@@ -2512,6 +2635,103 @@ mod warm_slot_tests {
         run_one(&mut d, ForwardOutcome::BackendCrashed);
         assert_shown(&d, "open", "circuit_open");
         assert_eq!(cooldowns_ended(&mut d).await, 1);
+    }
+
+    /// The hand-off is charged and opens the circuit; the report about the dead
+    /// slot comes after that.
+    #[tokio::test]
+    async fn loss_reported_after_the_circuit_opened_starts_no_second_cooldown() {
+        for loss in [failed, closed] {
+            let mut d = dispatcher_with_short_cooldown();
+            let request = request_with_retries(3);
+            d.free_returns.insert(request.request_id, MAX_FREE_RETURNS);
+            half_open(&mut d);
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+            d.handle_new_request(request);
+            announce_dead(&mut d);
+            assert_shown(&d, "open", "circuit_open");
+            lose(&mut d, loss());
+            assert_shown(&d, "open", "circuit_open");
+            assert_eq!(d.backends[0].state, BackendState::Disconnected);
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+        }
+    }
+
+    /// Announce a connection whose task has already given it up.
+    fn announce_dead(d: &mut Dispatcher) {
+        let epoch = d.backends[0].epoch;
+        let (dead, _) = oneshot::channel();
+        d.handle_connection_established(BackendId(0), epoch, dead);
+    }
+
+    #[tokio::test]
+    async fn recovery_nobody_waits_for_changes_nothing() {
+        type Setup = fn(&mut Dispatcher);
+        let setups: [(&str, Setup); 6] = [
+            // Cannot happen: an open circuit has no connection.
+            ("open, not disconnected", |d| {
+                half_open(d);
+                lose(d, failed());
+                d.backends[0].state = BackendState::Draining;
+            }),
+            ("closed, connecting", |_| {}),
+            ("closed, dead slot not reported yet", |d| {
+                d.handle_new_request(request_with_retries(3));
+                announce_dead(d);
+            }),
+            ("half-open, probe running", half_open),
+            ("half-open, ready", |d| {
+                half_open(d);
+                std::mem::forget(announce_now(d, 0));
+            }),
+            ("half-open, busy", |d| {
+                half_open(d);
+                d.handle_new_request(request_with_retries(3));
+                std::mem::forget(announce_now(d, 0));
+            }),
+        ];
+        for (label, setup) in setups {
+            let mut d = dispatcher(1);
+            setup(&mut d);
+            d.backends[0].reconnect_attempt = 2;
+            let now = |d: &Dispatcher| {
+                let b = &d.backends[0];
+                let circuit = (b.circuit.state(), b.circuit.consecutive_failures());
+                (b.state, b.epoch, b.reconnect_attempt, circuit, shown(d))
+            };
+            let before = now(&d);
+            d.handle_backend_recovered(BackendId(0));
+            assert_eq!(now(&d), before, "{label}");
+        }
+    }
+
+    async fn mux_with_short_cooldown(backends: Vec<FakeBackend>) -> Mux {
+        let addrs = backends.iter().map(|b| b.addr).collect();
+        let mut config = crate::test_support::config(addrs);
+        Arc::make_mut(&mut config).circuit_cooldown = COOLDOWN;
+        let mut mux = Mux::spawn_with(config).await;
+        mux.backends = backends;
+        mux
+    }
+
+    /// The backend is down for four connects: three open the circuit, one is the
+    /// probe after the first cooldown.
+    #[tokio::test]
+    async fn backend_that_comes_back_is_probed_and_readmitted_by_a_request() {
+        let script = |n| match n {
+            0..4 => OnAccept::Refuse("Worker unavailable (restarting)"),
+            _ => OnAccept::Serve,
+        };
+        let backend = spawn_scripted_backend(script).await;
+        let mux = mux_with_short_cooldown(vec![backend]).await;
+        // With no request to make anyone ask.
+        mux.all_ready().await;
+        assert_eq!(mux.health().await.backends[0].circuit, "half_open");
+        let gaps = mux.backends[0].gaps();
+        assert_eq!(gaps.len(), 4);
+        assert!(gaps[2..].iter().all(|gap| *gap >= COOLDOWN), "{gaps:?}");
+        request_succeeds_first_time(&mux).await;
+        assert_eq!(mux.health().await.backends[0].circuit, "closed");
     }
 
     #[derive(Clone, Default)]

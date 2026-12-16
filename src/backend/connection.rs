@@ -65,25 +65,21 @@ pub struct BackendConn {
     pub epoch: u64,
     /// When the current connection was announced ready, if it was.
     pub ready_since: Option<Instant>,
-    /// Consecutive failed connect attempts; drives backoff schedule. Reset to 0
-    /// once a connection proved good: it took a `start`, or stayed ready for
-    /// `MIN_READY_TIME`. Being announced is not enough, or a backend that
-    /// refuses just after that would never get past the first step.
+    /// Consecutive failed connect attempts; drives backoff schedule and circuit.
+    /// Reset to 0 once a connection proved good: it took a `start`, or stayed
+    /// ready for `MIN_READY_TIME`. Being announced is not enough, or a backend
+    /// that refuses just after that would never get past the first step. Also
+    /// reset for the probe after a cooldown, which must not wait any longer.
     pub reconnect_attempt: u32,
 }
 
 impl BackendConn {
-    pub fn new(
-        id: BackendId,
-        addr: SocketAddr,
-        circuit_threshold: u32,
-        circuit_cooldown: Duration,
-    ) -> Self {
+    pub fn new(id: BackendId, addr: SocketAddr, circuit_threshold: u32) -> Self {
         Self {
             id,
             addr,
             state: BackendState::Disconnected,
-            circuit: CircuitBreaker::new(circuit_threshold, circuit_cooldown),
+            circuit: CircuitBreaker::new(circuit_threshold),
             scoring: BackendScoring::new(),
             conn: None,
             epoch: 0,
@@ -94,7 +90,7 @@ impl BackendConn {
 
     /// Whether this backend can accept a new request right now.
     /// Requires both a warm slot (state == Ready) and a closed/half-open circuit.
-    pub fn is_available(&mut self) -> bool {
+    pub fn is_available(&self) -> bool {
         #[cfg(debug_assertions)]
         self.assert_invariants();
         self.state.is_ready() && self.conn.is_some() && self.circuit.can_attempt()

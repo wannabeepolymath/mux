@@ -1,34 +1,29 @@
-use std::time::{Duration, Instant};
-
 /// Circuit breaker states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitState {
     /// Normal operation, requests flow through.
     Closed,
-    /// Too many failures, blocking requests until cooldown elapses.
+    /// Too many failures: no connects and no requests until the cooldown ends.
     Open,
-    /// Cooldown elapsed, allowing a single probe request.
+    /// Cooldown over: one connect probes the backend, then one request decides.
     HalfOpen,
 }
 
-/// Tracks consecutive failures and manages circuit state transitions.
+/// Tracks consecutive failures and manages circuit state transitions. It has no
+/// clock: whoever is told that it opened runs the cooldown.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     state: CircuitState,
     consecutive_failures: u32,
     threshold: u32,
-    cooldown: Duration,
-    opened_at: Option<Instant>,
 }
 
 impl CircuitBreaker {
-    pub fn new(threshold: u32, cooldown: Duration) -> Self {
+    pub fn new(threshold: u32) -> Self {
         Self {
             state: CircuitState::Closed,
             consecutive_failures: 0,
             threshold,
-            cooldown,
-            opened_at: None,
         }
     }
 
@@ -36,43 +31,57 @@ impl CircuitBreaker {
         self.state
     }
 
+    /// Failed requests since the last successful one.
     pub fn consecutive_failures(&self) -> u32 {
         self.consecutive_failures
     }
 
-    /// Returns true if a request may be attempted on this backend.
-    pub fn can_attempt(&mut self) -> bool {
-        match self.state {
-            CircuitState::Closed => true,
-            CircuitState::Open => {
-                let Some(opened) = self.opened_at else {
-                    return false;
-                };
-                if opened.elapsed() >= self.cooldown {
-                    self.state = CircuitState::HalfOpen;
-                    true
-                } else {
-                    false
-                }
-            }
-            CircuitState::HalfOpen => true,
-        }
+    /// Returns true if a connect or request may be attempted on this backend.
+    pub fn can_attempt(&self) -> bool {
+        self.state != CircuitState::Open
     }
 
     /// Record a successful request — resets failure counter, closes circuit.
     pub fn record_success(&mut self) {
         self.consecutive_failures = 0;
         self.state = CircuitState::Closed;
-        self.opened_at = None;
     }
 
-    /// Record a failed request — increments counter, may open circuit.
-    pub fn record_failure(&mut self) {
+    /// Record a failed request. Returns whether that opened the circuit.
+    #[must_use]
+    pub fn record_failure(&mut self) -> bool {
         self.consecutive_failures += 1;
-        if self.consecutive_failures >= self.threshold {
+        self.failed(self.consecutive_failures)
+    }
+
+    /// Record a failed connect, the `in_a_row`-th without a good one between.
+    /// Returns whether that opened the circuit.
+    #[must_use]
+    pub fn record_failed_connect(&mut self, in_a_row: u32) -> bool {
+        self.failed(in_a_row)
+    }
+
+    fn failed(&mut self, in_a_row: u32) -> bool {
+        let opens = match self.state {
+            CircuitState::Closed => in_a_row >= self.threshold,
+            CircuitState::HalfOpen => true,
+            CircuitState::Open => false,
+        };
+        if opens {
             self.state = CircuitState::Open;
-            self.opened_at = Some(Instant::now());
         }
+        opens
+    }
+
+    /// The cooldown is over: open → half-open. Returns false, and changes
+    /// nothing, if the circuit was not open.
+    #[must_use]
+    pub fn end_cooldown(&mut self) -> bool {
+        let open = self.state == CircuitState::Open;
+        if open {
+            self.state = CircuitState::HalfOpen;
+        }
+        open
     }
 }
 
@@ -82,53 +91,73 @@ mod tests {
 
     #[test]
     fn starts_closed() {
-        let mut cb = CircuitBreaker::new(3, Duration::from_secs(30));
+        let cb = CircuitBreaker::new(3);
         assert_eq!(cb.state(), CircuitState::Closed);
         assert!(cb.can_attempt());
     }
 
     #[test]
-    fn opens_after_threshold() {
-        let mut cb = CircuitBreaker::new(3, Duration::from_secs(30));
-        cb.record_failure();
-        cb.record_failure();
+    fn opens_once_at_the_threshold() {
+        let mut cb = CircuitBreaker::new(3);
+        assert!(!cb.record_failure());
+        assert!(!cb.record_failure());
         assert_eq!(cb.state(), CircuitState::Closed);
-        cb.record_failure();
+        assert!(cb.record_failure());
         assert_eq!(cb.state(), CircuitState::Open);
         assert!(!cb.can_attempt());
+        // Already open: nobody may start another cooldown.
+        assert!(!cb.record_failure());
+        assert!(!cb.record_failed_connect(3));
     }
 
     #[test]
     fn success_resets() {
-        let mut cb = CircuitBreaker::new(3, Duration::from_secs(30));
-        cb.record_failure();
-        cb.record_failure();
+        let mut cb = CircuitBreaker::new(3);
+        let _ = cb.record_failure();
+        let _ = cb.record_failure();
         cb.record_success();
         assert_eq!(cb.consecutive_failures(), 0);
         assert_eq!(cb.state(), CircuitState::Closed);
     }
 
     #[test]
-    fn half_open_after_cooldown() {
-        let mut cb = CircuitBreaker::new(3, Duration::from_millis(10));
-        for _ in 0..3 {
-            cb.record_failure();
-        }
+    fn failed_connects_are_not_failed_requests() {
+        let mut cb = CircuitBreaker::new(3);
+        assert!(!cb.record_failed_connect(1));
+        assert!(!cb.record_failure());
+        assert!(!cb.record_failed_connect(2));
+        assert!(!cb.record_failure());
+        assert_eq!(cb.consecutive_failures(), 2);
+        assert!(cb.record_failed_connect(3));
+        assert_eq!(cb.consecutive_failures(), 2);
         assert_eq!(cb.state(), CircuitState::Open);
-        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    #[test]
+    fn only_an_open_circuit_becomes_half_open() {
+        let mut cb = CircuitBreaker::new(1);
+        assert!(!cb.end_cooldown());
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.record_failure());
+        assert!(cb.end_cooldown());
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
         assert!(cb.can_attempt());
+        assert!(!cb.end_cooldown());
         assert_eq!(cb.state(), CircuitState::HalfOpen);
     }
 
     #[test]
-    fn half_open_failure_reopens() {
-        let mut cb = CircuitBreaker::new(3, Duration::from_millis(10));
-        for _ in 0..3 {
-            cb.record_failure();
+    fn any_failure_reopens_a_half_open_circuit() {
+        for connect in [true, false] {
+            let mut cb = CircuitBreaker::new(3);
+            assert!(cb.record_failed_connect(3));
+            assert!(cb.end_cooldown());
+            let reopened = match connect {
+                true => cb.record_failed_connect(1),
+                false => cb.record_failure(),
+            };
+            assert!(reopened);
+            assert_eq!(cb.state(), CircuitState::Open);
         }
-        std::thread::sleep(Duration::from_millis(15));
-        cb.can_attempt(); // transitions to HalfOpen
-        cb.record_failure(); // 4th failure, still above threshold
-        assert_eq!(cb.state(), CircuitState::Open);
     }
 }
