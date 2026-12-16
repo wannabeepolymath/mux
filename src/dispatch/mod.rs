@@ -1499,17 +1499,28 @@ mod identity_tests {
             });
         }
 
-        /// What waits for the client: text frames by type, chunks by payload.
-        fn frames(&self, conn: u64) -> Vec<String> {
+        /// What waits for the client, in the order the writer would send it:
+        /// text frames by type and stream id, chunks by payload.
+        fn tagged_frames(&self, conn: u64) -> Vec<String> {
             let mut frames = Vec::new();
             while let Some(Some(work)) = self.conns[&conn].0.next_work().now_or_never() {
                 frames.push(match work {
                     WriteWork::Chunk(b) => String::from_utf8(b.to_vec()).unwrap(),
                     WriteWork::Text(json) | WriteWork::Terminal(json) => {
                         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-                        v["type"].as_str().unwrap().to_owned()
+                        let field = |name: &str| v[name].as_str().unwrap().to_owned();
+                        format!("{} {}", field("type"), field("stream_id"))
                     }
                 });
+            }
+            frames
+        }
+
+        /// The same without the stream ids.
+        fn frames(&self, conn: u64) -> Vec<String> {
+            let mut frames = self.tagged_frames(conn);
+            for frame in &mut frames {
+                frame.truncate(frame.find(' ').unwrap_or(frame.len()));
             }
             frames
         }
@@ -1558,6 +1569,73 @@ mod identity_tests {
             assert_eq!(f.dispatcher.queue.len(), 1, "only the new request");
             assert_eq!(f.dispatcher.live, HashMap::from([(key(1), RequestId(2))]));
         }
+    }
+
+    /// A rejection the client has not read yet must not follow the ack of the
+    /// accepted start that came after it.
+    #[tokio::test]
+    async fn unsent_rejection_precedes_the_ack_of_the_next_start_with_that_id() {
+        let mut f = Fixture::new();
+        for (i, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            f.submit(2, 10 + i as u64, id, "hi");
+        }
+        f.start(2, 20); // over the stream limit
+        f.dispatcher.handle_cancel((ConnId(2), StreamId::from("a")));
+        f.start(2, 21);
+        (0..4).for_each(|_| f.run_next());
+        f.audio(2, 21, "audio");
+        f.complete(2, 21, success(), 1);
+
+        let expected = [
+            "queued b",
+            "queued c",
+            "queued d",
+            "error s1",
+            "queued s1",
+            "audio",
+            "done s1",
+        ];
+        assert_eq!(f.tagged_frames(2), expected);
+    }
+
+    #[tokio::test]
+    async fn unsent_tail_of_a_finished_stream_precedes_the_ack_of_its_successor() {
+        let mut f = Fixture::new();
+        f.audio(1, 1, "old");
+        f.complete(1, 1, success(), 1);
+        f.start(1, 2);
+        f.run_next();
+        f.audio(1, 2, "new");
+        f.complete(1, 2, success(), 1);
+        assert_eq!(f.frames(1), ["old", "done", "queued", "new", "done"]);
+    }
+
+    /// With nothing sent yet, a cancel takes back the ack and audio of its own
+    /// request, not the earlier rejection, other streams or a later request.
+    #[tokio::test]
+    async fn cancel_takes_back_exactly_its_own_unsent_frames() {
+        let mut f = Fixture::new();
+        for (i, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            f.submit(2, 10 + i as u64, id, "hi");
+        }
+        f.start(2, 20); // over the stream limit
+        f.dispatcher.handle_cancel((ConnId(2), StreamId::from("a")));
+        f.start(2, 21);
+        f.audio(2, 21, "cancelled");
+        f.dispatcher.handle_cancel(key(2));
+        f.start(2, 22);
+        f.audio(2, 21, "late");
+        f.audio(2, 22, "audio");
+
+        let expected = [
+            "queued b",
+            "queued c",
+            "queued d",
+            "error s1",
+            "queued s1",
+            "audio",
+        ];
+        assert_eq!(f.tagged_frames(2), expected);
     }
 
     #[tokio::test]

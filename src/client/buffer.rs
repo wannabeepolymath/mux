@@ -5,6 +5,7 @@ use crate::types::RequestId;
 
 #[derive(Debug)]
 pub enum StreamEvent {
+    Ack(String),
     Chunk(Bytes),
     Terminal(String),
 }
@@ -56,6 +57,10 @@ impl StreamBuffer {
         dropped
     }
 
+    pub fn push_ack(&mut self, json: String) {
+        self.queue.push_back(StreamEvent::Ack(json));
+    }
+
     pub fn push_terminal(&mut self, json: String) {
         self.queue.push_back(StreamEvent::Terminal(json));
     }
@@ -71,9 +76,10 @@ impl StreamBuffer {
     /// Drop everything after the last terminal: the frames of the request that
     /// has not finished. What is left belongs to earlier requests.
     pub fn discard_unfinished(&mut self) {
-        while let Some(StreamEvent::Chunk(chunk)) = self.queue.back() {
-            self.bytes -= chunk.len();
-            self.queue.pop_back();
+        while let Some(StreamEvent::Ack(_) | StreamEvent::Chunk(_)) = self.queue.back() {
+            if let Some(StreamEvent::Chunk(chunk)) = self.queue.pop_back() {
+                self.bytes -= chunk.len();
+            }
         }
     }
 
@@ -162,6 +168,7 @@ mod tests {
         let mut chunk_count = 0;
         while let Some(e) = b.pop() {
             match e {
+                StreamEvent::Ack(_) => unreachable!("no ack was pushed"),
                 StreamEvent::Terminal(_) => saw_terminal = true,
                 StreamEvent::Chunk(_) => chunk_count += 1,
             }
@@ -206,6 +213,7 @@ mod tests {
         let mut b = StreamBuffer::new(300);
         b.push_chunk(chunk(100));
         b.push_terminal("done".into());
+        b.push_ack("ack".into());
         b.push_chunk(chunk(50));
         b.push_chunk(chunk(50));
         b.discard_unfinished();
