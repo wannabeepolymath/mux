@@ -65,11 +65,12 @@ pub struct BackendConn {
     pub epoch: u64,
     /// When the current connection was announced ready, if it was.
     pub ready_since: Option<Instant>,
-    /// Consecutive failed connect attempts; drives backoff schedule and circuit.
-    /// Reset to 0 once a connection proved good: it took a `start`, or stayed
-    /// ready for `MIN_READY_TIME`. Being announced is not enough, or a backend
-    /// that refuses just after that would never get past the first step. Also
-    /// reset for the probe after a cooldown, which must not wait any longer.
+    /// Consecutive failed connect attempts, counting a connection on which the
+    /// backend refused the `start`; drives backoff schedule and circuit. Reset
+    /// to 0 once a connection proved good: it took a `start`, or stayed ready
+    /// for `MIN_READY_TIME`. Being announced is not enough, or a backend that
+    /// refuses just after that would never get past the first step. Also reset
+    /// for the probe after a cooldown, which must not wait any longer.
     pub reconnect_attempt: u32,
 }
 

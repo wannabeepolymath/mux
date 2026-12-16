@@ -79,6 +79,9 @@ pub enum OnAccept {
     /// Send this `error` message and close, as the mock does when it is busy
     /// or restarting.
     Refuse(&'static str),
+    /// Answer the `start` with this many frames of a normal answer (`queued`,
+    /// then one chunk "chunk"), then with this `error` message, and close.
+    ErrorAfter(usize, &'static str),
 }
 
 /// What a fake backend saw, over all its connections.
@@ -225,6 +228,15 @@ async fn serve_one_request(
     }
 
     let queued = json!({"type": "queued", "queue_depth": 0});
+    if let OnAccept::ErrorAfter(frames, message) = on_accept {
+        let answer = [Message::text(queued.to_string()), Message::binary("chunk")];
+        for frame in answer.into_iter().take(frames) {
+            ws.send(frame).await.ok()?;
+        }
+        let error = json!({"type": "error", "message": message});
+        ws.send(Message::text(error.to_string())).await.ok()?;
+        return ws.close(None).await.ok();
+    }
     ws.send(Message::text(queued.to_string())).await.ok()?;
     let (mut chunks, mut ended) = (0.0, false);
     for word in text.split_whitespace().chain(["done"]) {

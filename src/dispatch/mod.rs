@@ -54,8 +54,8 @@ pub enum DispatchEvent {
     /// forward task and the eventual StreamCompleted will transition Draining
     /// → Disconnected. Fired for every terminal path that calls drain_close /
     /// active_close (i.e. every path except BackendHung — that one returns
-    /// without draining because the server is asleep and won't FIN — and
-    /// SlotLost, whose connection is already gone).
+    /// without draining because the server is asleep and won't FIN — and a
+    /// SlotLost before `start`, whose connection is already gone).
     DrainStarted { backend_id: BackendId },
     /// Begin graceful shutdown: drain queue with error frames, set
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
@@ -98,11 +98,11 @@ struct InFlight {
     channel: ClientChannel,
 }
 
-/// How often a request may lose its connection before `start` was sent without
-/// being charged for it. That takes a request crossing a backend's close, so
-/// more than a few in a row are no coincidence: from then on each one costs a
-/// retry and counts for the backend, or a `start` that cannot be written
-/// anywhere would go round forever.
+/// How often a request may come back from a backend that did not begin it
+/// without being charged for it. That takes a request crossing a backend's
+/// close, or a refusal, so more than a few in a row are no coincidence: from
+/// then on each one costs a retry and counts for the backend, or a `start` that
+/// nobody takes would go round forever.
 const MAX_FREE_RETURNS: u32 = 3;
 
 // ── Dispatcher actor ────────────────────────────────────────────────────
@@ -323,7 +323,7 @@ impl Dispatcher {
         );
 
         if !matches!(result.outcome, ForwardOutcome::SlotLost(_)) {
-            // The connection took a `start`.
+            // The backend began the request, or at least did not refuse it.
             self.backends[backend_idx].reconnect_attempt = 0;
         }
 
@@ -390,45 +390,12 @@ impl Dispatcher {
                 if wanted {
                     self.return_request(backend_id, result.into_request());
                 }
-                self.replace_connection(backend_id, loss);
-            }
-
-            ForwardOutcome::BackendBusy => {
-                {
-                    let backend = &mut self.backends[backend_idx];
-                    backend.state = BackendState::Disconnected;
-                    backend.conn = None;
-                    self.metrics.set_backend_state(backend);
-                    self.active_streams = self.active_streams.saturating_sub(1);
-                    self.metrics.active_streams.set(self.active_streams as i64);
+                match loss {
+                    // Taking no `start` is a failed connect, however long the
+                    // connection had idled before.
+                    ConnectionLoss::Failed(e) => self.handle_connection_failed(backend_id, e),
+                    closed => self.replace_connection(backend_id, closed),
                 }
-
-                tracing::debug!(
-                    stream = %result.stream_id,
-                    backend = %result.backend_id,
-                    "backend busy, no penalty"
-                );
-
-                if wanted {
-                    let mut tried = result.tried_backends;
-                    if !tried.contains(&result.backend_id) {
-                        tried.push(result.backend_id);
-                    }
-                    let retry = PendingRequest {
-                        conn_id: result.conn_id,
-                        request_id: result.request_id,
-                        stream_id: result.stream_id,
-                        text: result.text,
-                        speaker_id: result.speaker_id,
-                        channel: result.channel,
-                        retries_remaining: result.retries_remaining,
-                        created_at: result.created_at,
-                        tried_backends: tried,
-                    };
-                    self.requeue(retry);
-                }
-
-                self.spawn_reconnect_if_circuit_allows(result.backend_id);
             }
 
             ForwardOutcome::BackendCrashed
@@ -554,8 +521,8 @@ impl Dispatcher {
         }
     }
 
-    /// Take back a request whose connection was gone before `start` was sent:
-    /// unchanged, or as a failure once it used up its `MAX_FREE_RETURNS`.
+    /// Take back a request that the backend cannot have begun: unchanged, or as
+    /// a failure once it used up its `MAX_FREE_RETURNS`.
     fn return_request(&mut self, backend_id: BackendId, request: PendingRequest) {
         let id = request.request_id;
         self.live.insert(request.key(), id);
@@ -567,7 +534,7 @@ impl Dispatcher {
             *returns += 1;
             self.requeue(request);
         } else {
-            self.charge_failure(backend_id, request, true, "lost before start too often");
+            self.charge_failure(backend_id, request, true, "not begun too often");
         }
     }
 
@@ -1566,6 +1533,10 @@ mod identity_tests {
         }
     }
 
+    fn refused() -> ForwardOutcome {
+        ForwardOutcome::SlotLost(ConnectionLoss::Failed("Worker busy".into()))
+    }
+
     #[tokio::test]
     async fn completion_and_cancel_touch_only_their_own_connection() {
         let mut f = Fixture::new();
@@ -1592,7 +1563,7 @@ mod identity_tests {
         for (outcome, alone, after_success) in [
             (success as fn() -> _, (1, 0.0, 0), (2, 0.0, 0)),
             (|| ForwardOutcome::BackendCrashed, (1, 1.0, 1), (2, 0.5, 1)),
-            (|| ForwardOutcome::BackendBusy, (0, 0.0, 0), (1, 0.0, 0)),
+            (refused, (0, 0.0, 0), (1, 0.0, 0)),
         ] {
             let label = format!("{:?}", outcome());
 
@@ -1844,7 +1815,7 @@ mod identity_tests {
             (ForwardOutcome::BackendCrashed, 1),
             (ForwardOutcome::BackendHung, 1),
             (ForwardOutcome::MalformedResponse("x".into()), 1),
-            (ForwardOutcome::BackendBusy, 0),
+            (refused(), 0),
             (success(), 0),
         ] {
             let label = format!("{outcome:?}");
@@ -2576,6 +2547,23 @@ mod warm_slot_tests {
         assert_shown(&d, "half_open", "connecting");
     }
 
+    /// The backend keeps every connection for a while and refuses every `start`.
+    #[tokio::test]
+    async fn refused_starts_count_as_failed_connects_however_long_the_slot_idled() {
+        let mut d = dispatcher(1);
+        d.handle_new_request(request_with_retries(3));
+        for refusals in 1..=d.config.circuit_threshold {
+            assert_eq!(d.backends[0].state, BackendState::Connecting);
+            let job = announce(&mut d, 0).try_recv().unwrap();
+            complete(&mut d, 0, job, ForwardOutcome::SlotLost(failed()));
+            assert_eq!(d.backends[0].reconnect_attempt, refusals);
+            assert_eq!(d.backends[0].scoring.total_requests, 0);
+            let head = d.queue.peek_at(0).unwrap();
+            assert_eq!(head.retries_remaining, 3);
+        }
+        assert_shown(&d, "open", "circuit_open");
+    }
+
     #[tokio::test]
     async fn failed_probe_connect_opens_the_circuit_for_another_cooldown() {
         let mut d = dispatcher_with_short_cooldown();
@@ -2712,6 +2700,85 @@ mod warm_slot_tests {
         let mut mux = Mux::spawn_with(config).await;
         mux.backends = backends;
         mux
+    }
+
+    #[tokio::test]
+    async fn refused_start_moves_on_uncharged_and_the_backend_backs_off() {
+        for text in [
+            "Worker busy — one request at a time",
+            "Worker unavailable (restarting)",
+        ] {
+            let script = move |n| match n {
+                0 => OnAccept::ErrorAfter(0, text),
+                _ => OnAccept::Serve,
+            };
+            let refusing = spawn_scripted_backend(script).await;
+            let serving = spawn_scripted_backend(|_| OnAccept::Serve).await;
+            let mux = Mux::over(vec![refusing, serving]).await;
+            mux.all_ready().await;
+            let sent = Instant::now();
+            let mut client = TestClient::connect(mux.addr).await;
+            client.start("s1", "one two").await;
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+            assert_eq!(s1.words, ["one", "two"]);
+            // Two starts, but only the one that was served is a sample.
+            assert_eq!(totals(&mux).await, (2, 1));
+            assert_eq!(mux.health().await.backends[0].total_requests, 0);
+            assert_no_penalty(&mux).await;
+
+            mux.backends[0].wait_for(|s| s.accepted.len() == 2).await;
+            let reconnected = mux.backends[0].seen.lock().unwrap().accepted[1];
+            assert!(reconnected - sent >= BACKOFFS[0], "no backoff");
+            // It serves again, and nothing is held against it.
+            mux.all_ready().await;
+            request_succeeds_first_time(&mux).await;
+            let backends = mux.health().await.backends;
+            assert!(backends.iter().all(|b| b.circuit == "closed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn request_that_every_backend_refuses_ends_with_an_error() {
+        let mut backends = Vec::new();
+        for _ in 0..2 {
+            let refuse = OnAccept::ErrorAfter(0, "Worker busy — one request at a time");
+            backends.push(spawn_scripted_backend(move |_| refuse).await);
+        }
+        let mux = mux_with_short_cooldown(backends).await;
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("s1", "one two").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "error");
+        // The free returns, then the first attempt that counts and 3 retries.
+        let (starts, samples) = totals(&mux).await;
+        assert_eq!((starts, samples), (MAX_FREE_RETURNS as usize + 4, 4));
+    }
+
+    #[tokio::test]
+    async fn error_after_the_backend_began_costs_a_retry_whatever_it_says() {
+        for (frames, words) in [(1, &["one", "two"][..]), (2, &["chunk", "one", "two"])] {
+            let script = move |n| match n {
+                0 => OnAccept::ErrorAfter(frames, "GPU busy, giving up"),
+                _ => OnAccept::Serve,
+            };
+            let failing = spawn_scripted_backend(script).await;
+            let serving = spawn_scripted_backend(|_| OnAccept::Serve).await;
+            let mux = Mux::over(vec![failing, serving]).await;
+            mux.all_ready().await;
+            let mut client = TestClient::connect(mux.addr).await;
+            client.start("s1", "one two").await;
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+            assert_eq!(s1.words, words);
+            let retries = mux.metrics.requests_total.with_label_values(&["retry"]);
+            assert_eq!(retries.get(), 1);
+            let backends = mux.health().await.backends;
+            let record = |b: &crate::health::BackendHealth| (b.total_requests, b.error_rate);
+            assert_eq!(record(&backends[0]), (1, 1.0));
+            assert_eq!(record(&backends[1]), (1, 0.0));
+            assert_eq!(backends[0].consecutive_failures, 1);
+        }
     }
 
     /// The backend is down for four connects: three open the circuit, one is the

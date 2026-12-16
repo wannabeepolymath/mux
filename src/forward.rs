@@ -21,14 +21,13 @@ pub enum ForwardOutcome {
         ttfc: Duration,
         audio_duration: f64,
     },
-    /// The connection was gone before all of `start` was written, so the
-    /// backend cannot have begun the request.
+    /// The backend cannot have begun the request: the connection was gone
+    /// before all of `start` was written, or the first answer was an `error`.
     SlotLost(ConnectionLoss),
     BackendCrashed,
     BackendHung,
     MalformedResponse(String),
-    /// Backend accepted the connection but refused the start (contention).
-    BackendBusy,
+    /// An `error` after the backend had begun: after `queued` or audio.
     BackendError(String),
     ClientGone,
     Cancelled,
@@ -155,6 +154,7 @@ async fn do_forward(
 
     let request_start = Instant::now();
     let mut first_chunk_time: Option<Instant> = None;
+    let mut queued = false;
 
     loop {
         tokio::select! {
@@ -222,7 +222,7 @@ async fn do_forward(
                         Message::Text(text_data) => {
                             let backend_msg = BackendMessage::from_text(&text_data);
                             match backend_msg {
-                                BackendMessage::Queued => {}
+                                BackendMessage::Queued => queued = true,
                                 BackendMessage::Done { audio_duration } => {
                                     let ttfc = first_chunk_time
                                         .map(|t| t.duration_since(request_start))
@@ -237,10 +237,11 @@ async fn do_forward(
                                 BackendMessage::Error { message } => {
                                     notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
-                                    if message.to_lowercase().contains("busy") {
-                                        return ForwardOutcome::BackendBusy;
+                                    let message = clip(&message).into();
+                                    if queued || first_chunk_time.is_some() {
+                                        return ForwardOutcome::BackendError(message);
                                     }
-                                    return ForwardOutcome::BackendError(clip(&message).into());
+                                    return ForwardOutcome::SlotLost(ConnectionLoss::Failed(message));
                                 }
                                 BackendMessage::Unknown(raw) => {
                                     notify_drain_started(dispatch_tx, backend_id).await;
@@ -412,22 +413,65 @@ mod tests {
         }
     }
 
+    /// How an attempt ends that the backend answers with these frames.
+    async fn answered(frames: Vec<Message>) -> ForwardOutcome {
+        let (ws, mut backend) = connection().await;
+        let (outcome, ()) = tokio::join!(attempt(ws, "hi"), async {
+            backend.next().await.unwrap().unwrap();
+            for frame in frames {
+                backend.send(frame).await.unwrap();
+            }
+        });
+        outcome
+    }
+
+    fn error(message: &str) -> Message {
+        let error = serde_json::json!({"type": "error", "message": message});
+        Message::text(error.to_string())
+    }
+
+    /// Where the `error` comes decides, not what it says.
+    #[tokio::test]
+    async fn error_is_a_refusal_only_as_the_first_answer() {
+        let queued = || Message::text(r#"{"type":"queued","queue_depth":0}"#);
+        let audio = || Message::binary("audio");
+        for text in [
+            "Worker busy — one request at a time",
+            "Worker unavailable (restarting)",
+        ] {
+            for before in [vec![], vec![Message::Ping("keepalive".into())]] {
+                let outcome = answered([before, vec![error(text)]].concat()).await;
+                let refused = matches!(
+                    &outcome,
+                    ForwardOutcome::SlotLost(ConnectionLoss::Failed(e)) if e == text
+                );
+                assert!(refused, "{outcome:?}");
+            }
+            for before in [vec![queued()], vec![audio()], vec![queued(), audio()]] {
+                let outcome = answered([before, vec![error(text)]].concat()).await;
+                let failed = matches!(&outcome, ForwardOutcome::BackendError(e) if e == text);
+                assert!(failed, "{outcome:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn backend_text_is_kept_only_up_to_the_limit() {
         let huge = "é".repeat(2 << 20);
-        let error = serde_json::json!({"type": "error", "message": huge}).to_string();
-        for text in [huge, error] {
-            let (ws, mut backend) = connection().await;
-            let (outcome, ()) = tokio::join!(attempt(ws, "hi"), async {
-                backend.next().await.unwrap().unwrap();
-                backend.send(Message::text(text)).await.unwrap();
-            });
-            match outcome {
-                ForwardOutcome::MalformedResponse(s) | ForwardOutcome::BackendError(s) => {
+        let queued = Message::text(r#"{"type":"queued","queue_depth":0}"#);
+        for frames in [
+            vec![Message::text(huge.clone())],
+            vec![error(&huge)],
+            vec![queued, error(&huge)],
+        ] {
+            match answered(frames).await {
+                ForwardOutcome::MalformedResponse(s)
+                | ForwardOutcome::BackendError(s)
+                | ForwardOutcome::SlotLost(ConnectionLoss::Failed(s)) => {
                     assert!(s.starts_with("éé"));
                     assert!(s.len() <= MAX_DETAIL_BYTES, "{}", s.len());
                 }
-                _ => panic!("{outcome:?}"),
+                outcome => panic!("{outcome:?}"),
             }
         }
     }
