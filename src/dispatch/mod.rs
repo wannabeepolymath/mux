@@ -2274,6 +2274,19 @@ mod warm_slot_tests {
     }
 
     #[tokio::test]
+    async fn equal_backends_take_turns_though_all_are_ready_each_time() {
+        let mut d = dispatcher(3);
+        let mut jobs: Vec<_> = (0..3).map(|i| announce(&mut d, i)).collect();
+        for expected in [0, 1, 2, 0] {
+            d.handle_new_request(request_with_retries(0));
+            let job = jobs[expected].try_recv().expect("not its turn");
+            // Leaves no sample.
+            complete(&mut d, expected, job, ForwardOutcome::Cancelled);
+            jobs[expected] = announce(&mut d, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn error_rate_rules_a_backend_out_only_with_enough_results() {
         const BAD: &[bool] = &[true, true, true, false, false];
         for (fast, slow, expected) in [
@@ -3179,9 +3192,11 @@ mod queue_wait_tests {
         let begin = Clock::now();
         let (first, first_client) = watched();
         let (second, second_client) = watched();
-        tx.send(DispatchEvent::NewRequest(first)).await.ok().unwrap();
+        let start = DispatchEvent::NewRequest(first);
+        tx.send(start).await.ok().unwrap();
         sleep(20 * SECOND).await;
-        tx.send(DispatchEvent::NewRequest(second)).await.ok().unwrap();
+        let start = DispatchEvent::NewRequest(second);
+        tx.send(start).await.ok().unwrap();
         for (client, due) in [(first_client, LIMIT), (second_client, LIMIT + 20 * SECOND)] {
             let gave_up = tokio::time::timeout(2 * LIMIT, gave_up(&client)).await;
             let waited = gave_up.expect("waits for ever") - begin;
