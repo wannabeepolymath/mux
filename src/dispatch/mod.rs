@@ -612,6 +612,8 @@ impl Dispatcher {
             return;
         }
         self.replace_connection(backend_id, loss);
+        // For a retry that was waiting for this backend.
+        self.try_dispatch();
     }
 
     /// Reconnect a backend whose connection was lost with no request sent on
@@ -842,10 +844,11 @@ impl Dispatcher {
     /// Attempt to match queued requests with available backends.
     ///
     /// An available backend never waits while a request could use it. One that
-    /// may not have it is skipped, not waited for: its connection already
-    /// occupies as many backends as it may have streams. A discarded attempt
-    /// frees its stream at once, but not its backend, and a client could take
-    /// them all by starting and cancelling.
+    /// may not have it is skipped, not waited for: it is a retry that waits for
+    /// another backend, or its connection already occupies as many backends as
+    /// it may have streams. A discarded attempt frees its stream at once, but
+    /// not its backend, and a client could take them all by starting and
+    /// cancelling.
     fn try_dispatch(&mut self) {
         let mut idx = 0;
 
@@ -860,7 +863,8 @@ impl Dispatcher {
                 continue;
             }
             let Some(backend_id) = self.find_best_backend(next) else {
-                break; // for the requests behind it as well
+                idx += 1;
+                continue;
             };
             self.next_backend_idx = (backend_id.0 + 1) % self.backends.len();
 
@@ -930,7 +934,9 @@ impl Dispatcher {
     }
 
     /// Pick the best available backend for a request: by the first of these that
-    /// differs, and round-robin if none does.
+    /// differs, and round-robin if none does. None also if the request failed on
+    /// all of them, but not on another one that is in rotation: that is worth
+    /// waiting for, as the retries would soon be used up on a broken backend.
     fn find_best_backend(&self, request: &PendingRequest) -> Option<BackendId> {
         let tried = |backend: &BackendConn| request.tried_backends.contains(&backend.id);
         let n = self.backends.len();
@@ -957,7 +963,10 @@ impl Dispatcher {
             }
         }
 
-        best.map(|(id, _)| id)
+        let (id, (only_tried, ..)) = best?;
+        let mut backends = self.backends.iter();
+        let waits = only_tried && backends.any(|b| !tried(b) && b.is_in_rotation());
+        (!waits).then_some(id)
     }
 
     /// Spawn a connect task for the given backend with the current attempt
@@ -2221,27 +2230,161 @@ mod warm_slot_tests {
         assert!(d.live.is_empty() && d.queue.len() == 0);
     }
 
+    /// A request that has failed on backend 0.
+    fn retry_after_backend_0() -> PendingRequest {
+        let mut retry = request_with_retries(2);
+        retry.tried_backends = vec![BackendId(0)];
+        retry
+    }
+
+    /// Backend 0 is ready, and a request that failed on it is queued. Backend 1
+    /// runs the returned job, and has served a request before.
+    fn retry_next_to_a_busy_backend() -> (Dispatcher, oneshot::Receiver<SlotJob>, SlotJob) {
+        let mut d = dispatcher(2);
+        let occupy = |d: &mut Dispatcher| {
+            let mut job_rx = announce(d, 1);
+            d.handle_new_request(retry_after_backend_0());
+            job_rx.try_recv().unwrap()
+        };
+        let served = occupy(&mut d);
+        complete(&mut d, 1, served, success());
+        let occupying = occupy(&mut d);
+        let tried = announce(&mut d, 0);
+        d.handle_new_request(retry_after_backend_0());
+        (d, tried, occupying)
+    }
+
     #[tokio::test]
-    async fn retry_prefers_an_untried_backend_but_does_not_wait_for_one() {
-        for (busy, expected) in [(false, 1), (true, 0)] {
-            let mut d = dispatcher(2);
-            // By score alone it would be the first.
-            d.backends[0].scoring.record_ttfc(100.0);
-            d.backends[1].scoring.record_ttfc(900.0);
-            let mut jobs = [announce(&mut d, 0), announce(&mut d, 1)];
-            let retry = || {
-                let mut retry = request_with_retries(2);
-                retry.tried_backends = vec![BackendId(0)];
-                retry
-            };
-            if busy {
-                d.handle_new_request(retry());
-                assert!(jobs[1].try_recv().is_ok());
-            }
-            d.handle_new_request(retry());
-            assert!(jobs[expected].try_recv().is_ok(), "busy: {busy}");
-            assert_eq!(d.queue.len(), 0);
+    async fn retry_prefers_an_untried_backend() {
+        let mut d = dispatcher(2);
+        // By score alone it would be the first.
+        d.backends[0].scoring.record_ttfc(100.0);
+        d.backends[1].scoring.record_ttfc(900.0);
+        let mut jobs = [announce(&mut d, 0), announce(&mut d, 1)];
+        d.handle_new_request(retry_after_backend_0());
+        assert!(jobs[1].try_recv().is_ok());
+        assert!(jobs[0].try_recv().is_err());
+    }
+
+    /// Also while that backend reconnects after its request, and without
+    /// keeping the available one from the request behind.
+    #[tokio::test]
+    async fn retry_waits_for_an_occupied_untried_backend_and_lets_others_pass() {
+        let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
+        assert!(tried.try_recv().is_err(), "went back to the tried backend");
+        let retry = d.queue.peek_at(0).unwrap().request_id;
+
+        let other = request_with_retries(2);
+        let id = other.request_id;
+        d.handle_new_request(other);
+        let job = tried.try_recv().expect("held up by the retry");
+        assert_eq!(job.request.request_id, id);
+        complete(&mut d, 0, job, success());
+
+        let mut tried = announce(&mut d, 0);
+        d.handle_drain_started(BackendId(1));
+        d.try_dispatch();
+        assert!(tried.try_recv().is_err(), "did not wait for the drain");
+        complete(&mut d, 1, occupying, success());
+        assert!(tried.try_recv().is_err(), "did not wait for the reconnect");
+        let job = announce(&mut d, 1).try_recv().expect("not served");
+        assert_eq!(job.request.request_id, retry);
+        assert_eq!(d.queue.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_retry_takes_the_tried_backend_once_the_other_is_not_coming() {
+        for outcome in [
+            ForwardOutcome::BackendCrashed,
+            ForwardOutcome::BackendHung,
+            ForwardOutcome::SlotLost(failed()),
+        ] {
+            let label = format!("{outcome:?}");
+            let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
+            assert!(tried.try_recv().is_err(), "did not wait");
+            let retry = d.queue.peek_at(0).unwrap().request_id;
+            d.handle_cancel(occupying.request.key());
+            complete(&mut d, 1, occupying, outcome);
+            let job = tried.try_recv().expect(&label);
+            assert_eq!(job.request.request_id, retry, "{label}");
         }
+
+        // It served the request, but cannot be reached any more.
+        let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
+        complete(&mut d, 1, occupying, success());
+        assert!(tried.try_recv().is_err(), "did not wait");
+        let epoch = d.backends[1].epoch;
+        d.handle_connection_lost(BackendId(1), epoch, failed());
+        assert!(tried.try_recv().is_ok(), "waits for a failed connect");
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_wait_for_a_backend_out_of_rotation() {
+        type Setup = fn(&mut Dispatcher);
+        let setups: [(&str, u32, Setup); 5] = [
+            ("backing off", 1, |_| {}),
+            ("circuit open", FAILED_CONNECTS_TO_OPEN, |_| {}),
+            ("probe running", FAILED_CONNECTS_TO_OPEN, |d| {
+                d.handle_backend_recovered(BackendId(1));
+                assert_eq!(d.backends[1].state, BackendState::Connecting);
+            }),
+            // Cannot happen: an open circuit has no connection.
+            ("circuit open, draining", FAILED_CONNECTS_TO_OPEN, |d| {
+                d.backends[1].state = BackendState::Draining;
+            }),
+            ("circuit open, busy", FAILED_CONNECTS_TO_OPEN, |d| {
+                d.backends[1].state = BackendState::Busy;
+            }),
+        ];
+        for (label, failed_connects, setup) in setups {
+            let mut d = dispatcher(2);
+            // It served a request before that.
+            let mut job_rx = announce(&mut d, 1);
+            d.handle_new_request(request_with_retries(2));
+            let job = job_rx.try_recv().unwrap();
+            complete(&mut d, 1, job, success());
+            for _ in 0..failed_connects {
+                let epoch = d.backends[1].epoch;
+                d.handle_connection_lost(BackendId(1), epoch, failed());
+            }
+            setup(&mut d);
+            let mut tried = announce(&mut d, 0);
+            d.handle_new_request(retry_after_backend_0());
+            assert!(tried.try_recv().is_ok(), "{label}");
+        }
+    }
+
+    /// The first backend fails every request; the other is healthy, but has a
+    /// long one when the first is ready again.
+    #[tokio::test]
+    async fn retry_is_not_used_up_on_the_failing_backend_while_the_other_is_occupied() {
+        let failing = spawn_scripted_backend(|_| OnAccept::ErrorAfter(1, "GPU on fire")).await;
+        let healthy = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let mux = Mux::over_with(vec![failing, healthy], |c| {
+            c.max_retries = 2;
+            // The circuit is not what saves the request.
+            c.circuit_threshold = 20;
+        })
+        .await;
+        mux.all_ready().await;
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("long", "long until:go").await;
+        mux.wait_for(|h| h.backends[0].total_requests == 1 && h.backends[0].state == "ready")
+            .await;
+        client.start("s1", "one two").await;
+        mux.wait_for(|h| {
+            let failing = &h.backends[0];
+            let waits = failing.state == "ready" && h.queue_depth == 1;
+            failing.total_requests > 2 || failing.total_requests == 2 && waits
+        })
+        .await;
+        mux.release("go");
+        let results = client.finish(2).await;
+        assert_eq!(results["s1"].terminal["type"], "done", "{results:?}");
+        assert_eq!(results["s1"].words, ["one", "two"]);
+        assert_eq!(results["long"].terminal["type"], "done");
+        // One failure for each of the two.
+        assert_eq!(mux.health().await.backends[0].total_requests, 2);
     }
 
     #[tokio::test]
@@ -2985,14 +3128,11 @@ mod warm_slot_tests {
     #[tokio::test]
     async fn half_open_backend_gets_no_request_that_failed_on_it_if_another_can() {
         let (mut d, mut jobs) = half_open_next_to_a_better_one();
-        let retry = || {
-            let mut retry = request_with_retries(2);
-            retry.tried_backends = vec![BackendId(0)];
-            retry
-        };
-        d.handle_new_request(retry());
-        assert!(jobs[1].try_recv().is_ok());
-        d.handle_new_request(retry());
+        d.handle_new_request(retry_after_backend_0());
+        let job = jobs[1].try_recv().unwrap();
+        d.handle_new_request(retry_after_backend_0());
+        assert!(jobs[0].try_recv().is_err());
+        complete(&mut d, 1, job, ForwardOutcome::BackendCrashed);
         assert!(jobs[0].try_recv().is_ok());
     }
 

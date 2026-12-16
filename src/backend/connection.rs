@@ -8,7 +8,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::dispatch::PendingRequest;
 use crate::types::BackendId;
 
-use super::circuit::CircuitBreaker;
+use super::circuit::{CircuitBreaker, CircuitState};
 use super::scoring::BackendScoring;
 use super::state::BackendState;
 
@@ -96,6 +96,24 @@ impl BackendConn {
         #[cfg(debug_assertions)]
         self.assert_invariants();
         self.state.is_ready() && self.conn.is_some() && self.circuit.can_attempt()
+    }
+
+    /// Whether this backend can be expected to take a new request once it is done
+    /// with what it is doing. That includes the reconnect after a request it
+    /// served, as every request ends with one, but only until anything fails.
+    pub fn is_in_rotation(&self) -> bool {
+        match self.state {
+            BackendState::Ready | BackendState::Busy | BackendState::Draining => {
+                self.circuit.can_attempt()
+            }
+            BackendState::Connecting => {
+                let served_last =
+                    self.scoring.total_requests > 0 && self.circuit.consecutive_failures() == 0;
+                let closed = self.circuit.state() == CircuitState::Closed;
+                served_last && closed && self.reconnect_attempt == 0
+            }
+            BackendState::Disconnected => false,
+        }
     }
 
     /// Atomically transition Ready → Busy and take the warm slot.
