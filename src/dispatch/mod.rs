@@ -79,7 +79,7 @@ pub struct PendingRequest {
     pub channel: ClientChannel,
     pub retries_remaining: u32,
     pub created_at: Instant,
-    /// Backends already tried for this request (to avoid retrying the same one).
+    /// Backends this request failed on. A retry prefers any other one.
     pub tried_backends: Vec<BackendId>,
 }
 
@@ -803,13 +803,12 @@ impl Dispatcher {
 
     /// Attempt to match queued requests with available backends.
     ///
-    /// Walks the queue (not just the head) so a request whose exclusion list
-    /// can't be satisfied right now doesn't block requests behind it. Nor does
-    /// one whose connection already occupies as many backends as it may have
-    /// streams: a discarded attempt frees its stream at once, but not its
-    /// backend, and a client could take them all by starting and cancelling.
+    /// An available backend never waits while a request could use it. One that
+    /// may not have it is skipped, not waited for: its connection already
+    /// occupies as many backends as it may have streams. A discarded attempt
+    /// frees its stream at once, but not its backend, and a client could take
+    /// them all by starting and cancelling.
     fn try_dispatch(&mut self) {
-        let total_backends = self.backends.len();
         let mut idx = 0;
 
         while idx < self.queue.len() {
@@ -822,23 +821,10 @@ impl Dispatcher {
                 idx += 1;
                 continue;
             }
-            let exclude = next.tried_backends.clone();
-
-            // Only fall back to allowing previously-tried backends if EVERY
-            // backend has been tried (otherwise we'd dispatch back to the same
-            // failing backend while others were just temporarily busy).
-            let all_tried = exclude.len() >= total_backends;
-
-            let backend_id = if all_tried {
-                self.find_best_backend(&[])
-            } else {
-                self.find_best_backend(&exclude)
+            let Some(backend_id) = self.find_best_backend(&next.tried_backends) else {
+                break; // for the requests behind it as well
             };
-
-            let Some(backend_id) = backend_id else {
-                idx += 1;
-                continue;
-            };
+            self.next_backend_idx = (backend_id.0 + 1) % self.backends.len();
 
             let req = self
                 .queue
@@ -905,65 +891,28 @@ impl Dispatcher {
         true
     }
 
-    /// Pick the best available backend: lowest TTFC EWMA among those with
-    /// error rate < 30% and a closed/half-open circuit.
-    /// If every backend in the window is "too hot" (common under chaos), falls
-    /// back to the same score comparison without the error-rate filter so work
-    /// is never left permanently undispatchable.
-    /// Uses round-robin as tiebreaker when scores are equal.
-    /// Excludes backends in the `exclude` list (already tried for this request).
-    fn find_best_backend(&mut self, exclude: &[BackendId]) -> Option<BackendId> {
-        self.find_best_backend_filtered(exclude, true)
-            .or_else(|| self.find_best_backend_filtered(exclude, false))
-    }
-
-    /// `prefer_low_error`: when true, skip backends with recent error rate ≥ 30%.
-    fn find_best_backend_filtered(
-        &mut self,
-        exclude: &[BackendId],
-        prefer_low_error: bool,
-    ) -> Option<BackendId> {
+    /// Pick the best available backend for a request that failed on `tried`: by
+    /// the first of these that differs, and round-robin if none does.
+    fn find_best_backend(&self, tried: &[BackendId]) -> Option<BackendId> {
         let n = self.backends.len();
-        let mut best: Option<(BackendId, f64)> = None;
+        let mut best = None;
 
         for offset in 0..n {
-            let i = (self.next_backend_idx + offset) % n;
-            let backend = &mut self.backends[i];
-
-            if exclude.contains(&backend.id) {
-                continue;
-            }
+            let backend = &self.backends[(self.next_backend_idx + offset) % n];
             if !backend.is_available() {
                 continue;
             }
-            if prefer_low_error && backend.scoring.error_rate() >= 0.30 {
-                continue;
+            let ttfc = backend.scoring.ttfc_ewma_ms();
+            let rank = (
+                tried.contains(&backend.id),
+                // Under chaos all of them may be: then it makes no difference.
+                backend.scoring.error_rate() >= 0.30,
+                ttfc == 0.0, // no data
+                ttfc,
+            );
+            if best.is_none_or(|(_, best_rank)| rank < best_rank) {
+                best = Some((backend.id, rank));
             }
-
-            let score = backend.scoring.ttfc_ewma_ms();
-
-            let dominated = match &best {
-                None => false,
-                Some((_, best_score)) => {
-                    if score == 0.0 && *best_score == 0.0 {
-                        true // both have no data, keep first found (round-robin)
-                    } else if score == 0.0 {
-                        true // no data vs real data, prefer real data
-                    } else if *best_score == 0.0 {
-                        false // real data vs no data, prefer real data
-                    } else {
-                        score >= *best_score
-                    }
-                }
-            };
-
-            if !dominated {
-                best = Some((backend.id, score));
-            }
-        }
-
-        if let Some((id, _)) = best {
-            self.next_backend_idx = (id.0 + 1) % n;
         }
 
         best.map(|(id, _)| id)
@@ -2158,11 +2107,24 @@ mod warm_slot_tests {
         }
     }
 
+    /// Its connection has as many attempts on backends as it may have streams.
+    fn occupy_all_it_may(d: &mut Dispatcher, request: &PendingRequest) {
+        for _ in 0..d.config.max_streams_per_conn {
+            let discarded = InFlight {
+                key: request.key(),
+                backend_id: BackendId(2),
+                cancel_tx: watch::channel(true).0,
+                channel: request.channel.clone(),
+            };
+            d.discarding.insert(RequestId::next(), discarded);
+        }
+    }
+
     #[tokio::test]
     async fn request_behind_a_blocked_one_also_moves_on_from_a_dead_slot() {
         let mut d = dispatcher(3);
-        let mut blocked = request_with_retries(3);
-        blocked.tried_backends = vec![BackendId(0), BackendId(1)];
+        let blocked = request_with_retries(3);
+        occupy_all_it_may(&mut d, &blocked);
         d.handle_new_request(blocked);
         let request = request_with_retries(3);
         let id = request.request_id;
@@ -2177,6 +2139,67 @@ mod warm_slot_tests {
         assert!(tried, "the dead slot was not tried");
         assert_eq!(live.try_recv().unwrap().request.request_id, id);
         assert_eq!(d.queue.len(), 1);
+    }
+
+    /// It failed on the first backend, the second refused it and is gone since.
+    #[tokio::test]
+    async fn retry_is_served_by_the_tried_backend_when_the_other_is_gone() {
+        let failing_once = |n| match n {
+            0 => OnAccept::ErrorAfter(1, "GPU on fire"),
+            _ => OnAccept::Serve,
+        };
+        let refusing = |n| match n {
+            0 => OnAccept::ErrorAfter(0, "Worker busy — one request at a time"),
+            _ => OnAccept::Refuse("Worker unavailable (restarting)"),
+        };
+        let backends = vec![
+            spawn_scripted_backend(failing_once).await,
+            spawn_scripted_backend(refusing).await,
+        ];
+        let mux = Mux::over(backends).await;
+        mux.all_ready().await;
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("s1", "one two").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+        let starts = |b: &FakeBackend| b.seen.lock().unwrap().starts;
+        assert_eq!([0, 1].map(|b| starts(&mux.backends[b])), [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn retry_charged_for_lost_slots_does_not_wait_for_an_unreachable_backend() {
+        let mut d = dispatcher(2);
+        d.handle_new_request(request_with_retries(3));
+        for _ in 0..=MAX_FREE_RETURNS {
+            lose_slot(&mut d, true);
+        }
+        assert_eq!(d.queue.peek_at(0).unwrap().tried_backends, [BackendId(0)]);
+        let job = announce(&mut d, 0).try_recv().expect("waits next to it");
+        complete(&mut d, 0, job, success());
+        assert!(d.live.is_empty() && d.queue.len() == 0);
+    }
+
+    #[tokio::test]
+    async fn retry_prefers_an_untried_backend_but_does_not_wait_for_one() {
+        for (busy, expected) in [(false, 1), (true, 0)] {
+            let mut d = dispatcher(2);
+            // By score alone it would be the first.
+            d.backends[0].scoring.record_ttfc(100.0);
+            d.backends[1].scoring.record_ttfc(900.0);
+            let mut jobs = [announce(&mut d, 0), announce(&mut d, 1)];
+            let retry = || {
+                let mut retry = request_with_retries(2);
+                retry.tried_backends = vec![BackendId(0)];
+                retry
+            };
+            if busy {
+                d.handle_new_request(retry());
+                assert!(jobs[1].try_recv().is_ok());
+            }
+            d.handle_new_request(retry());
+            assert!(jobs[expected].try_recv().is_ok(), "busy: {busy}");
+            assert_eq!(d.queue.len(), 0);
+        }
     }
 
     #[tokio::test]
