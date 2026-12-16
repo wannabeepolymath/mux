@@ -903,13 +903,12 @@ impl Dispatcher {
             if !backend.is_available() {
                 continue;
             }
-            let ttfc = backend.scoring.ttfc_ewma_ms();
             let rank = (
                 tried.contains(&backend.id),
                 // Under chaos all of them may be: then it makes no difference.
                 backend.scoring.error_rate() >= 0.30,
-                ttfc == 0.0, // no data
-                ttfc,
+                // 0 without a sample: it comes first, so that it gets one.
+                backend.scoring.ttfc_ewma_ms(),
             );
             if best.is_none_or(|(_, best_rank)| rank < best_rank) {
                 best = Some((backend.id, rank));
@@ -2201,6 +2200,44 @@ mod warm_slot_tests {
             assert!(jobs[expected].try_recv().is_ok(), "busy: {busy}");
             assert_eq!(d.queue.len(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn light_traffic_reaches_every_backend() {
+        let mux = crate::test_support::spawn_mux(8).await;
+        mux.all_ready().await;
+        for _ in 0..8 {
+            request_succeeds_first_time(&mux).await;
+            mux.all_ready().await;
+        }
+        let starts = mux.backends.iter().map(|b| b.seen.lock().unwrap().starts);
+        assert_eq!(starts.collect::<Vec<_>>(), [1; 8]);
+    }
+
+    /// The order in which backends with these scores, in ms, get the next
+    /// requests. 0 is for one without a sample.
+    fn order(ttfc: &[f64]) -> Vec<usize> {
+        let mut d = dispatcher(ttfc.len());
+        let mut jobs = Vec::new();
+        for (i, ms) in ttfc.iter().enumerate() {
+            if *ms > 0.0 {
+                d.backends[i].scoring.record_ttfc(*ms);
+            }
+            jobs.push(announce(&mut d, i));
+        }
+        let next = |_| {
+            d.handle_new_request(request_with_retries(0));
+            jobs.iter_mut().position(|j| j.try_recv().is_ok()).unwrap()
+        };
+        ttfc.iter().map(next).collect()
+    }
+
+    #[tokio::test]
+    async fn unmeasured_backends_come_first_and_then_the_fastest() {
+        assert_eq!(order(&[900.0, 0.0]), [1, 0]);
+        assert_eq!(order(&[1.0, 0.0, 900.0, 0.0]), [1, 3, 0, 2]);
+        assert_eq!(order(&[300.0, 200.0, 100.0, 250.0]), [2, 1, 3, 0]);
+        assert_eq!(order(&[200.0, 200.0, 200.0]), [0, 1, 2]);
     }
 
     #[tokio::test]
