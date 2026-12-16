@@ -1,13 +1,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::future::poll_immediate;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::backend::{BackendWs, ConnectionLoss};
+use crate::backend::{BackendWs, ConnectionLoss, clip};
 use crate::client::router::ClientChannel;
 use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
@@ -22,7 +21,8 @@ pub enum ForwardOutcome {
         ttfc: Duration,
         audio_duration: f64,
     },
-    /// The connection was gone before `start` was sent: not the request's doing.
+    /// The connection was gone before all of `start` was written, so the
+    /// backend cannot have begun the request.
     SlotLost(ConnectionLoss),
     BackendCrashed,
     BackendHung,
@@ -147,22 +147,10 @@ async fn do_forward(
         "text": text,
         "speaker_id": speaker_id,
     });
-    let mut send = ws.send(Message::Text(start_json.to_string().into()));
-    let sent = match poll_immediate(&mut send).await {
-        // Failed on the first write: the connection was already dead.
-        Some(Err(e)) => {
-            return ForwardOutcome::SlotLost(ConnectionLoss::Closed(format!("send start: {e}")));
-        }
-        Some(Ok(())) => Ok(()),
-        // Part of the frame is out, so a failure from here on is charged: a
-        // `start` too big for every backend must run out of retries.
-        None => send.await,
-    };
-    if let Err(e) = sent {
-        tracing::warn!(stream = %stream_id, "send start failed: {e}");
-        notify_drain_started(dispatch_tx, backend_id).await;
-        drain_close(ws, drain_timeout).await;
-        return ForwardOutcome::BackendCrashed;
+    let start = Message::Text(start_json.to_string().into());
+    if let Err(e) = ws.send(start).await {
+        // However much of it is out: no backend begins an incomplete message.
+        return ForwardOutcome::SlotLost(ConnectionLoss::Closed(format!("send start: {e}")));
     }
 
     let request_start = Instant::now();
@@ -252,12 +240,12 @@ async fn do_forward(
                                     if message.to_lowercase().contains("busy") {
                                         return ForwardOutcome::BackendBusy;
                                     }
-                                    return ForwardOutcome::BackendError(message);
+                                    return ForwardOutcome::BackendError(clip(&message).into());
                                 }
                                 BackendMessage::Unknown(raw) => {
                                     notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
-                                    return ForwardOutcome::MalformedResponse(raw);
+                                    return ForwardOutcome::MalformedResponse(clip(&raw).into());
                                 }
                             }
                         }
@@ -313,35 +301,50 @@ async fn notify_drain_started(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::request;
+    use crate::backend::connection::MAX_DETAIL_BYTES;
+    use crate::test_support::{WAIT, request};
+    use futures_util::future::poll_immediate;
+    use std::pin::pin;
     use std::task::{Context, Wake, Waker};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::sync::Notify;
+    use tokio::task::consume_budget;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-    /// Run `text` against a backend that resets the connection after `delay`
-    /// without reading; the attempt itself starts 50 ms after the handshake.
-    async fn attempt_on_reset(text: String, delay: Duration) -> ForwardOutcome {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}/v1/ws/speech", listener.local_addr().unwrap());
-        tokio::spawn(async move {
+    type BackendEnd = WebSocketStream<TcpStream>;
+
+    /// A connection and the backend's end of it. The kernel holds little of
+    /// what is written: the buffers have a fixed size, far below a megabyte.
+    async fn connection() -> (BackendWs, BackendEnd) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(1 << 14).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(1 << 14).unwrap();
+        let tcp = MaybeTlsStream::Plain(socket.connect(addr).await.unwrap());
+        let url = format!("ws://{addr}/v1/ws/speech");
+        let (ws, backend) = tokio::join!(tokio_tungstenite::client_async(&url, tcp), async {
             let (tcp, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-            tokio::time::sleep(delay).await;
-            // Dropping it now sends a reset. Deprecated because it blocks the
-            // drop, which zero does not.
-            #[allow(deprecated)]
-            ws.get_ref().set_linger(Some(Duration::ZERO)).unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
         });
-        let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        (ws.unwrap().0, backend)
+    }
+
+    fn reset(backend: BackendEnd) {
+        backend.get_ref().set_zero_linger().unwrap();
+    }
+
+    async fn attempt(ws: BackendWs, text: &str) -> ForwardOutcome {
         let mut request = request();
-        request.text = text;
+        request.text = text.into();
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let metrics = Arc::new(Metrics::new().unwrap());
-        let (hang, drain) = (Duration::from_secs(5), Duration::from_millis(1));
+        let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
         let id = BackendId(0);
-        run_forwarding(
+        let run = run_forwarding(
             id,
             ws,
             request,
@@ -350,23 +353,83 @@ mod tests {
             cancel_rx,
             metrics,
             dispatch_tx,
-        )
-        .await
-        .outcome
+        );
+        let result = tokio::time::timeout(WAIT, run).await;
+        result.expect("attempt stuck").outcome
+    }
+
+    /// Whether the first poll of the write fails, writes nothing or writes a
+    /// part says nothing about the request: without its `start` complete, no
+    /// backend has begun it.
+    #[tokio::test]
+    async fn start_that_cannot_be_written_is_a_lost_slot_whatever_the_first_poll_did() {
+        // The reset has arrived: the first poll fails, or, with the task's
+        // budget used up, does nothing.
+        for budget_left in [true, false] {
+            let (ws, backend) = connection().await;
+            reset(backend);
+            let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+                unreachable!("not a plain connection");
+            };
+            while tcp.peek(&mut [0]).await.is_ok() {}
+            if !budget_left {
+                while poll_immediate(pin!(consume_budget())).await.is_some() {}
+            }
+            let dead = attempt(ws, "hi").await;
+            assert!(
+                matches!(dead, ForwardOutcome::SlotLost(_)),
+                "budget_left={budget_left}: {dead:?}"
+            );
+        }
+
+        // Part of the `start` has arrived, and the rest does not fit.
+        let (ws, backend) = connection().await;
+        let big = "x".repeat(8 << 20);
+        let (partial, ()) = tokio::join!(attempt(ws, &big), async {
+            assert_eq!(backend.get_ref().peek(&mut [0]).await.unwrap(), 1);
+            reset(backend);
+        });
+        assert!(
+            matches!(partial, ForwardOutcome::SlotLost(_)),
+            "{partial:?}"
+        );
     }
 
     #[tokio::test]
-    async fn only_a_connection_dead_before_start_is_a_lost_slot() {
-        let dead = attempt_on_reset("hi".into(), Duration::ZERO).await;
-        assert!(matches!(dead, ForwardOutcome::SlotLost(_)), "{dead:?}");
+    async fn connection_lost_after_a_complete_start_is_a_crash() {
+        for size in [2, 1 << 20] {
+            let (ws, mut backend) = connection().await;
+            let text = "x".repeat(size);
+            let (outcome, ()) = tokio::join!(attempt(ws, &text), async {
+                let start = backend.next().await.unwrap().unwrap();
+                assert!(start.is_text());
+                reset(backend);
+            });
+            assert!(
+                matches!(outcome, ForwardOutcome::BackendCrashed),
+                "{size} bytes: {outcome:?}"
+            );
+        }
+    }
 
-        // Reset while a `start` too big for the socket buffers is going out.
-        let big = "x".repeat(16 << 20);
-        let partial = attempt_on_reset(big, Duration::from_millis(150)).await;
-        assert!(
-            matches!(partial, ForwardOutcome::BackendCrashed),
-            "{partial:?}"
-        );
+    #[tokio::test]
+    async fn backend_text_is_kept_only_up_to_the_limit() {
+        let huge = "é".repeat(2 << 20);
+        let error = serde_json::json!({"type": "error", "message": huge}).to_string();
+        for text in [huge, error] {
+            let (ws, mut backend) = connection().await;
+            let (outcome, ()) = tokio::join!(attempt(ws, "hi"), async {
+                backend.next().await.unwrap().unwrap();
+                backend.send(Message::text(text)).await.unwrap();
+            });
+            match outcome {
+                ForwardOutcome::MalformedResponse(s) | ForwardOutcome::BackendError(s) => {
+                    assert!(s.starts_with("éé"));
+                    assert!(s.len() <= MAX_DETAIL_BYTES, "{}", s.len());
+                }
+                _ => panic!("{outcome:?}"),
+            }
+        }
     }
 
     /// A waker that drops the cancel sender together with its last clone.

@@ -98,6 +98,13 @@ struct InFlight {
     channel: ClientChannel,
 }
 
+/// How often a request may lose its connection before `start` was sent without
+/// being charged for it. That takes a request crossing a backend's close, so
+/// more than a few in a row are no coincidence: from then on each one costs a
+/// retry and counts for the backend, or a `start` that cannot be written
+/// anywhere would go round forever.
+const MAX_FREE_RETURNS: u32 = 3;
+
 // ── Dispatcher actor ────────────────────────────────────────────────────
 
 pub struct Dispatcher {
@@ -111,6 +118,9 @@ pub struct Dispatcher {
     next_backend_idx: usize,
     /// In-flight requests with their cancellation handles.
     in_flight: HashMap<RequestId, InFlight>,
+    /// How often each request came back uncharged, see `MAX_FREE_RETURNS`.
+    /// Requests that ended go when the next one is counted.
+    free_returns: HashMap<RequestId, u32>,
     /// Every request that is queued or in flight, by the name its client knows
     /// it by. An entry goes away when the request reaches a terminal state; a
     /// cancel is terminal at once, so the id is reusable while the cancelled
@@ -155,6 +165,7 @@ impl Dispatcher {
             active_streams: 0,
             next_backend_idx: 0,
             in_flight: HashMap::new(),
+            free_returns: HashMap::new(),
             live: HashMap::new(),
             shutting_down: false,
             drain_done_tx: None,
@@ -386,7 +397,7 @@ impl Dispatcher {
                 self.active_streams = self.active_streams.saturating_sub(1);
                 self.metrics.active_streams.set(self.active_streams as i64);
                 if wanted {
-                    self.requeue(result.into_request());
+                    self.return_request(backend_id, result.into_request());
                 }
                 self.replace_connection(backend_id, loss);
             }
@@ -434,27 +445,6 @@ impl Dispatcher {
             | ForwardOutcome::BackendHung
             | ForwardOutcome::MalformedResponse(_)
             | ForwardOutcome::BackendError(_) => {
-                let circuit_just_opened = {
-                    let backend = &mut self.backends[backend_idx];
-                    backend.scoring.record_result(false);
-                    let penalty_ms = self.config.hang_timeout.as_secs_f64() * 1000.0;
-                    backend.scoring.record_ttfc(penalty_ms);
-                    let was_closed_or_half_open = backend.circuit.can_attempt();
-                    backend.circuit.record_failure();
-                    let just_opened = was_closed_or_half_open
-                        && matches!(
-                            backend.circuit.state(),
-                            crate::backend::circuit::CircuitState::Open,
-                        );
-                    backend.state = BackendState::Disconnected;
-                    backend.conn = None;
-                    self.metrics
-                        .set_backend_state(&backend.addr.to_string(), backend.state.name());
-                    just_opened
-                };
-                self.active_streams = self.active_streams.saturating_sub(1);
-                self.metrics.active_streams.set(self.active_streams as i64);
-
                 let reason = match &result.outcome {
                     ForwardOutcome::BackendCrashed => "crashed".to_string(),
                     ForwardOutcome::BackendHung => "hung".to_string(),
@@ -462,65 +452,11 @@ impl Dispatcher {
                     ForwardOutcome::BackendError(s) => format!("error: {s}"),
                     _ => "unknown".to_string(),
                 };
-
-                tracing::warn!(
-                    stream = %result.stream_id,
-                    backend = %result.backend_id,
-                    retries_left = result.retries_remaining,
-                    reason = %reason,
-                    "forwarding failed"
-                );
-
-                if !wanted {
-                    tracing::debug!(stream = %result.stream_id, "stream already ended, not retrying");
-                } else if result.retries_remaining > 0 {
-                    self.metrics
-                        .requests_total
-                        .with_label_values(&["retry"])
-                        .inc();
-                    let mut tried = result.tried_backends;
-                    if !tried.contains(&result.backend_id) {
-                        tried.push(result.backend_id);
-                    }
-                    let retry = PendingRequest {
-                        conn_id: result.conn_id,
-                        request_id: result.request_id,
-                        stream_id: result.stream_id,
-                        text: result.text,
-                        speaker_id: result.speaker_id,
-                        channel: result.channel,
-                        retries_remaining: result.retries_remaining - 1,
-                        created_at: result.created_at,
-                        tried_backends: tried,
-                    };
-                    self.requeue(retry);
-                } else {
-                    self.metrics
-                        .requests_total
-                        .with_label_values(&["error"])
-                        .inc();
-                    let err = ServerMessage::Error {
-                        stream_id: result.stream_id.0.clone(),
-                        message: format!(
-                            "backend unavailable after {} retries",
-                            self.config.max_retries
-                        ),
-                    };
-                    result
-                        .channel
-                        .push_terminal(&result.stream_id, err.to_json());
-                }
-
-                if circuit_just_opened {
-                    tracing::info!(
-                        backend = %result.backend_id,
-                        cooldown = ?self.config.circuit_cooldown,
-                        "circuit opened; scheduling recovery timer"
-                    );
-                    self.spawn_circuit_cooldown_timer(result.backend_id);
-                } else {
-                    self.spawn_reconnect_after_failure(result.backend_id);
-                }
+                let backend_id = result.backend_id;
+                self.active_streams = self.active_streams.saturating_sub(1);
+                self.metrics.active_streams.set(self.active_streams as i64);
+                self.charge_failure(backend_id, result.into_request(), wanted, &reason);
+                self.spawn_reconnect_after_failure(backend_id);
             }
 
             ForwardOutcome::ClientGone => {
@@ -564,6 +500,96 @@ impl Dispatcher {
 
         self.try_dispatch();
         self.maybe_signal_drain_complete();
+    }
+
+    /// Count a failed attempt against the backend, and against the request if
+    /// its client still waits: that is retried, or ended with an error if it has
+    /// no retries left. Reconnecting the backend is up to the caller.
+    fn charge_failure(
+        &mut self,
+        backend_id: BackendId,
+        mut request: PendingRequest,
+        wanted: bool,
+        reason: &str,
+    ) {
+        let backend = &mut self.backends[backend_id.0];
+        backend.scoring.record_result(false);
+        let penalty_ms = self.config.hang_timeout.as_secs_f64() * 1000.0;
+        backend.scoring.record_ttfc(penalty_ms);
+        let was_closed_or_half_open = backend.circuit.can_attempt();
+        backend.circuit.record_failure();
+        let circuit_just_opened =
+            was_closed_or_half_open && matches!(backend.circuit.state(), CircuitState::Open);
+        backend.state = BackendState::Disconnected;
+        backend.conn = None;
+        self.metrics
+            .set_backend_state(&backend.addr.to_string(), backend.state.name());
+
+        tracing::warn!(
+            stream = %request.stream_id,
+            backend = %backend_id,
+            retries_left = request.retries_remaining,
+            reason = %reason,
+            "forwarding failed"
+        );
+
+        if !wanted {
+            tracing::debug!(stream = %request.stream_id, "stream already ended, not retrying");
+        } else if request.retries_remaining > 0 {
+            self.metrics
+                .requests_total
+                .with_label_values(&["retry"])
+                .inc();
+            if !request.tried_backends.contains(&backend_id) {
+                request.tried_backends.push(backend_id);
+            }
+            request.retries_remaining -= 1;
+            self.requeue(request);
+        } else {
+            self.live.remove(&request.key());
+            self.metrics
+                .requests_total
+                .with_label_values(&["error"])
+                .inc();
+            let err = ServerMessage::Error {
+                stream_id: request.stream_id.0.clone(),
+                message: format!(
+                    "backend unavailable after {} retries",
+                    self.config.max_retries
+                ),
+            };
+            request
+                .channel
+                .push_terminal(&request.stream_id, err.to_json());
+            // Without an attempt left, no completion will do it.
+            self.maybe_signal_drain_complete();
+        }
+
+        if circuit_just_opened {
+            tracing::info!(
+                backend = %backend_id,
+                cooldown = ?self.config.circuit_cooldown,
+                "circuit opened; scheduling recovery timer"
+            );
+            self.spawn_circuit_cooldown_timer(backend_id);
+        }
+    }
+
+    /// Take back a request whose connection was gone before `start` was sent:
+    /// unchanged, or as a failure once it used up its `MAX_FREE_RETURNS`.
+    fn return_request(&mut self, backend_id: BackendId, request: PendingRequest) {
+        let id = request.request_id;
+        self.live.insert(request.key(), id);
+        let live = &self.live;
+        self.free_returns
+            .retain(|counted, _| live.values().any(|id| id == counted));
+        let returns = self.free_returns.entry(id).or_insert(0);
+        if *returns < MAX_FREE_RETURNS {
+            *returns += 1;
+            self.requeue(request);
+        } else {
+            self.charge_failure(backend_id, request, true, "lost before start too often");
+        }
     }
 
     /// Put a request back at the head of the queue for another attempt.
@@ -908,7 +934,7 @@ impl Dispatcher {
             backend.state = BackendState::Disconnected;
             self.metrics
                 .set_backend_state(&backend_addr_str, backend.state.name());
-            self.requeue(job.request);
+            self.return_request(backend_id, job.request);
             return false;
         }
 
@@ -2092,6 +2118,88 @@ mod warm_slot_tests {
         refusing.wait_for(|seen| !seen.accepted.is_empty()).await;
         let accepted = refusing.seen.lock().unwrap().accepted[0];
         assert!(accepted - lost_at >= BACKOFFS[0], "no backoff");
+    }
+
+    /// Lose backend 0's slot with the only queued request: after the hand-off,
+    /// or found dead at it.
+    fn lose_slot(d: &mut Dispatcher, after_hand_off: bool) {
+        if after_hand_off {
+            let job = announce(d, 0).try_recv().unwrap();
+            complete(d, 0, job, ForwardOutcome::SlotLost(closed()));
+        } else {
+            let epoch = d.backends[0].epoch;
+            let (dead, _) = oneshot::channel();
+            d.handle_connection_established(BackendId(0), epoch, dead);
+            d.backends[0].ready_since = Instant::now().checked_sub(MIN_READY_TIME);
+            d.handle_connection_lost(BackendId(0), epoch, closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_slots_are_free_up_to_the_limit_and_then_cost_a_retry_each() {
+        for after_hand_off in [true, false] {
+            let mut d = dispatcher(1);
+            d.handle_new_request(request_with_retries(2));
+            for n in 1..=MAX_FREE_RETURNS {
+                lose_slot(&mut d, after_hand_off);
+                let head = d.queue.peek_at(0).unwrap();
+                assert_eq!(head.retries_remaining, 2, "charged for loss {n}");
+                assert!(head.tried_backends.is_empty());
+                assert_clean(&d, 0);
+            }
+            for charged in 1..=2 {
+                lose_slot(&mut d, after_hand_off);
+                let head = d.queue.peek_at(0).unwrap();
+                assert_eq!(head.retries_remaining, 2 - charged);
+                assert_eq!(head.tried_backends, [BackendId(0)]);
+                assert_eq!(d.backends[0].circuit.consecutive_failures(), charged);
+                assert_eq!(d.backends[0].scoring.total_requests, charged as u64);
+                assert_eq!(d.backends[0].state, BackendState::Connecting);
+            }
+            lose_slot(&mut d, after_hand_off);
+            assert_eq!((d.queue.len(), d.live.len(), d.active_streams), (0, 0, 0));
+            let count = |status| d.metrics.requests_total.with_label_values(&[status]).get();
+            assert_eq!((count("retry"), count("error")), (2, 1));
+            // The third failure in a row opened the circuit.
+            assert_eq!(d.backends[0].circuit.state(), CircuitState::Open);
+            assert_eq!(d.backends[0].state, BackendState::Disconnected);
+        }
+    }
+
+    /// The last request can end at a hand-off, with no attempt left to complete.
+    #[tokio::test]
+    async fn request_that_ends_at_a_hand_off_completes_the_shutdown_drain() {
+        let mut d = dispatcher(1);
+        let mut job_rx = announce(&mut d, 0);
+        d.handle_new_request(request_with_retries(0));
+        let (done_tx, mut done_rx) = oneshot::channel();
+        d.handle_begin_shutdown(done_tx);
+        let job = job_rx.try_recv().unwrap();
+        complete(&mut d, 0, job, ForwardOutcome::SlotLost(closed()));
+        for _ in 1..MAX_FREE_RETURNS {
+            lose_slot(&mut d, false);
+        }
+        assert!(done_rx.try_recv().is_err(), "a request is still queued");
+        lose_slot(&mut d, false);
+        assert_eq!(d.live.len(), 0);
+        assert!(done_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn every_request_has_its_own_free_returns() {
+        let mut d = dispatcher(1);
+        for _ in 0..3 {
+            d.handle_new_request(request_with_retries(3));
+            for _ in 0..MAX_FREE_RETURNS {
+                lose_slot(&mut d, true);
+            }
+            assert_eq!(d.queue.peek_at(0).unwrap().retries_remaining, 3);
+            assert_clean(&d, 0);
+            assert_eq!(d.free_returns.len(), 1, "kept for a request that ended");
+            let job = announce(&mut d, 0).try_recv().unwrap();
+            let outcome = ForwardOutcome::Cancelled;
+            complete(&mut d, 0, job, outcome);
+        }
     }
 
     #[tokio::test]
