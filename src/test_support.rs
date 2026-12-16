@@ -23,7 +23,7 @@ use crate::types::{ConnId, RequestId, StreamId};
 
 /// How long the helpers wait for something that must happen. Only a failing
 /// test waits this long, so it can be generous to a loaded machine.
-const WAIT: Duration = Duration::from_secs(10);
+pub const WAIT: Duration = Duration::from_secs(10);
 
 /// The hang timeout is longer than `WAIT`: a test whose backend is silent
 /// cannot be rescued by hang detection.

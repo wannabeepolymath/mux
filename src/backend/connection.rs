@@ -35,6 +35,15 @@ pub enum ConnectionLoss {
     Closed(String),
 }
 
+/// Longest piece of text from a backend that is kept or logged, in bytes. Enough
+/// for any error message worth reading; a frame may carry 64 MiB.
+pub const MAX_DETAIL_BYTES: usize = 256;
+
+/// The start of `text`, at most `MAX_DETAIL_BYTES` of it.
+pub fn clip(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_DETAIL_BYTES)]
+}
+
 /// Represents a single backend worker and all its associated metadata.
 pub struct BackendConn {
     pub id: BackendId,

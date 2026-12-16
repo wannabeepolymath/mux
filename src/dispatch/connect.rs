@@ -1,15 +1,17 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use tokio::net::TcpStream;
+use futures_util::future::poll_immediate;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::MaybeTlsStream;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::DispatchEvent;
-use crate::backend::{BackendWs, ConnectionLoss, SlotJob};
+use crate::backend::{BackendWs, ConnectionLoss, SlotJob, clip};
 use crate::config::Config;
 use crate::forward::{self, ForwardOutcome, ForwardResult};
 use crate::metrics::Metrics;
@@ -60,6 +62,25 @@ fn jitter_pct(center_ms: u64, pct: u64) -> i64 {
 /// straight away; this only has to outlast that.
 const SETTLE_WINDOW: Duration = Duration::from_millis(10);
 
+/// Most Pings and Pongs an idle connection may send in one second. Keepalives
+/// come seconds apart; this leaves room for a few that a stall held back.
+const MAX_IDLE_FRAMES: u32 = 20;
+
+/// Limit on what one backend socket may have waiting to be written. By default
+/// there is none, and every Ping of a backend that does not read adds a Pong.
+/// Room for the largest `start`: a client frame is at most 16 MiB, and its text
+/// does not grow on the way.
+const MAX_WRITE_BUFFER: usize = 17 << 20;
+
+/// Open a WebSocket connection to a backend.
+async fn open(addr: SocketAddr) -> Result<BackendWs, WsError> {
+    let url = format!("ws://{addr}/v1/ws/speech");
+    // No Nagle, for low TTFC.
+    let config = WebSocketConfig::default().max_write_buffer_size(MAX_WRITE_BUFFER);
+    let (ws, _response) = connect_async_with_config(&url, Some(config), true).await?;
+    Ok(ws)
+}
+
 /// Own one connection to a backend for its whole life: connect, announce the
 /// warm slot, keep the idle connection alive, then run the one request it gets.
 /// Reports exactly one of `ConnectionLost` (it never got a request) and
@@ -81,12 +102,8 @@ pub async fn connect_task(
         tokio::time::sleep(backoff).await;
     }
 
-    let url = format!("ws://{addr}/v1/ws/speech");
-    let connect = tokio_tungstenite::connect_async(&url);
-    let error = match tokio::time::timeout(config.connect_timeout, connect).await {
-        Ok(Ok((mut ws, _resp))) => {
-            // Disable Nagle for low TTFC.
-            nodelay_backend_stream(ws.get_ref());
+    let error = match tokio::time::timeout(config.connect_timeout, open(addr)).await {
+        Ok(Ok(mut ws)) => {
             let settle = tokio::time::timeout(SETTLE_WINDOW, watch_idle(&mut ws));
             let Ok(loss) = settle.await else {
                 let (slot, job_rx) = oneshot::channel();
@@ -127,31 +144,45 @@ async fn run_slot(
     metrics: Arc<Metrics>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
 ) {
-    let job = tokio::select! {
-        // The socket first: a loss that is already visible beats a request.
+    let (job, loss) = tokio::select! {
+        // The request first: a backend that keeps the socket readable must not
+        // keep it waiting. A loss that is already visible still beats it.
         biased;
+        job = &mut job_rx => {
+            let Ok(job) = job else {
+                // The dispatcher dropped the slot, or is gone itself.
+                forward::active_close(&mut ws, config.drain_timeout).await;
+                return;
+            };
+            (Some(job), visible_loss(&mut ws).await)
+        }
         loss = watch_idle(&mut ws) => {
             // Closing the channel settles the race with a dispatch: either the
             // job is already here and goes back, or the dispatcher's send fails.
             job_rx.close();
-            let report = match job_rx.try_recv() {
-                Ok(job) => DispatchEvent::StreamCompleted(ForwardResult::new(
+            (job_rx.try_recv().ok(), Some(loss))
+        }
+    };
+    let SlotJob { request, cancel_rx } = match (job, loss) {
+        (Some(job), None) => job,
+        (job, loss) => {
+            let loss = loss.expect("a slot without a job was lost");
+            let report = match job {
+                Some(job) => DispatchEvent::StreamCompleted(ForwardResult::new(
                     backend_id,
                     job.request,
                     ForwardOutcome::SlotLost(loss),
                 )),
-                Err(_) => DispatchEvent::ConnectionLost { backend_id, epoch, loss },
+                None => DispatchEvent::ConnectionLost {
+                    backend_id,
+                    epoch,
+                    loss,
+                },
             };
             let _ = dispatch_tx.send(report).await;
             forward::drain_close(&mut ws, config.drain_timeout).await;
             return;
         }
-        job = &mut job_rx => job,
-    };
-    let Ok(SlotJob { request, cancel_rx }) = job else {
-        // The dispatcher dropped the slot, or is gone itself.
-        forward::active_close(&mut ws, config.drain_timeout).await;
-        return;
     };
 
     let result = forward::run_forwarding(
@@ -174,74 +205,329 @@ async fn run_slot(
 /// what answers a Ping: tungstenite queues the Pong and writes it on the next
 /// read. Cancel-safe.
 async fn watch_idle(ws: &mut BackendWs) -> ConnectionLoss {
+    let (mut second, mut frames) = (Instant::now(), 0);
     loop {
-        return match ws.next().await {
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            Some(Ok(Message::Text(text))) => {
-                ConnectionLoss::Failed(format!("before start: {text}"))
-            }
-            Some(Ok(Message::Close(_))) | None => {
-                ConnectionLoss::Closed("closed by backend".into())
-            }
-            Some(Ok(_)) => ConnectionLoss::Failed("before start: binary frame".into()),
-            Some(Err(e)) => ConnectionLoss::Closed(format!("ws error: {e}")),
-        };
+        if let Some(loss) = loss_before_start(ws.next().await) {
+            return loss;
+        }
+        if second.elapsed() >= Duration::from_secs(1) {
+            (second, frames) = (Instant::now(), 0);
+        }
+        frames += 1;
+        if frames > MAX_IDLE_FRAMES {
+            return ConnectionLoss::Failed("before start: flood of control frames".into());
+        }
     }
 }
 
-fn nodelay_backend_stream(stream: &MaybeTlsStream<TcpStream>) {
-    if let MaybeTlsStream::Plain(tcp) = stream {
-        let _ = tcp.set_nodelay(true);
+/// The loss among the frames that have already arrived, if there is one. Looks
+/// at a limited number and never waits: a request does.
+async fn visible_loss(ws: &mut BackendWs) -> Option<ConnectionLoss> {
+    for _ in 0..=MAX_IDLE_FRAMES {
+        let loss = loss_before_start(poll_immediate(ws.next()).await?);
+        if loss.is_some() {
+            return loss;
+        }
     }
+    None
+}
+
+/// What reading `frame` before `start` was sent says about the connection. Only
+/// Pings and Pongs leave it usable, and only a Close or EOF is an ordinary end.
+fn loss_before_start(frame: Option<Result<Message, WsError>>) -> Option<ConnectionLoss> {
+    let error = match frame {
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => return None,
+        Some(Ok(Message::Close(_)))
+        | Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)))
+        | None => return Some(ConnectionLoss::Closed("closed by backend".into())),
+        Some(Ok(Message::Text(text))) => format!("before start: {}", clip(&text)),
+        Some(Ok(_)) => "before start: binary frame".into(),
+        Some(Err(e)) => format!("ws error: {e}"),
+    };
+    Some(ConnectionLoss::Failed(error))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{OnAccept, config, request, spawn_scripted_backend};
+    use crate::backend::connection::MAX_DETAIL_BYTES;
+    use crate::dispatch::PendingRequest;
+    use crate::test_support::{WAIT, config, request};
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-    /// Both ends of the hand-off race, on a socket whose close has already
-    /// arrived: the task must notice it before it sends `start`.
+    /// A connection opened as `connect_task` does, and the backend's end of it.
+    async fn connection() -> (BackendWs, WebSocketStream<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (ws, backend) = tokio::join!(open(listener.local_addr().unwrap()), async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        (ws.unwrap(), backend)
+    }
+
+    /// Wait until `bytes` from the backend, or its FIN, can be read.
+    async fn arrived(ws: &BackendWs, bytes: usize) {
+        let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+            unreachable!("not a plain connection");
+        };
+        let mut buf = vec![0; bytes];
+        while !matches!(tcp.peek(&mut buf).await.unwrap(), n if n == 0 || n == bytes) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Run the slot, with `request` already handed to it if there is one, and
+    /// return its only report.
+    async fn report(ws: BackendWs, request: Option<PendingRequest>) -> DispatchEvent {
+        let (slot, job_rx) = oneshot::channel::<SlotJob>();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let mut slot = Some(slot);
+        if let Some(request) = request {
+            let slot = slot.take().unwrap();
+            assert!(slot.send(SlotJob { request, cancel_rx }).is_ok());
+        }
+        let config = config(Vec::new());
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (tx, mut rx) = mpsc::channel(8);
+        let run = run_slot(ws, job_rx, BackendId(0), 7, &config, metrics, tx);
+        tokio::time::timeout(WAIT, run).await.expect("slot stuck");
+        // A request that comes too late must bounce, not vanish.
+        assert!(slot.is_none_or(|slot| slot.is_closed()));
+        let mut report = rx.recv().await.expect("no report");
+        if matches!(report, DispatchEvent::DrainStarted { .. }) {
+            report = rx.recv().await.expect("no report");
+        }
+        assert!(rx.recv().await.is_none(), "more than one report");
+        report
+    }
+
+    /// How the slot is lost while it has no request.
+    async fn idle_loss(ws: BackendWs) -> ConnectionLoss {
+        match report(ws, None).await {
+            DispatchEvent::ConnectionLost { epoch: 7, loss, .. } => loss,
+            _ => panic!("not reported as lost"),
+        }
+    }
+
+    /// How the slot is lost if a request is there as well. Checks that the
+    /// request comes back as it was.
+    async fn loss_with_request(ws: BackendWs) -> ConnectionLoss {
+        let mut request = request();
+        request.retries_remaining = 2;
+        let request_id = request.request_id;
+        let DispatchEvent::StreamCompleted(result) = report(ws, Some(request)).await else {
+            panic!("request not returned");
+        };
+        let ForwardOutcome::SlotLost(loss) = &result.outcome else {
+            panic!("{:?}", result.outcome);
+        };
+        let loss = loss.clone();
+        let request = result.into_request();
+        assert_eq!(request.request_id, request_id);
+        assert_eq!(request.retries_remaining, 2);
+        assert!(request.tried_backends.is_empty());
+        loss
+    }
+
+    /// Both ends of the hand-off race, on a socket whose end has already
+    /// arrived: the task must notice it before it sends `start`, and say
+    /// whether the backend refused or just closed.
     #[tokio::test]
     async fn slot_found_dead_reports_the_job_if_it_has_one_and_the_loss_if_not() {
-        for with_job in [true, false] {
-            let idle = OnAccept::CloseIdleAfter(Duration::from_millis(1));
-            let backend = spawn_scripted_backend(move |_| idle).await;
-            let url = format!("ws://{}/v1/ws/speech", backend.addr);
-            let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for refused in [false, true] {
+            for with_job in [true, false] {
+                let label = format!("refused={refused}, with_job={with_job}");
+                let (ws, mut backend) = connection().await;
+                if refused {
+                    let error = r#"{"type":"error","message":"Worker busy"}"#;
+                    backend.send(Message::text(error)).await.unwrap();
+                }
+                backend.close(None).await.unwrap();
+                arrived(&ws, 1).await;
 
-            let (slot, job_rx) = oneshot::channel::<SlotJob>();
-            let (_cancel_tx, cancel_rx) = oneshot::channel();
-            let mut request = request();
-            request.retries_remaining = 2;
-            let request_id = request.request_id;
-            if with_job {
-                assert!(slot.send(SlotJob { request, cancel_rx }).is_ok());
+                let loss = match with_job {
+                    true => loss_with_request(ws).await,
+                    false => idle_loss(ws).await,
+                };
+                match loss {
+                    ConnectionLoss::Failed(e) if refused => assert!(e.contains("Worker busy")),
+                    ConnectionLoss::Closed(_) if !refused => {}
+                    _ => panic!("{loss:?}, {label}"),
+                }
+                while let Some(Ok(msg)) = backend.next().await {
+                    assert!(!msg.is_text(), "received {msg}, {label}");
+                }
             }
-            let config = config(vec![backend.addr]);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_close_or_eof_on_an_idle_slot_is_ordinary() {
+        let over_the_limit = [&[0x82, 127][..], &(17u64 << 20).to_be_bytes()].concat();
+        // What the backend sends before it closes the TCP connection.
+        for (label, bytes, ordinary) in [
+            ("eof", &[][..], true),
+            ("close", &[0x88, 0], true),
+            ("close 1000", &[0x88, 2, 0x03, 0xe8], true),
+            ("pings, then close", &[0x89, 0, 0x89, 0, 0x88, 0], true),
+            ("frame over the size limit", &over_the_limit, false),
+            ("reserved opcode", &[0x83, 0], false),
+            ("masked frame", &[0x89, 0x80, 0, 0, 0, 0], false),
+            ("stray continuation", &[0x80, 0], false),
+            ("invalid UTF-8", &[0x81, 1, 0xff], false),
+            ("audio", &[0x82, 1, 0], false),
+        ] {
+            let (ws, mut backend) = connection().await;
+            backend.get_mut().write_all(bytes).await.unwrap();
+            backend.get_mut().shutdown().await.unwrap();
+            let loss = idle_loss(ws).await;
+            let as_ordinary = matches!(loss, ConnectionLoss::Closed(_));
+            assert_eq!(as_ordinary, ordinary, "{label}: {loss:?}");
+        }
+    }
+
+    /// The backend pings without a pause from before the hand-off on.
+    #[tokio::test]
+    async fn request_beats_a_flood_of_pings() {
+        let (ws, backend) = connection().await;
+        let (mut tx, mut rx) = backend.split();
+        let backend = tokio::spawn(async move {
+            let flood = async { while tx.feed(Message::Ping("flood".into())).await.is_ok() {} };
+            let start = async {
+                loop {
+                    let msg = rx.next().await.expect("closed without a start");
+                    if let Message::Text(start) = msg.expect("closed without a start") {
+                        return start;
+                    }
+                }
+            };
+            let start = tokio::select! {
+                _ = flood => panic!("connection lost"),
+                start = start => start,
+            };
+            let done = r#"{"type":"done","audio_duration":1.0}"#;
+            let finish = async {
+                tx.send(Message::text(done)).await.unwrap();
+                tx.close().await.unwrap();
+            };
+            // Read to the end: closing with Pongs unread would send a reset,
+            // which can overtake the `done`.
+            tokio::join!(finish, async { while let Some(Ok(_)) = rx.next().await {} });
+            start
+        });
+        // Far more than an idle connection may send.
+        arrived(&ws, 7 * 1000).await;
+        let DispatchEvent::StreamCompleted(result) = report(ws, Some(request())).await else {
+            panic!("the request was not taken");
+        };
+        let outcome = result.outcome;
+        assert!(
+            matches!(outcome, ForwardOutcome::Success { .. }),
+            "{outcome:?}"
+        );
+        assert!(backend.await.unwrap().contains("hello"));
+    }
+
+    #[tokio::test]
+    async fn idle_slot_that_floods_is_lost_as_failed() {
+        for ping in [true, false] {
+            let (ws, mut backend) = connection().await;
+            let frame = match ping {
+                true => Message::Ping("flood".into()),
+                false => Message::Pong("flood".into()),
+            };
+            let flood =
+                tokio::spawn(async move { while backend.send(frame.clone()).await.is_ok() {} });
+            let loss = idle_loss(ws).await;
+            assert!(matches!(loss, ConnectionLoss::Failed(_)), "{loss:?}");
+            flood.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_text_is_kept_only_up_to_the_limit() {
+        // An odd offset, so that the limit falls inside a character.
+        let huge = format!("x{}", "é".repeat(2 << 20));
+        let (ws, mut backend) = connection().await;
+        let refusal = tokio::spawn(async move { backend.send(Message::text(huge)).await });
+        let loss = idle_loss(ws).await;
+        refusal.await.unwrap().unwrap();
+        let ConnectionLoss::Failed(e) = loss else {
+            panic!("{loss:?}");
+        };
+        assert!(e.starts_with("before start: xéé"));
+        assert!(
+            e.len() <= "before start: ".len() + MAX_DETAIL_BYTES,
+            "{}",
+            e.len()
+        );
+    }
+
+    /// The backend stops reading and pings on, with a `start` of the largest
+    /// size already waiting to be written.
+    #[tokio::test]
+    async fn unread_pongs_do_not_pile_up_without_limit() {
+        const PIPE: usize = 1 << 16;
+        const PINGS: usize = 20_000;
+        let config = *connection().await.0.get_config();
+        let (near, far) = tokio::io::duplex(PIPE);
+        let mut ws = WebSocketStream::from_raw_socket(near, Role::Client, Some(config)).await;
+        let start = 16 << 20;
+        ws.feed(Message::text("x".repeat(start))).await.unwrap();
+
+        let (mut far_rx, mut far_tx) = tokio::io::split(far);
+        let ping = [&[0x89, 125][..], &[b'p'; 125]].concat();
+        let pings = ping.repeat(PINGS);
+        let (written, ()) = tokio::join!(far_tx.write_all(&pings), async {
+            for _ in 0..PINGS {
+                assert!(ws.next().await.unwrap().unwrap().is_ping());
+            }
+        });
+        written.unwrap();
+
+        // Everything that was waiting, now that the backend reads again.
+        let mut waiting = Vec::new();
+        let (read, ()) = tokio::join!(far_rx.read_to_end(&mut waiting), async {
+            ws.flush().await.unwrap();
+            drop(ws);
+        });
+        read.unwrap();
+        assert!(waiting.len() > start, "the start did not fit");
+        // One Pong more is held outside the buffer.
+        let limit = MAX_WRITE_BUFFER + PIPE + 131;
+        assert!(waiting.len() <= limit, "{}", waiting.len());
+    }
+
+    /// The mock refuses with an error, or with a plain close, right after the
+    /// handshake.
+    #[tokio::test]
+    async fn refusal_on_connect_is_never_announced() {
+        for message in [Some("Worker unavailable (restarting)"), None] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                if let Some(message) = message {
+                    ws.send(Message::text(message)).await.unwrap();
+                }
+                ws.close(None).await.unwrap();
+                while let Some(Ok(_)) = ws.next().await {}
+            };
+            let config = config(vec![addr]);
             let metrics = Arc::new(Metrics::new().unwrap());
             let (tx, mut rx) = mpsc::channel(8);
-            run_slot(ws, job_rx, BackendId(0), 7, &config, metrics, tx).await;
-
-            match rx.recv().await.unwrap() {
-                DispatchEvent::StreamCompleted(r) if with_job => {
-                    let lost = ForwardOutcome::SlotLost(ConnectionLoss::Closed(String::new()));
-                    let same = std::mem::discriminant(&lost) == std::mem::discriminant(&r.outcome);
-                    assert!(same, "{:?}", r.outcome);
-                    let request = r.into_request();
-                    assert_eq!(request.request_id, request_id);
-                    assert_eq!(request.retries_remaining, 2);
-                    assert!(request.tried_backends.is_empty());
-                }
-                DispatchEvent::ConnectionLost { epoch, loss, .. } if !with_job => {
-                    assert_eq!(epoch, 7);
-                    assert!(matches!(loss, ConnectionLoss::Closed(_)), "{loss:?}");
-                }
-                _ => panic!("wrong report, with_job={with_job}"),
-            }
-            assert!(rx.recv().await.is_none(), "exactly one report");
-            assert_eq!(backend.seen.lock().unwrap().starts, 0);
+            let connect = connect_task(addr, BackendId(0), 7, 0, config, metrics, tx);
+            tokio::join!(connect, backend);
+            let Some(DispatchEvent::ConnectionLost { loss, .. }) = rx.recv().await else {
+                panic!("announced, {message:?}");
+            };
+            assert!(matches!(loss, ConnectionLoss::Failed(_)), "{loss:?}");
+            assert!(rx.recv().await.is_none());
         }
     }
 
