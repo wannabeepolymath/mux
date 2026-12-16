@@ -150,7 +150,7 @@ impl Dispatcher {
             .collect();
 
         for backend in &backends {
-            metrics.set_backend_state(&backend.addr.to_string(), backend.state.name());
+            metrics.set_backend_state(backend);
         }
 
         let queue = queue::BoundedQueue::new(config.max_queue_depth);
@@ -182,8 +182,7 @@ impl Dispatcher {
         // Kick off initial connect for every backend.
         for backend in &mut self.backends {
             backend.state = BackendState::Connecting;
-            self.metrics
-                .set_backend_state(&backend.addr.to_string(), backend.state.name());
+            self.metrics.set_backend_state(backend);
         }
         for i in 0..self.backends.len() {
             self.spawn_connect(BackendId(i));
@@ -355,8 +354,7 @@ impl Dispatcher {
                     backend.circuit.record_success();
                     backend.state = BackendState::Disconnected;
                     backend.conn = None;
-                    self.metrics
-                        .set_backend_state(&backend.addr.to_string(), backend.state.name());
+                    self.metrics.set_backend_state(backend);
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
                 }
@@ -407,8 +405,7 @@ impl Dispatcher {
                     let backend = &mut self.backends[backend_idx];
                     backend.state = BackendState::Disconnected;
                     backend.conn = None;
-                    self.metrics
-                        .set_backend_state(&backend.addr.to_string(), backend.state.name());
+                    self.metrics.set_backend_state(backend);
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
                 }
@@ -464,8 +461,7 @@ impl Dispatcher {
                     let backend = &mut self.backends[backend_idx];
                     backend.state = BackendState::Disconnected;
                     backend.conn = None;
-                    self.metrics
-                        .set_backend_state(&backend.addr.to_string(), backend.state.name());
+                    self.metrics.set_backend_state(backend);
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
                 }
@@ -484,8 +480,7 @@ impl Dispatcher {
                     let backend = &mut self.backends[backend_idx];
                     backend.state = BackendState::Disconnected;
                     backend.conn = None;
-                    self.metrics
-                        .set_backend_state(&backend.addr.to_string(), backend.state.name());
+                    self.metrics.set_backend_state(backend);
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
                 }
@@ -522,8 +517,7 @@ impl Dispatcher {
             was_closed_or_half_open && matches!(backend.circuit.state(), CircuitState::Open);
         backend.state = BackendState::Disconnected;
         backend.conn = None;
-        self.metrics
-            .set_backend_state(&backend.addr.to_string(), backend.state.name());
+        self.metrics.set_backend_state(backend);
 
         tracing::warn!(
             stream = %request.stream_id,
@@ -623,8 +617,7 @@ impl Dispatcher {
         backend.conn = Some(slot);
         backend.state = BackendState::Ready;
         backend.ready_since = Some(Instant::now());
-        self.metrics
-            .set_backend_state(&backend.addr.to_string(), backend.state.name());
+        self.metrics.set_backend_state(backend);
         tracing::debug!(backend = %backend_id, "connection ready (warm slot)");
         self.try_dispatch();
     }
@@ -660,8 +653,7 @@ impl Dispatcher {
                 let backend = &mut self.backends[backend_id.0];
                 backend.state = BackendState::Disconnected;
                 backend.conn = None;
-                self.metrics
-                    .set_backend_state(&backend.addr.to_string(), backend.state.name());
+                self.metrics.set_backend_state(backend);
                 self.spawn_reconnect_if_circuit_allows(backend_id);
             }
         }
@@ -673,8 +665,7 @@ impl Dispatcher {
             backend.state = BackendState::Disconnected;
             backend.conn = None;
             backend.reconnect_attempt = backend.reconnect_attempt.saturating_add(1);
-            self.metrics
-                .set_backend_state(&backend.addr.to_string(), backend.state.name());
+            self.metrics.set_backend_state(backend);
             tracing::warn!(
                 backend = %backend_id,
                 attempt = backend.reconnect_attempt,
@@ -691,10 +682,7 @@ impl Dispatcher {
         }
 
         self.backends[backend_id.0].state = BackendState::Connecting;
-        self.metrics.set_backend_state(
-            &self.backends[backend_id.0].addr.to_string(),
-            self.backends[backend_id.0].state.name(),
-        );
+        self.metrics.set_backend_state(&self.backends[backend_id.0]);
         self.spawn_connect(backend_id);
     }
 
@@ -702,8 +690,7 @@ impl Dispatcher {
         let backend = &mut self.backends[backend_id.0];
         if matches!(backend.state, BackendState::Disconnected) {
             backend.state = BackendState::Connecting;
-            let addr_str = backend.addr.to_string();
-            self.metrics.set_backend_state(&addr_str, backend.state.name());
+            self.metrics.set_backend_state(backend);
             tracing::debug!(backend = %backend_id, "backend recovered; reconnecting");
             // Important: do not hold &mut backend across the spawn_connect call,
             // since spawn_connect borrows self.backends.
@@ -719,8 +706,7 @@ impl Dispatcher {
         let backend = &mut self.backends[backend_id.0];
         if matches!(backend.state, BackendState::Busy) {
             backend.state = BackendState::Draining;
-            self.metrics
-                .set_backend_state(&backend.addr.to_string(), backend.state.name());
+            self.metrics.set_backend_state(backend);
             tracing::trace!(backend = %backend_id, "entered drain window");
         } else {
             tracing::debug!(
@@ -903,7 +889,6 @@ impl Dispatcher {
     /// Hand the request to the backend's warm connection. Returns false if that
     /// was already gone; the request is then back at the head of the queue.
     fn dispatch_to(&mut self, backend_id: BackendId, req: PendingRequest) -> bool {
-        let backend_addr_str = self.backends[backend_id.0].addr.to_string();
         let slot = match self.backends[backend_id.0].take_for_dispatch() {
             Some(slot) => slot,
             None => {
@@ -932,17 +917,13 @@ impl Dispatcher {
             // backend refused, so it decides about the reconnect.
             let backend = &mut self.backends[backend_id.0];
             backend.state = BackendState::Disconnected;
-            self.metrics
-                .set_backend_state(&backend_addr_str, backend.state.name());
+            self.metrics.set_backend_state(backend);
             self.return_request(backend_id, job.request);
             return false;
         }
 
         // take_for_dispatch already set state to Busy; just sync the metric.
-        self.metrics.set_backend_state(
-            &backend_addr_str,
-            self.backends[backend_id.0].state.name(),
-        );
+        self.metrics.set_backend_state(&self.backends[backend_id.0]);
         self.active_streams += 1;
         self.metrics.active_streams.set(self.active_streams as i64);
 
@@ -1047,10 +1028,7 @@ impl Dispatcher {
             return;
         }
         self.backends[backend_id.0].state = BackendState::Connecting;
-        self.metrics.set_backend_state(
-            &self.backends[backend_id.0].addr.to_string(),
-            self.backends[backend_id.0].state.name(),
-        );
+        self.metrics.set_backend_state(&self.backends[backend_id.0]);
         self.spawn_connect(backend_id);
     }
 
@@ -2469,6 +2447,71 @@ mod warm_slot_tests {
             assert_eq!(totals(&mux).await, (2, 2));
             assert_no_penalty(&mux).await;
         }
+    }
+
+    const COOLDOWN: Duration = Duration::from_millis(20);
+
+    /// A dispatcher with one backend and a short cooldown.
+    fn dispatcher_with_short_cooldown() -> Dispatcher {
+        let mut d = dispatcher(1);
+        Arc::make_mut(&mut d.config).circuit_cooldown = COOLDOWN;
+        d
+    }
+
+    /// Wait for the end of a cooldown, and count how many ended.
+    async fn cooldowns_ended(d: &mut Dispatcher) -> usize {
+        let is_end = |e: &DispatchEvent| matches!(e, DispatchEvent::BackendRecovered(_));
+        let first = async { while !is_end(&d.dispatch_rx.recv().await.unwrap()) {} };
+        let in_time = tokio::time::timeout(crate::test_support::WAIT, first).await;
+        in_time.expect("no cooldown ended");
+        1 + further_cooldowns_ended(d).await
+    }
+
+    async fn further_cooldowns_ended(d: &mut Dispatcher) -> usize {
+        tokio::time::sleep(3 * COOLDOWN).await;
+        let events = std::iter::from_fn(|| d.dispatch_rx.try_recv().ok());
+        let is_end = |e: &DispatchEvent| matches!(e, DispatchEvent::BackendRecovered(_));
+        events.filter(is_end).count()
+    }
+
+    /// What is shown for the only backend: the circuit in `/health`, and every
+    /// state whose `mux_backend_state` is 1.
+    fn shown(d: &Dispatcher) -> (String, Vec<String>) {
+        let families = d.metrics.registry.gather();
+        let mut states = families.iter();
+        let states = states.find(|f| f.get_name() == "mux_backend_state");
+        let on = |m: &&prometheus::proto::Metric| m.get_gauge().get_value() == 1.0;
+        let state = |m: &prometheus::proto::Metric| {
+            let label = m.get_label().iter().find(|l| l.get_name() == "state");
+            label.unwrap().get_value().to_owned()
+        };
+        let states = states.unwrap().get_metric().iter().filter(on).map(state);
+        (d.snapshot().backends[0].circuit.clone(), states.collect())
+    }
+
+    #[track_caller]
+    fn assert_shown(d: &Dispatcher, circuit: &str, state: &str) {
+        assert_eq!(shown(d), (circuit.to_owned(), vec![state.to_owned()]));
+    }
+
+    /// Run a request on a connection that is announced now.
+    fn run_one(d: &mut Dispatcher, outcome: ForwardOutcome) {
+        d.handle_new_request(request_with_retries(0));
+        let job = announce_now(d, 0).try_recv().unwrap();
+        assert_eq!(d.backends[0].state, BackendState::Busy);
+        complete(d, 0, job, outcome);
+    }
+
+    #[tokio::test]
+    async fn failed_requests_open_the_circuit_at_the_threshold() {
+        let mut d = dispatcher_with_short_cooldown();
+        for _ in 1..d.config.circuit_threshold {
+            run_one(&mut d, ForwardOutcome::BackendCrashed);
+            assert_shown(&d, "closed", "connecting");
+        }
+        run_one(&mut d, ForwardOutcome::BackendCrashed);
+        assert_shown(&d, "open", "circuit_open");
+        assert_eq!(cooldowns_ended(&mut d).await, 1);
     }
 
     #[derive(Clone, Default)]

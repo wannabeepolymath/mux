@@ -2,6 +2,9 @@ use prometheus::{
     Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
 };
 
+use crate::backend::circuit::CircuitState;
+use crate::backend::connection::BackendConn;
+
 /// All Prometheus metrics exposed by the multiplexer.
 pub struct Metrics {
     pub registry: Registry,
@@ -24,7 +27,8 @@ pub struct Metrics {
     pub active_streams: IntGauge,
 
     /// Per-backend state gauge. Labels: backend (addr), state.
-    /// Value is 1 if backend is currently in that state, 0 otherwise.
+    /// Value is 1 if backend is currently in that state, 0 otherwise. An open
+    /// circuit shows as "circuit_open" instead of the connection's state.
     pub backend_state: IntGaugeVec,
 
     /// Number of connected client WebSocket sessions.
@@ -39,14 +43,18 @@ pub struct Metrics {
     pub shutdown_force_cancelled_total: IntCounter,
 }
 
-/// All states a backend can be in. The metrics endpoint emits a gauge for each
+/// The value of `mux_backend_state` while a backend's circuit is open.
+const CIRCUIT_OPEN: &str = "circuit_open";
+
+/// All states a backend can be shown in. The metrics endpoint emits a gauge for each
 /// (addr, state) pair so consumers can count by state in queries.
-const BACKEND_STATES: [&str; 5] = [
+const BACKEND_STATES: [&str; 6] = [
     "connecting",
     "ready",
     "busy",
     "draining",
     "disconnected",
+    CIRCUIT_OPEN,
 ];
 
 impl Metrics {
@@ -129,14 +137,19 @@ impl Metrics {
         })
     }
 
-    /// Publish state for a single backend: set the gauge for `current_state`
-    /// to 1 and all other states to 0.
-    pub fn set_backend_state(&self, backend_label: &str, current_state: &str) {
+    /// Publish state for a single backend: set the gauge for its current state
+    /// to 1 and all other states to 0. Call after changing state or circuit.
+    pub fn set_backend_state(&self, backend: &BackendConn) {
+        let backend_label = backend.addr.to_string();
+        let current_state = match backend.circuit.state() {
+            CircuitState::Open => CIRCUIT_OPEN,
+            CircuitState::Closed | CircuitState::HalfOpen => backend.state.name(),
+        };
         for state in &BACKEND_STATES {
             let value = if *state == current_state { 1 } else { 0 };
             if let Ok(g) = self
                 .backend_state
-                .get_metric_with_label_values(&[backend_label, state])
+                .get_metric_with_label_values(&[&backend_label, state])
             {
                 g.set(value);
             }
