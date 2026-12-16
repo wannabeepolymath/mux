@@ -1,3 +1,4 @@
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,8 @@ pub enum ForwardOutcome {
     MalformedResponse(String),
     /// An `error` after the backend had begun: after `queued` or audio.
     BackendError(String),
-    /// The dispatcher stopped the attempt. Says nothing about the backend.
+    /// The dispatcher stopped the attempt, or had given it up and the backend did
+    /// not end it in time. Says nothing about the backend.
     Cancelled,
 }
 
@@ -85,9 +87,10 @@ impl ForwardResult {
 ///
 /// `cancel_rx` turns true once nobody wants the audio any more. The backend
 /// cannot be told, so the attempt goes on without forwarding anything until the
-/// backend is done with it, and reports how that ended. The dispatcher holds the
-/// sender until the attempt completes. If it drops it before that, or is gone
-/// itself, the attempt ends at once as `Cancelled` and drops the connection.
+/// backend is done with it, and reports how that ended. If that takes longer than
+/// the hang timeout, whatever audio still comes, it ends as `Cancelled` and drops
+/// the connection. The dispatcher holds the sender until the attempt completes. If
+/// it drops it before that, or is gone itself, the attempt ends like that at once.
 /// `drain_timeout` bounds the post-terminal read-to-EOF window.
 /// `dispatch_tx` is used to fire `DispatchEvent::DrainStarted` immediately
 /// before each drain so the dispatcher can flip backend state Busy → Draining.
@@ -136,7 +139,7 @@ async fn do_forward(
     channel: &ClientChannel,
     hang_timeout: Duration,
     drain_timeout: Duration,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
     metrics: &Arc<Metrics>,
     backend_id: BackendId,
     dispatch_tx: &mpsc::Sender<DispatchEvent>,
@@ -147,10 +150,11 @@ async fn do_forward(
         "speaker_id": speaker_id,
     });
     let start = Message::Text(start_json.to_string().into());
+    let mut stopped = pin!(stopped(cancel_rx.clone(), hang_timeout));
     // However much of it is out: no backend begins an incomplete message.
     let sent = tokio::select! {
         biased;
-        _ = stopped(&mut cancel_rx) => return ForwardOutcome::Cancelled,
+        _ = &mut stopped => return ForwardOutcome::Cancelled,
         sent = tokio::time::timeout(hang_timeout, ws.send(start)) => sent,
     };
     match sent {
@@ -173,7 +177,13 @@ async fn do_forward(
     loop {
         tokio::select! {
             biased;
-            _ = stopped(&mut cancel_rx) => return ForwardOutcome::Cancelled,
+            _ = &mut stopped => {
+                // Given up right after the last audio, both times are up at once.
+                if tokio::time::Instant::now() >= hung_at {
+                    return ForwardOutcome::BackendHung;
+                }
+                return ForwardOutcome::Cancelled;
+            }
             // Before the timer, so that audio that is already here still counts.
             // The condition keeps other frames from putting the timer off.
             read = ws.next(), if tokio::time::Instant::now() < hung_at => {
@@ -264,9 +274,13 @@ async fn do_forward(
     }
 }
 
-/// Wait until the dispatcher has dropped its end of the cancel channel.
-async fn stopped(cancel_rx: &mut watch::Receiver<bool>) {
-    while cancel_rx.changed().await.is_ok() {}
+/// Wait until the attempt has to end: `limit` after the dispatcher gave it up, or
+/// as soon as it has dropped its end of the cancel channel.
+async fn stopped(mut cancel_rx: watch::Receiver<bool>, limit: Duration) {
+    if cancel_rx.wait_for(|given_up| *given_up).await.is_ok() {
+        // Nothing is sent after that: this ends early only if the sender is gone.
+        let _ = tokio::time::timeout(limit, cancel_rx.changed()).await;
+    }
 }
 
 /// Best-effort active close: send WS Close frame (capped at 50ms), then drain.
@@ -309,7 +323,6 @@ mod tests {
     use crate::test_support::{WAIT, request};
     use futures_util::future::poll_immediate;
     use std::os::fd::AsFd;
-    use std::pin::pin;
     use std::task::{Context, Wake, Waker};
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -659,41 +672,95 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn discarded_attempt_reads_on_unseen_and_reports_how_the_backend_ended() {
-        for (when, silent) in POINTS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
-            let label = format!("{when:?}, silent={silent}");
+        for when in POINTS {
             let (test, mut backend, attempt) = attempt_at(when).await;
             test.cancel_tx.as_ref().unwrap().send(true).unwrap();
             let ((result, took), ()) = tokio::join!(attempt, async {
                 if when == When::WritingStart {
                     assert!(backend.next().await.unwrap().unwrap().is_text());
                 }
-                // Longer than the hang timeout in all.
                 for _ in 0..3 {
-                    advance(HANG * 3 / 4).await;
+                    advance(HANG / 4).await;
                     backend.send(Message::binary("audio")).await.unwrap();
                     // The Pong is all that comes back, and no Close.
                     backend.send(ping()).await.unwrap();
                     let answer = backend.next().await.unwrap().unwrap();
-                    assert!(answer.is_pong(), "{label}: {answer:?}");
+                    assert!(answer.is_pong(), "{when:?}: {answer:?}");
                 }
-                if silent {
-                    advance(HANG).await;
-                } else {
-                    backend.send(done()).await.unwrap();
-                    backend.close(None).await.unwrap();
-                }
+                backend.send(done()).await.unwrap();
+                backend.close(None).await.unwrap();
                 while let Some(Ok(_)) = backend.next().await {}
                 drop(backend);
             });
-            let as_expected = match result.outcome {
-                ForwardOutcome::Success { .. } => !silent,
-                ForwardOutcome::BackendHung => silent,
-                _ => false,
-            };
-            assert!(as_expected, "{label}: {:?}", result.outcome);
-            assert!(took > 2 * HANG, "{label}: {took:?}");
+            let outcome = result.outcome;
+            assert!(
+                matches!(outcome, ForwardOutcome::Success { .. }),
+                "{when:?}: {outcome:?}"
+            );
+            assert_eq!(took, HANG * 3 / 4, "{when:?}");
             let forwarded = test.metrics.chunk_forward_seconds.get_sample_count();
-            assert_eq!(forwarded, u64::from(when == When::MidStream), "{label}");
+            assert_eq!(forwarded, u64::from(when == When::MidStream), "{when:?}");
+        }
+    }
+
+    /// The backend sends audio for three times as long as it may. The time runs
+    /// from the moment the attempt was given up, also if that was before the
+    /// `start` was written.
+    #[tokio::test(start_paused = true)]
+    async fn discarded_attempt_is_stopped_after_the_hang_timeout_whatever_audio_comes() {
+        for when in POINTS {
+            let (test, mut backend, mut attempt) = attempt_at(when).await;
+            advance(STEP).await;
+            test.cancel_tx.as_ref().unwrap().send(true).unwrap();
+            assert!(poll_immediate(&mut attempt).await.is_none());
+            let ((result, took), ()) = tokio::join!(attempt, async {
+                for n in 0..12 {
+                    advance(HANG / 4).await;
+                    if n == 0 && when == When::WritingStart {
+                        assert!(backend.next().await.unwrap().unwrap().is_text());
+                    }
+                    // The Pong tells that the attempt has read the audio.
+                    let _ = backend.send(Message::binary("audio")).await;
+                    let _ = backend.send(ping()).await;
+                    if !matches!(backend.next().await, Some(Ok(msg)) if msg.is_pong()) {
+                        break;
+                    }
+                }
+                drop(backend);
+            });
+            let outcome = result.outcome;
+            assert!(
+                matches!(outcome, ForwardOutcome::Cancelled),
+                "{when:?}: {outcome:?} after {took:?}"
+            );
+            assert_eq!(took, STEP + HANG, "{when:?}");
+        }
+    }
+
+    /// The hang timeout runs from the last audio, or the `start`, and so is up
+    /// first, or at the same time if the attempt was given up right then.
+    #[tokio::test(start_paused = true)]
+    async fn backend_that_is_silent_since_before_the_attempt_was_given_up_is_hung() {
+        for when in [When::BeforeAudio, When::MidStream] {
+            for silent_for in [Duration::ZERO, STEP] {
+                let label = format!("{when:?}, silent for {silent_for:?}");
+                let (test, backend, mut attempt) = attempt_at(when).await;
+                advance(silent_for).await;
+                test.cancel_tx.as_ref().unwrap().send(true).unwrap();
+                assert!(poll_immediate(&mut attempt).await.is_none());
+                let ((result, took), ()) = tokio::join!(attempt, async {
+                    for _ in 0..4 * HANG.as_secs() {
+                        advance(STEP / 2).await;
+                    }
+                });
+                drop(backend);
+                let outcome = result.outcome;
+                assert!(
+                    matches!(outcome, ForwardOutcome::BackendHung),
+                    "{label}: {outcome:?}"
+                );
+                assert!(took >= HANG && took < HANG + STEP, "{label}: {took:?}");
+            }
         }
     }
 

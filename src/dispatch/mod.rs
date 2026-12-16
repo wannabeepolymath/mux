@@ -123,7 +123,8 @@ pub struct Dispatcher {
     /// In-flight requests with their cancellation handles.
     in_flight: HashMap<RequestId, InFlight>,
     /// Attempts whose client cancelled or is gone, until their backend is done:
-    /// it cannot be interrupted, and refuses connects while it generates.
+    /// it cannot be interrupted, and refuses connects while it generates. One
+    /// that takes longer than the hang timeout is dropped all the same.
     discarding: HashMap<RequestId, InFlight>,
     /// How often each request came back uncharged, see `MAX_FREE_RETURNS`.
     /// Requests that ended go when the next one is counted.
@@ -443,7 +444,8 @@ impl Dispatcher {
             }
 
             ForwardOutcome::Cancelled => {
-                // Stopped by us, at shutdown. Don't penalize the backend.
+                // Stopped by us: at shutdown, or because the backend went on for
+                // too long after the cancel. Don't penalize the backend.
                 // The backend connection has been consumed; reconnect.
                 {
                     let backend = &mut self.backends[backend_idx];
@@ -777,7 +779,8 @@ impl Dispatcher {
     }
 
     /// Nobody wants this attempt's audio any more. The backend generates on
-    /// regardless, so it is taken for another request only when it is done.
+    /// regardless, so it is taken for another request only when it is done, or
+    /// has had the hang timeout for it.
     /// During shutdown there is no other request to wait for: stop at once.
     fn discard(&mut self, request_id: RequestId, in_flight: InFlight) {
         if self.shutting_down {
@@ -2350,7 +2353,7 @@ mod warm_slot_tests {
     /// Not before the backend is done, and then without any backoff.
     #[tokio::test]
     async fn backend_of_a_discarded_attempt_reconnects_when_that_has_ended() {
-        for disconnect in [false, true] {
+        for (disconnect, stopped) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut d = dispatcher(1);
             d.backends[0].reconnect_attempt = 3;
             let mut job_rx = announce_now(&mut d, 0);
@@ -2366,13 +2369,20 @@ mod warm_slot_tests {
             // Told to discard, not to stop.
             assert!(job.cancel_rx.has_changed().unwrap() && *job.cancel_rx.borrow());
 
-            complete(&mut d, 0, job, success());
+            // Or the backend went on for too long, which is not held against it.
+            let outcome = match stopped {
+                true => ForwardOutcome::Cancelled,
+                false => success(),
+            };
+            complete(&mut d, 0, job, outcome);
             assert_shown(&d, "closed", "connecting");
             assert_eq!(
                 (d.backends[0].epoch, d.backends[0].reconnect_attempt),
                 (2, 0)
             );
-            assert_eq!(d.backends[0].scoring.total_requests, 1);
+            assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
+            let samples = d.backends[0].scoring.total_requests;
+            assert_eq!(samples, u64::from(!stopped));
             assert_eq!(d.active_streams, 0);
             assert!(d.discarding.is_empty() && d.live.is_empty());
         }

@@ -431,6 +431,52 @@ mod tests {
         }
     }
 
+    /// It sends audio for far longer than the hang timeout, and is still busy at
+    /// the first reconnect. The client may use one backend at a time.
+    #[tokio::test]
+    async fn backend_that_never_ends_a_given_up_stream_is_reconnected_uncharged() {
+        const HANG: Duration = Duration::from_millis(400);
+        let mut backends = Vec::new();
+        for _ in 0..2 {
+            let script = |n| match n {
+                1 => OnAccept::Refuse("Worker busy — one request at a time"),
+                _ => OnAccept::Serve,
+            };
+            backends.push(spawn_scripted_backend(script).await);
+        }
+        let mux = Mux::over_with(backends, |c| {
+            c.hang_timeout = HANG;
+            c.max_streams_per_conn = 1;
+        })
+        .await;
+        mux.all_ready().await;
+        let mut client = TestClient::connect(mux.addr).await;
+        let endless = text("a", 1000);
+        client.start("s1", &endless).await;
+        client.expect_text("queued").await;
+        mux.started(&endless).await;
+        let given_up = Instant::now();
+        client.cancel("s1").await;
+        client.start("s2", "b b").await;
+        client.expect_text("queued").await;
+        assert_eq!(states(&mux).await, ["draining", "ready"]);
+        assert_eq!(mux.health().await.queue_depth, 1);
+
+        assert_done(&client.finish(1).await["s2"], "b", 2);
+        assert!(given_up.elapsed() >= HANG);
+        mux.all_ready().await;
+        let health = mux.health().await;
+        assert_eq!(health.active_streams, 0);
+        for (backend, shown) in mux.backends.iter().zip(health.backends) {
+            let gave_up = backend.seen.lock().unwrap().texts == [endless.as_str()];
+            // The stream that was given up is no sample.
+            assert_eq!(shown.total_requests, u64::from(!gave_up));
+            assert_eq!((shown.error_rate, shown.consecutive_failures), (0.0, 0));
+            assert_eq!(shown.circuit, "closed");
+            assert_eq!(backend.seen.lock().unwrap().accepted.len(), 3);
+        }
+    }
+
     /// The states of all backends, sorted.
     async fn states(mux: &Mux) -> Vec<String> {
         let backends = mux.health().await.backends;
