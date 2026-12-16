@@ -859,7 +859,7 @@ impl Dispatcher {
                 idx += 1;
                 continue;
             }
-            let Some(backend_id) = self.find_best_backend(&next.tried_backends) else {
+            let Some(backend_id) = self.find_best_backend(next) else {
                 break; // for the requests behind it as well
             };
             self.next_backend_idx = (backend_id.0 + 1) % self.backends.len();
@@ -929,9 +929,10 @@ impl Dispatcher {
         true
     }
 
-    /// Pick the best available backend for a request that failed on `tried`: by
-    /// the first of these that differs, and round-robin if none does.
-    fn find_best_backend(&self, tried: &[BackendId]) -> Option<BackendId> {
+    /// Pick the best available backend for a request: by the first of these that
+    /// differs, and round-robin if none does.
+    fn find_best_backend(&self, request: &PendingRequest) -> Option<BackendId> {
+        let tried = |backend: &BackendConn| request.tried_backends.contains(&backend.id);
         let n = self.backends.len();
         let mut best = None;
 
@@ -941,10 +942,11 @@ impl Dispatcher {
                 continue;
             }
             let rank = (
-                tried.contains(&backend.id),
+                tried(backend),
                 // One request decides about its circuit. Better now than when the
-                // others are all busy, which may be never.
-                backend.circuit.state() != CircuitState::HalfOpen,
+                // others are all busy, which may be never. But not one that would
+                // end with an error if the backend is still broken.
+                request.retries_remaining == 0 || backend.circuit.state() != CircuitState::HalfOpen,
                 // Under chaos all of them may: then it makes no difference.
                 backend.scoring.fails_often(),
                 // 0 without a sample: it comes first, so that it gets one.
@@ -2991,6 +2993,23 @@ mod warm_slot_tests {
         d.handle_new_request(retry());
         assert!(jobs[1].try_recv().is_ok());
         d.handle_new_request(retry());
+        assert!(jobs[0].try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn half_open_backend_is_not_tried_with_the_last_attempt_of_a_request() {
+        for (retries, expected) in [(0, 1), (1, 0)] {
+            let (mut d, mut jobs) = half_open_next_to_a_better_one();
+            d.handle_new_request(request_with_retries(retries));
+            assert!(jobs[expected].try_recv().is_ok(), "{retries} retries left");
+        }
+        // It is not shut out: here the scores speak for it.
+        let (mut d, mut jobs) = half_open_next_to_a_better_one();
+        d.backends[1].scoring.record_ttfc(9000.0);
+        for _ in 0..5 {
+            d.backends[1].scoring.record_result(false);
+        }
+        d.handle_new_request(request_with_retries(0));
         assert!(jobs[0].try_recv().is_ok());
     }
 
