@@ -5,7 +5,8 @@ pub enum CircuitState {
     Closed,
     /// Too many failures: no connects and no requests until the cooldown ends.
     Open,
-    /// Cooldown over: one connect probes the backend, then one request decides.
+    /// Cooldown over: the first connect probes the backend, then one request
+    /// decides. Failed connects in between are treated as in `Closed`.
     HalfOpen,
 }
 
@@ -16,6 +17,8 @@ pub struct CircuitBreaker {
     state: CircuitState,
     consecutive_failures: u32,
     threshold: u32,
+    /// Whether a connect has succeeded since the last cooldown.
+    probe_passed: bool,
 }
 
 impl CircuitBreaker {
@@ -24,6 +27,7 @@ impl CircuitBreaker {
             state: CircuitState::Closed,
             consecutive_failures: 0,
             threshold,
+            probe_passed: false,
         }
     }
 
@@ -51,23 +55,26 @@ impl CircuitBreaker {
     #[must_use]
     pub fn record_failure(&mut self) -> bool {
         self.consecutive_failures += 1;
-        self.failed(self.consecutive_failures >= self.threshold)
+        let half_open = self.state == CircuitState::HalfOpen;
+        self.failed(half_open || self.consecutive_failures >= self.threshold)
     }
 
-    /// Record a failed connect. It opens a closed circuit only if the outage
-    /// `outlasted_backoff`; the threshold is for requests. Returns whether that
-    /// opened the circuit.
+    /// Record a successful connect.
+    pub fn record_connect(&mut self) {
+        self.probe_passed = true;
+    }
+
+    /// Record a failed connect. It opens the circuit if it was the probe, and
+    /// otherwise only if the outage `outlasted_backoff`; the threshold is for
+    /// requests. Returns whether that opened the circuit.
     #[must_use]
     pub fn record_failed_connect(&mut self, outlasted_backoff: bool) -> bool {
-        self.failed(outlasted_backoff)
+        let probe = self.state == CircuitState::HalfOpen && !self.probe_passed;
+        self.failed(probe || outlasted_backoff)
     }
 
     fn failed(&mut self, too_often: bool) -> bool {
-        let opens = match self.state {
-            CircuitState::Closed => too_often,
-            CircuitState::HalfOpen => true,
-            CircuitState::Open => false,
-        };
+        let opens = too_often && self.state != CircuitState::Open;
         if opens {
             self.state = CircuitState::Open;
         }
@@ -81,6 +88,7 @@ impl CircuitBreaker {
         let open = self.state == CircuitState::Open;
         if open {
             self.state = CircuitState::HalfOpen;
+            self.probe_passed = false;
         }
         open
     }
@@ -147,6 +155,26 @@ mod tests {
         assert!(cb.can_attempt());
         assert!(!cb.end_cooldown());
         assert_eq!(cb.state(), CircuitState::HalfOpen);
+    }
+
+    #[test]
+    fn only_the_first_connect_after_a_cooldown_is_a_probe() {
+        let mut cb = CircuitBreaker::new(3);
+        cb.record_connect();
+        // Neither a connect before the opening nor one after the last cooldown
+        // counts for the next.
+        for _ in 0..2 {
+            assert!(cb.record_failed_connect(true));
+            assert!(cb.end_cooldown());
+            assert!(cb.record_failed_connect(false));
+            assert!(cb.end_cooldown());
+            cb.record_connect();
+            assert_eq!(cb.state(), CircuitState::HalfOpen);
+            assert!(!cb.record_failed_connect(false));
+            assert_eq!(cb.state(), CircuitState::HalfOpen);
+        }
+        assert!(cb.record_failure());
+        assert_eq!(cb.state(), CircuitState::Open);
     }
 
     #[test]

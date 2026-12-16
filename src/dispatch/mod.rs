@@ -590,6 +590,7 @@ impl Dispatcher {
             backend.conn.as_ref().map(|_| "Some"),
         );
         backend.conn = Some(slot);
+        backend.circuit.record_connect();
         backend.state = BackendState::Ready;
         backend.ready_since = Some(Instant::now());
         self.metrics.set_backend_state(backend);
@@ -659,7 +660,7 @@ impl Dispatcher {
 
     /// The cooldown is over: half-open the circuit and probe the backend with a
     /// connect, at once. If that fails the circuit opens again; if not, the
-    /// next request decides.
+    /// next request decides, and a later failed connect only backs off.
     fn handle_backend_recovered(&mut self, backend_id: BackendId) {
         let backend = &mut self.backends[backend_id.0];
         let waiting = matches!(backend.state, BackendState::Disconnected);
@@ -2793,6 +2794,77 @@ mod warm_slot_tests {
             d.handle_backend_recovered(BackendId(0));
             assert_eq!(d.backends[0].epoch, epoch + 1, "no probe");
             assert_shown(&d, "half_open", "connecting");
+        }
+    }
+
+    /// The probe connect succeeded; then the connection was lost, or used, and
+    /// the backend cannot be reached for a moment.
+    #[tokio::test]
+    async fn failed_connects_after_a_good_probe_open_the_circuit_only_after_the_longest_backoff() {
+        type Setup = fn(&mut Dispatcher);
+        let setups: [(&str, u32, Setup); 4] = [
+            ("lost soon", 1, |d| {
+                let _job_rx = announce_now(d, 0);
+                lose(d, closed());
+            }),
+            ("closed when idle", 0, |d| {
+                let _job_rx = announce(d, 0);
+                lose(d, closed());
+            }),
+            ("attempt stopped", 0, |d| {
+                run_one(d, ForwardOutcome::Cancelled)
+            }),
+            ("start refused", 1, |d| {
+                run_one(d, ForwardOutcome::SlotLost(failed()));
+                let key = d.queue.peek_at(0).unwrap().key();
+                d.handle_cancel(key);
+            }),
+        ];
+        for (label, already, setup) in setups {
+            let mut d = dispatcher_with_short_cooldown();
+            half_open(&mut d);
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+            setup(&mut d);
+            assert_eq!(d.backends[0].reconnect_attempt, already, "{label}");
+            for failures in already + 1..FAILED_CONNECTS_TO_OPEN {
+                let epoch = d.backends[0].epoch;
+                lose(&mut d, failed());
+                assert_shown(&d, "half_open", "connecting");
+                assert_eq!(d.backends[0].reconnect_attempt, failures, "{label}");
+                assert_eq!(d.backends[0].epoch, epoch + 1, "{label}: not reconnected");
+            }
+            lose(&mut d, failed());
+            assert_shown(&d, "open", "circuit_open");
+            assert_eq!(cooldowns_ended(&mut d).await, 1, "{label}");
+
+            // The next cooldown has a probe of its own.
+            d.handle_backend_recovered(BackendId(0));
+            lose(&mut d, failed());
+            assert_shown(&d, "open", "circuit_open");
+            assert_eq!(cooldowns_ended(&mut d).await, 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_still_decides_after_a_good_probe_and_a_failed_connect() {
+        for (outcome, circuit, state) in [
+            (success(), "closed", "connecting"),
+            (ForwardOutcome::BackendCrashed, "open", "circuit_open"),
+        ] {
+            let mut d = dispatcher_with_short_cooldown();
+            half_open(&mut d);
+            assert_eq!(cooldowns_ended(&mut d).await, 1);
+            let _job_rx = announce(&mut d, 0);
+            lose(&mut d, closed());
+            lose(&mut d, failed());
+            assert_shown(&d, "half_open", "connecting");
+            run_one(&mut d, outcome);
+            assert_shown(&d, circuit, state);
+            let ended = match circuit {
+                "open" => cooldowns_ended(&mut d).await,
+                _ => further_cooldowns_ended(&mut d).await,
+            };
+            assert_eq!(ended, usize::from(circuit == "open"));
         }
     }
 
