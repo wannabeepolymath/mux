@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -15,7 +15,6 @@ use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
 use crate::protocol::client::ClientMessage;
 use crate::protocol::frame::MAX_STREAM_ID_BYTES;
-use crate::shutdown::ShutdownPhase;
 use crate::types::{ConnId, RequestId, StreamId};
 
 use router::{BinaryRouter, ClientChannel, WriteWork};
@@ -27,7 +26,6 @@ pub async fn handle_client(
     config: Arc<Config>,
     metrics: Arc<Metrics>,
     client_addr: std::net::SocketAddr,
-    phase_rx: watch::Receiver<ShutdownPhase>,
 ) {
     metrics.active_connections.inc();
     let conn_id = ConnId::next();
@@ -92,16 +90,6 @@ pub async fn handle_client(
                         text,
                         speaker_id,
                     } => {
-                        if matches!(*phase_rx.borrow(), ShutdownPhase::Draining) {
-                            let err_json = serde_json::json!({
-                                "type": "error",
-                                "stream_id": stream_id,
-                                "message": "server shutting down",
-                            });
-                            channel.push_text(err_json.to_string());
-                            continue;
-                        }
-
                         let req = PendingRequest {
                             conn_id,
                             request_id: RequestId::next(),
@@ -202,10 +190,9 @@ mod tests {
         let (mut client, _) = client.await.unwrap().unwrap();
 
         let (dispatch_tx, mut dispatch_rx) = mpsc::channel(16);
-        let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
         let config = crate::test_support::config(Vec::new());
         let metrics = Arc::new(Metrics::new().unwrap());
-        let handler = handle_client(ws, dispatch_tx, config, metrics, addr, phase_rx);
+        let handler = handle_client(ws, dispatch_tx, config, metrics, addr);
         let handler = tokio::spawn(handler);
 
         let start = r#"{"type":"start","stream_id":"s1","text":"hi"}"#;

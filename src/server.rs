@@ -37,12 +37,11 @@ pub async fn run_server(
                 let dispatch_tx = dispatch_tx.clone();
                 let config = config.clone();
                 let metrics = metrics.clone();
-                let phase_rx = phase_rx.clone();
 
                 tokio::spawn(async move {
                     match accept_async(tcp_stream).await {
                         Ok(ws) => {
-                            client::handle_client(ws, dispatch_tx, config, metrics, addr, phase_rx).await;
+                            client::handle_client(ws, dispatch_tx, config, metrics, addr).await;
                         }
                         Err(e) => {
                             tracing::debug!(client = %addr, "ws handshake failed: {e}");
@@ -300,5 +299,27 @@ mod tests {
             let texts = mux.backends[0].seen.lock().unwrap().texts.clone();
             assert_eq!(texts, ["hang", "b b"], "the queued request ran");
         }
+    }
+
+    #[tokio::test]
+    async fn starts_during_shutdown_are_rejected_without_ending_a_live_stream() {
+        let mux = spawn_mux(2).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        c.start("s1", "one until:rejected one").await;
+        c.expect_text("queued").await;
+        mux.started("one until:rejected one").await;
+        let drained = mux.begin_shutdown().await;
+
+        c.start("s1", "dup").await;
+        let err = c.expect_text("error").await;
+        assert_eq!(err["stream_id"], "", "ends the live stream: {err}");
+        c.start("s2", "two").await;
+        let err = c.expect_text("error").await;
+        assert_eq!(err["stream_id"], "s2");
+        assert_eq!(err["message"], "server shutting down");
+
+        mux.release("rejected");
+        assert_done(&c.finish(1).await["s1"], "one", 2);
+        drained.await.unwrap();
     }
 }

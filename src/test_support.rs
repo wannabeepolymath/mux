@@ -200,6 +200,7 @@ pub struct Mux {
     /// The fake backends, if `spawn_mux` started them.
     pub backends: Vec<FakeBackend>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
+    phase_tx: watch::Sender<ShutdownPhase>,
 }
 
 impl Mux {
@@ -220,6 +221,7 @@ impl Mux {
             metrics: metrics.clone(),
             backends: Vec::new(),
             dispatch_tx: dispatch_tx.clone(),
+            phase_tx: phase_tx.clone(),
         };
         tokio::spawn(async move {
             // Held for the server's lifetime: a closed phase channel would spin it.
@@ -273,6 +275,16 @@ impl Mux {
             let mut seen = backend.seen.lock().unwrap();
             seen.released.insert(gate.to_owned());
         }
+    }
+
+    /// Begin a shutdown as `run_shutdown` does. Whatever a client sends after
+    /// this returns reaches the dispatcher after it.
+    pub async fn begin_shutdown(&self) -> oneshot::Receiver<()> {
+        self.phase_tx.send(ShutdownPhase::Draining).unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+        let begin = DispatchEvent::BeginShutdown { done_tx };
+        self.dispatch_tx.send(begin).await.ok().unwrap();
+        done_rx
     }
 }
 
