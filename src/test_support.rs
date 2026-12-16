@@ -171,7 +171,8 @@ async fn serve_one_request(
     tokio::pin!(idle_end);
     let mut ping = tokio::time::interval(match on_accept {
         OnAccept::PingEvery(interval) => interval,
-        _ => Duration::MAX,
+        // Never, for a test. `MAX` overflows if the first tick comes late.
+        _ => 6 * WAIT,
     });
     // A late ping does not make the next ones come faster.
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
