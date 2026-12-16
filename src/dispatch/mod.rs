@@ -3,7 +3,7 @@ pub mod queue;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -191,7 +191,21 @@ impl Dispatcher {
 
         tracing::info!("dispatcher started with {} backends", self.backends.len());
 
-        while let Some(event) = self.dispatch_rx.recv().await {
+        loop {
+            let waited = self.queue.longest_wait();
+            let wait_left = waited.map_or(Duration::MAX, |waited| {
+                self.config.queue_timeout.saturating_sub(waited)
+            });
+            let event = tokio::select! {
+                event = self.dispatch_rx.recv() => event,
+                _ = tokio::time::sleep(wait_left) => {
+                    self.fail_overdue_requests();
+                    continue;
+                }
+            };
+            let Some(event) = event else {
+                break;
+            };
             match event {
                 DispatchEvent::NewRequest(req) => self.handle_new_request(req),
                 DispatchEvent::StreamCompleted(result) => self.handle_stream_completed(result),
@@ -490,27 +504,43 @@ impl Dispatcher {
             request.retries_remaining -= 1;
             self.requeue(request);
         } else {
-            self.live.remove(&request.key());
-            self.metrics
-                .requests_total
-                .with_label_values(&["error"])
-                .inc();
-            let err = ServerMessage::Error {
-                stream_id: request.stream_id.0.clone(),
-                message: format!(
-                    "backend unavailable after {} retries",
-                    self.config.max_retries
-                ),
-            };
-            request
-                .channel
-                .push_terminal(&request.stream_id, err.to_json());
-            // Without an attempt left, no completion will do it.
-            self.maybe_signal_drain_complete();
+            let retries = self.config.max_retries;
+            let message = format!("backend unavailable after {retries} retries");
+            self.fail_request(request, message);
         }
 
         if circuit_just_opened {
             self.spawn_circuit_cooldown_timer(backend_id);
+        }
+    }
+
+    /// End an accepted request that is neither queued nor in flight any more
+    /// with an error.
+    fn fail_request(&mut self, request: PendingRequest, message: String) {
+        self.live.remove(&request.key());
+        self.metrics
+            .requests_total
+            .with_label_values(&["error"])
+            .inc();
+        let err = ServerMessage::Error {
+            stream_id: request.stream_id.0.clone(),
+            message,
+        };
+        request
+            .channel
+            .push_terminal(&request.stream_id, err.to_json());
+        // Without an attempt left, no completion will do it.
+        self.maybe_signal_drain_complete();
+    }
+
+    /// End the requests that no backend took within the queue timeout.
+    fn fail_overdue_requests(&mut self) {
+        let limit = self.config.queue_timeout;
+        while let Some(request) = self.queue.remove_overdue(limit) {
+            self.metrics.queue_depth.set(self.queue.len() as i64);
+            tracing::warn!(stream = %request.stream_id, ?limit, "queued for too long");
+            let message = format!("no backend became available within {limit:?}");
+            self.fail_request(request, message);
         }
     }
 
@@ -3096,5 +3126,140 @@ mod warm_slot_tests {
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("before start: {"), "refusal not logged");
         assert!(log.lines().all(|line| line.len() < 1000));
+    }
+}
+
+#[cfg(test)]
+mod queue_wait_tests {
+    use super::*;
+    use crate::client::router::{BinaryRouter, WriteWork};
+    use crate::test_support::{config, request};
+    use std::time::Duration;
+    use tokio::time::{Instant as Clock, advance, sleep};
+
+    const LIMIT: Duration = Duration::from_secs(30);
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn dispatcher(backends: usize) -> Dispatcher {
+        let mut config = config(vec!["127.0.0.1:1".parse().unwrap(); backends]);
+        Arc::make_mut(&mut config).queue_timeout = LIMIT;
+        Dispatcher::new(config, Arc::new(Metrics::new().unwrap()))
+    }
+
+    /// A request, and what its client is sent.
+    fn watched() -> (PendingRequest, Arc<BinaryRouter>) {
+        let router = BinaryRouter::new(4096);
+        let mut request = request();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        request.channel = ClientChannel::new(router.clone(), metrics);
+        request.retries_remaining = 1;
+        (request, router)
+    }
+
+    /// When the stream ended, which must be with the error for a wait too long.
+    async fn gave_up(client: &Arc<BinaryRouter>) -> Clock {
+        loop {
+            match client.next_work().await.expect("closed") {
+                WriteWork::Terminal(end) => {
+                    assert!(end.contains("no backend became available"), "{end}");
+                    return Clock::now();
+                }
+                WriteWork::Text(ack) => assert!(ack.contains("queued"), "{ack}"),
+                WriteWork::Chunk(_) => panic!("audio from nowhere"),
+            }
+        }
+    }
+
+    /// Other events must not put the end off, and each request has its own.
+    #[tokio::test(start_paused = true)]
+    async fn every_queued_request_ends_when_its_own_time_is_up() {
+        let d = dispatcher(0);
+        let tx = d.sender();
+        tokio::spawn(d.run());
+        let begin = Clock::now();
+        let (first, first_client) = watched();
+        let (second, second_client) = watched();
+        tx.send(DispatchEvent::NewRequest(first)).await.ok().unwrap();
+        sleep(20 * SECOND).await;
+        tx.send(DispatchEvent::NewRequest(second)).await.ok().unwrap();
+        for (client, due) in [(first_client, LIMIT), (second_client, LIMIT + 20 * SECOND)] {
+            let gave_up = tokio::time::timeout(2 * LIMIT, gave_up(&client)).await;
+            let waited = gave_up.expect("waits for ever") - begin;
+            assert!(waited >= due && waited < due + SECOND, "{waited:?}");
+        }
+    }
+
+    /// Let backend 0 take the next request in the queue.
+    fn take(d: &mut Dispatcher) -> PendingRequest {
+        let (slot, mut job_rx) = oneshot::channel();
+        d.backends[0].state = BackendState::Connecting;
+        let epoch = d.backends[0].epoch;
+        d.handle_connection_established(BackendId(0), epoch, slot);
+        job_rx.try_recv().expect("nothing dispatched").request
+    }
+
+    fn end(d: &mut Dispatcher, request: PendingRequest, outcome: ForwardOutcome) {
+        d.handle_stream_completed(ForwardResult::new(BackendId(0), request, outcome));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_time_in_the_queue_counts_and_a_retry_waits_anew() {
+        let mut d = dispatcher(1);
+        let (request, client) = watched();
+        d.handle_new_request(request);
+        advance(LIMIT - SECOND).await;
+        d.fail_overdue_requests();
+
+        // On the backend for longer than any request may wait.
+        let request = take(&mut d);
+        advance(2 * LIMIT).await;
+        d.fail_overdue_requests();
+        assert_eq!((d.in_flight.len(), d.live.len()), (1, 1));
+
+        end(&mut d, request, ForwardOutcome::BackendCrashed);
+        advance(LIMIT - SECOND).await;
+        d.fail_overdue_requests();
+        assert_eq!((d.queue.len(), d.live.len()), (1, 1));
+        advance(SECOND).await;
+        d.fail_overdue_requests();
+        assert_eq!((d.queue.len(), d.live.len()), (0, 0));
+        gave_up(&client).await;
+    }
+
+    /// The retry at the head entered last, so what is overdue is behind it.
+    #[tokio::test(start_paused = true)]
+    async fn overdue_requests_leave_the_others_in_their_order() {
+        let mut d = dispatcher(1);
+        let mut requests: Vec<_> = (0..5).map(|_| watched().0).collect();
+        let ids: Vec<_> = requests.iter().map(|r| r.request_id).collect();
+        let later = requests.split_off(3);
+        requests.into_iter().for_each(|r| d.handle_new_request(r));
+        let retry = take(&mut d);
+        advance(LIMIT / 2).await;
+        later.into_iter().for_each(|r| d.handle_new_request(r));
+        end(&mut d, retry, ForwardOutcome::BackendCrashed);
+
+        advance(LIMIT / 2).await;
+        d.fail_overdue_requests();
+        let errors = d.metrics.requests_total.with_label_values(&["error"]);
+        assert_eq!((errors.get(), d.metrics.queue_depth.get()), (2, 3));
+        let left = (0..3).map(|i| d.queue.peek_at(i).unwrap().request_id);
+        assert_eq!(left.collect::<Vec<_>>(), [ids[0], ids[3], ids[4]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_retry_completes_the_shutdown_drain() {
+        let mut d = dispatcher(1);
+        let (request, client) = watched();
+        d.handle_new_request(request);
+        let request = take(&mut d);
+        let (done_tx, mut done_rx) = oneshot::channel();
+        d.handle_begin_shutdown(done_tx);
+        end(&mut d, request, ForwardOutcome::BackendCrashed);
+        assert!(done_rx.try_recv().is_err(), "a retry is still queued");
+        advance(LIMIT).await;
+        d.fail_overdue_requests();
+        gave_up(&client).await;
+        assert!(done_rx.try_recv().is_ok());
     }
 }

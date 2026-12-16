@@ -26,8 +26,8 @@ use crate::types::{ConnId, RequestId, StreamId};
 /// test waits this long, so it can be generous to a loaded machine.
 pub const WAIT: Duration = Duration::from_secs(10);
 
-/// The hang timeout is longer than `WAIT`: a test whose backend is silent
-/// cannot be rescued by hang detection.
+/// The hang and queue timeouts are longer than `WAIT`: a test whose backend is
+/// silent or missing cannot be rescued by them.
 pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
     Arc::new(Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -37,6 +37,7 @@ pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
         circuit_threshold: 3,
         circuit_cooldown: Duration::from_secs(1),
         max_queue_depth: 64,
+        queue_timeout: 6 * WAIT,
         max_streams_per_conn: 4,
         max_retries: 3,
         drain_timeout: Duration::from_millis(100),

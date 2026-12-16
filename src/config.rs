@@ -34,6 +34,11 @@ pub struct CliArgs {
     #[arg(long, default_value = "64")]
     pub max_queue_depth: usize,
 
+    /// Longest time in seconds that a request may wait in the queue for a
+    /// backend. After that it ends with an error. A retry waits anew.
+    #[arg(long, default_value = "30")]
+    pub queue_timeout_secs: u64,
+
     /// Max concurrent streams per client connection
     #[arg(long, default_value = "4")]
     pub max_streams_per_conn: usize,
@@ -70,6 +75,7 @@ pub struct Config {
     pub circuit_threshold: u32,
     pub circuit_cooldown: Duration,
     pub max_queue_depth: usize,
+    pub queue_timeout: Duration,
     pub max_streams_per_conn: usize,
     pub max_retries: u32,
     pub drain_timeout: Duration,
@@ -97,6 +103,7 @@ impl Config {
             circuit_threshold: args.circuit_threshold,
             circuit_cooldown: Duration::from_secs(args.circuit_cooldown_secs),
             max_queue_depth: args.max_queue_depth,
+            queue_timeout: Duration::from_secs(args.queue_timeout_secs),
             max_streams_per_conn: args.max_streams_per_conn,
             max_retries: args.max_retries,
             drain_timeout: Duration::from_millis(args.drain_timeout_ms),
@@ -104,5 +111,20 @@ impl Config {
             client_buffer_bytes: args.client_buffer_bytes,
             shutdown_timeout: Duration::from_secs(args.shutdown_timeout_secs),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_timeout_is_30_s_unless_set() {
+        for (flags, secs) in [(&[][..], 30), (&["--queue-timeout-secs", "7"], 7)] {
+            let required = ["tts-multiplexer", "--backends", "127.0.0.1:9100"];
+            let args = CliArgs::parse_from(required.iter().chain(flags));
+            let config = Config::from_cli(args).unwrap();
+            assert_eq!(config.queue_timeout, Duration::from_secs(secs));
+        }
     }
 }

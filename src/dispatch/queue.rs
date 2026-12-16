@@ -1,9 +1,15 @@
 use std::collections::VecDeque;
+use std::time::Duration;
 
-/// A FIFO queue for pending TTS requests, bounded for new admissions.
+use tokio::time::Instant;
+
+/// A FIFO queue for pending TTS requests, bounded for new admissions. It knows
+/// how long each one has been in it.
 #[derive(Debug)]
 pub struct BoundedQueue<T> {
-    inner: VecDeque<T>,
+    /// Each item with the time it entered. Retries enter at the front, so
+    /// these are not in order.
+    inner: VecDeque<(Instant, T)>,
     max_depth: usize,
 }
 
@@ -28,7 +34,7 @@ impl<T> BoundedQueue<T> {
         if self.is_full() {
             return Err(item);
         }
-        self.inner.push_back(item);
+        self.inner.push_back((Instant::now(), item));
         Ok(())
     }
 
@@ -36,23 +42,36 @@ impl<T> BoundedQueue<T> {
     /// May exceed `max_depth`: each one gave up a backend to get here, so the
     /// excess is at most the number of backends.
     pub fn push_front(&mut self, item: T) {
-        self.inner.push_front(item);
+        self.inner.push_front((Instant::now(), item));
     }
 
     /// Peek at an item by index without removing.
     pub fn peek_at(&self, idx: usize) -> Option<&T> {
-        self.inner.get(idx)
+        self.inner.get(idx).map(|(_, item)| item)
     }
 
     /// Remove and return the item at the given index.
     pub fn remove_at(&mut self, idx: usize) -> Option<T> {
-        self.inner.remove(idx)
+        self.inner.remove(idx).map(|(_, item)| item)
     }
 
     /// Remove and return the first item matching `pred` (for cancellation).
-    pub fn remove_first(&mut self, pred: impl FnMut(&T) -> bool) -> Option<T> {
-        let pos = self.inner.iter().position(pred)?;
-        self.inner.remove(pos)
+    pub fn remove_first(&mut self, mut pred: impl FnMut(&T) -> bool) -> Option<T> {
+        let pos = self.inner.iter().position(|(_, item)| pred(item))?;
+        self.remove_at(pos)
+    }
+
+    /// How long the item that entered before all others has been waiting.
+    pub fn longest_wait(&self) -> Option<Duration> {
+        let entered = self.inner.iter().map(|(entered, _)| entered);
+        entered.min().map(Instant::elapsed)
+    }
+
+    /// Remove and return the first item that has been waiting for `limit`.
+    pub fn remove_overdue(&mut self, limit: Duration) -> Option<T> {
+        let overdue = |(entered, _): &(Instant, T)| entered.elapsed() >= limit;
+        let pos = self.inner.iter().position(overdue)?;
+        self.remove_at(pos)
     }
 }
 

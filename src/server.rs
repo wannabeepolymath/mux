@@ -65,11 +65,12 @@ pub async fn run_server(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::config::Config;
     use crate::test_support::{
-        Mux, StreamResult, TestClient, WAIT, config, spawn_mux, spawn_mux_with,
+        Mux, OnAccept, StreamResult, TestClient, WAIT, config, spawn_mux, spawn_mux_with,
+        spawn_scripted_backend,
     };
 
     fn text(word: &str, n: usize) -> String {
@@ -273,6 +274,31 @@ mod tests {
         for id in ["s2", "s3", "s4", "s5"] {
             assert_done(&results[id], id, 1);
         }
+    }
+
+    /// The backend can be reached, but turns every connection away.
+    #[tokio::test]
+    async fn request_that_no_backend_takes_ends_with_an_error_and_frees_its_id() {
+        let refuse = OnAccept::Refuse("Worker unavailable (restarting)");
+        let backend = spawn_scripted_backend(move |_| refuse).await;
+        let limit = Duration::from_millis(100);
+        let mux = Mux::over_with(vec![backend], |c| c.queue_timeout = limit).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        for n in 1..=2 {
+            let sent = Instant::now();
+            c.start("s1", "a").await;
+            c.expect_text("queued").await;
+            let err = c.expect_text("error").await;
+            assert!(sent.elapsed() >= limit);
+            assert_eq!(err["stream_id"], "s1");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains("no backend became available"), "{message}");
+            assert_eq!(mux.health().await.queue_depth, 0);
+            assert_eq!(mux.metrics.queue_depth.get(), 0);
+            let requests = &mux.metrics.requests_total;
+            assert_eq!(requests.with_label_values(&["error"]).get(), n);
+        }
+        c.sync().await; // no second terminal
     }
 
     /// How a client gives up a stream that is in flight.
