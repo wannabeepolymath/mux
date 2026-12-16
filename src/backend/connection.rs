@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::dispatch::PendingRequest;
@@ -23,7 +23,8 @@ pub type WarmSlot = oneshot::Sender<SlotJob>;
 /// One request for a warm connection to run.
 pub struct SlotJob {
     pub request: PendingRequest,
-    pub cancel_rx: oneshot::Receiver<()>,
+    /// See `forward::run_forwarding`.
+    pub cancel_rx: watch::Receiver<bool>,
 }
 
 /// Why a connection was lost before a request was sent on it.

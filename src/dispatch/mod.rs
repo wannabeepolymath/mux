@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::backend::circuit::CircuitState;
 use crate::backend::connection::BackendConn;
@@ -52,10 +52,11 @@ pub enum DispatchEvent {
     /// Forward task entered the post-terminal WS drain window.
     /// Dispatcher flips state Busy → Draining; the drain itself runs in the
     /// forward task and the eventual StreamCompleted will transition Draining
-    /// → Disconnected. Fired for every terminal path that calls drain_close /
-    /// active_close (i.e. every path except BackendHung — that one returns
-    /// without draining because the server is asleep and won't FIN — and a
-    /// SlotLost before `start`, whose connection is already gone).
+    /// → Disconnected. Fired for every terminal path that calls drain_close
+    /// (i.e. every path except BackendHung — that one returns without draining
+    /// because the server is asleep and won't FIN — a stopped attempt, and a
+    /// SlotLost before the end of `start`, whose connection is of no more use).
+    /// An attempt that is discarded is Draining from the cancel on.
     DrainStarted { backend_id: BackendId },
     /// Begin graceful shutdown: drain queue with error frames, set
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
@@ -94,7 +95,10 @@ impl PendingRequest {
 /// Dispatcher-side handle on a running forward task.
 struct InFlight {
     key: StreamKey,
-    cancel_tx: oneshot::Sender<()>,
+    backend_id: BackendId,
+    /// Sending true makes the task discard the rest of the backend's output,
+    /// dropping this makes it stop at once.
+    cancel_tx: watch::Sender<bool>,
     channel: ClientChannel,
 }
 
@@ -118,6 +122,9 @@ pub struct Dispatcher {
     next_backend_idx: usize,
     /// In-flight requests with their cancellation handles.
     in_flight: HashMap<RequestId, InFlight>,
+    /// Attempts whose client cancelled or is gone, until their backend is done:
+    /// it cannot be interrupted, and refuses connects while it generates.
+    discarding: HashMap<RequestId, InFlight>,
     /// How often each request came back uncharged, see `MAX_FREE_RETURNS`.
     /// Requests that ended go when the next one is counted.
     free_returns: HashMap<RequestId, u32>,
@@ -158,6 +165,7 @@ impl Dispatcher {
             active_streams: 0,
             next_backend_idx: 0,
             in_flight: HashMap::new(),
+            discarding: HashMap::new(),
             free_returns: HashMap::new(),
             live: HashMap::new(),
             shutting_down: false,
@@ -306,6 +314,7 @@ impl Dispatcher {
         // force-cancelled or disconnected. The outcome then only counts for the
         // backend: no frame, no retry, no request metric, and the id may belong
         // to a newer request.
+        self.discarding.remove(&result.request_id);
         let in_flight = self.in_flight.remove(&result.request_id);
         let wanted = in_flight.is_some();
         if let Some(in_flight) = in_flight {
@@ -416,25 +425,8 @@ impl Dispatcher {
                 self.spawn_reconnect_after_failure(backend_id);
             }
 
-            ForwardOutcome::ClientGone => {
-                {
-                    let backend = &mut self.backends[backend_idx];
-                    backend.state = BackendState::Disconnected;
-                    backend.conn = None;
-                    self.metrics.set_backend_state(backend);
-                    self.active_streams = self.active_streams.saturating_sub(1);
-                    self.metrics.active_streams.set(self.active_streams as i64);
-                }
-                tracing::debug!(
-                    stream = %result.stream_id,
-                    backend = %result.backend_id,
-                    "client gone, released backend"
-                );
-                self.spawn_reconnect_if_circuit_allows(result.backend_id);
-            }
-
             ForwardOutcome::Cancelled => {
-                // Client-initiated cancellation. Don't penalize the backend.
+                // Stopped by us, at shutdown. Don't penalize the backend.
                 // The backend connection has been consumed; reconnect.
                 {
                     let backend = &mut self.backends[backend_idx];
@@ -447,7 +439,7 @@ impl Dispatcher {
                 tracing::debug!(
                     stream = %result.stream_id,
                     backend = %result.backend_id,
-                    "stream cancelled, released backend"
+                    "attempt stopped, released backend"
                 );
                 self.spawn_reconnect_if_circuit_allows(result.backend_id);
             }
@@ -652,7 +644,8 @@ impl Dispatcher {
     /// Reflect the forward task's entry into the post-terminal drain window in
     /// `BackendConn.state`. Defensive: only flip Busy → Draining. Per-sender
     /// FIFO on the mpsc means DrainStarted always precedes its matching
-    /// StreamCompleted, so in steady state the backend is always Busy here.
+    /// StreamCompleted, so in steady state the backend is Busy here, or already
+    /// Draining if the attempt was being discarded.
     fn handle_drain_started(&mut self, backend_id: BackendId) {
         let backend = &mut self.backends[backend_id.0];
         if matches!(backend.state, BackendState::Busy) {
@@ -671,6 +664,7 @@ impl Dispatcher {
     /// Enter shutdown mode: flush pending queue with error frames and
     /// remember `done_tx` so we can fire it when the drain condition is met.
     /// If no streams are in flight when called, fires `done_tx` immediately.
+    /// Attempts that are only being discarded are stopped, not waited for.
     fn handle_begin_shutdown(&mut self, done_tx: oneshot::Sender<()>) {
         if self.shutting_down {
             tracing::warn!("BeginShutdown received while already shutting down; ignoring");
@@ -678,6 +672,7 @@ impl Dispatcher {
         }
         self.shutting_down = true;
         self.drain_done_tx = Some(done_tx);
+        self.discarding.clear();
 
         let mut flushed = 0u64;
         // Use the existing remove_at(0) API; BoundedQueue has no pop_front.
@@ -725,7 +720,9 @@ impl Dispatcher {
         }
     }
 
+    /// Dropping the handles stops the attempts.
     fn handle_force_cancel_all(&mut self) {
+        self.discarding.clear();
         let drained: Vec<_> = self.in_flight.drain().map(|(_, f)| f).collect();
         let count = drained.len() as u64;
         for in_flight in drained {
@@ -736,7 +733,6 @@ impl Dispatcher {
                 message: "server shutting down: deadline exceeded".into(),
             };
             in_flight.channel.push_terminal(stream_id, err.to_json());
-            let _ = in_flight.cancel_tx.send(());
         }
         if count > 0 {
             self.metrics
@@ -748,16 +744,28 @@ impl Dispatcher {
         }
     }
 
+    /// Nobody wants this attempt's audio any more. The backend generates on
+    /// regardless, so it is taken for another request only when it is done.
+    /// During shutdown there is no other request to wait for: stop at once.
+    fn discard(&mut self, request_id: RequestId, in_flight: InFlight) {
+        if self.shutting_down {
+            return;
+        }
+        let _ = in_flight.cancel_tx.send(true);
+        self.handle_drain_started(in_flight.backend_id);
+        self.discarding.insert(request_id, in_flight);
+    }
+
     fn handle_cancel(&mut self, key: StreamKey) {
         let Some(request_id) = self.live.remove(&key) else {
             return;
         };
         let (_, stream_id) = key;
 
-        // Try in-flight first: signal the forwarding task to abort.
+        // Try in-flight first.
         if let Some(in_flight) = self.in_flight.remove(&request_id) {
             in_flight.channel.discard(&stream_id);
-            let _ = in_flight.cancel_tx.send(());
+            self.discard(request_id, in_flight);
             tracing::debug!(stream = %stream_id, "cancelling in-flight stream");
             return;
         }
@@ -782,8 +790,8 @@ impl Dispatcher {
         self.metrics.queue_depth.set(self.queue.len() as i64);
 
         let gone = self.in_flight.extract_if(|_, f| f.key.0 == conn_id);
-        for (_, in_flight) in gone {
-            let _ = in_flight.cancel_tx.send(());
+        for (request_id, in_flight) in gone.collect::<Vec<_>>() {
+            self.discard(request_id, in_flight);
         }
         tracing::debug!(
             released = before - self.live.len(),
@@ -852,10 +860,11 @@ impl Dispatcher {
             }
         };
 
-        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let request_id = req.request_id;
         let in_flight = InFlight {
             key: req.key(),
+            backend_id,
             cancel_tx,
             channel: req.channel.clone(),
         };
@@ -1235,11 +1244,12 @@ mod drain_tests {
         let router = BinaryRouter::new(4096);
         let channel = ClientChannel::new(router.clone(), metrics.clone());
 
-        let (tx1, mut rx1) = oneshot::channel();
-        let (tx2, mut rx2) = oneshot::channel();
+        let (tx1, rx1) = watch::channel(false);
+        let (tx2, rx2) = watch::channel(false);
         for (i, sid, cancel_tx) in [(1, "s1", tx1), (2, "s2", tx2)] {
             let in_flight = InFlight {
                 key: (ConnId(1), StreamId::from(sid)),
+                backend_id: BackendId(0),
                 cancel_tx,
                 channel: channel.clone(),
             };
@@ -1249,9 +1259,9 @@ mod drain_tests {
 
         dispatcher.handle_force_cancel_all();
 
-        // Both cancel oneshots fired.
-        assert!(rx1.try_recv().is_ok());
-        assert!(rx2.try_recv().is_ok());
+        // Both attempts were told to stop.
+        assert!(rx1.has_changed().is_err());
+        assert!(rx2.has_changed().is_err());
 
         // in_flight is drained.
         assert!(dispatcher.in_flight.is_empty());
@@ -1393,7 +1403,7 @@ mod identity_tests {
     struct Fixture {
         dispatcher: Dispatcher,
         conns: HashMap<u64, (Arc<BinaryRouter>, ClientChannel)>,
-        cancel_rx: oneshot::Receiver<()>,
+        cancel_rx: watch::Receiver<bool>,
     }
 
     fn key(conn: u64) -> StreamKey {
@@ -1407,7 +1417,7 @@ mod identity_tests {
             let mut f = Self {
                 dispatcher: Dispatcher::new(config, metrics),
                 conns: HashMap::new(),
-                cancel_rx: oneshot::channel().1,
+                cancel_rx: watch::channel(false).1,
             };
             f.start(1, 1);
             f.run_next();
@@ -1448,11 +1458,12 @@ mod identity_tests {
         /// forward task: the test plays that part.
         fn run_next(&mut self) {
             let req = self.dispatcher.queue.remove_at(0).unwrap();
-            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
             self.cancel_rx = cancel_rx;
             self.dispatcher.backends[0].state = BackendState::Busy;
             let in_flight = InFlight {
                 key: req.key(),
+                backend_id: BackendId(0),
                 cancel_tx,
                 channel: req.channel,
             };
@@ -1549,7 +1560,7 @@ mod identity_tests {
 
         f.dispatcher.handle_cancel(key(2));
         assert_eq!(f.dispatcher.queue.len(), 0);
-        assert!(f.cancel_rx.try_recv().is_err());
+        assert!(!f.cancel_rx.has_changed().unwrap());
         assert!(f.dispatcher.in_flight.contains_key(&RequestId(1)));
 
         f.start(2, 3);
@@ -1883,14 +1894,14 @@ mod identity_tests {
         let mut f = Fixture::new();
         f.start(3, 4);
         f.dispatcher.handle_client_disconnected(ConnId(3));
-        assert!(f.cancel_rx.try_recv().is_err());
+        assert!(!f.cancel_rx.has_changed().unwrap());
         assert!(f.dispatcher.in_flight.contains_key(&RequestId(1)));
 
         f.submit(1, 2, "s2", "hi");
         f.start(2, 3); // same stream_id as the in-flight one
         f.dispatcher.handle_client_disconnected(ConnId(1));
 
-        assert!(f.cancel_rx.try_recv().is_ok());
+        assert!(f.cancel_rx.has_changed().unwrap() && *f.cancel_rx.borrow());
         assert!(f.dispatcher.in_flight.is_empty());
         assert_eq!(f.dispatcher.queue.len(), 1);
         assert_eq!(f.dispatcher.live, HashMap::from([(key(2), RequestId(3))]));
@@ -2190,6 +2201,34 @@ mod warm_slot_tests {
         d.handle_stream_completed(ForwardResult::new(BackendId(0), request, outcome));
         assert_eq!((d.queue.len(), d.live.len()), (0, 0));
         assert_clean(&d, 0);
+    }
+
+    /// Not before the backend is done, and then without any backoff.
+    #[tokio::test]
+    async fn backend_of_a_discarded_attempt_reconnects_when_that_has_ended() {
+        for disconnect in [false, true] {
+            let mut d = dispatcher(1);
+            d.backends[0].reconnect_attempt = 3;
+            let mut job_rx = announce_now(&mut d, 0);
+            d.handle_new_request(request_with_retries(3));
+            let job = job_rx.try_recv().unwrap();
+            if disconnect {
+                d.handle_client_disconnected(job.request.conn_id);
+            } else {
+                d.handle_cancel(job.request.key());
+            }
+            assert_shown(&d, "closed", "draining");
+            assert_eq!(d.backends[0].epoch, 1, "reconnected");
+            // Told to discard, not to stop.
+            assert!(job.cancel_rx.has_changed().unwrap() && *job.cancel_rx.borrow());
+
+            complete(&mut d, 0, job, success());
+            assert_shown(&d, "closed", "connecting");
+            assert_eq!((d.backends[0].epoch, d.backends[0].reconnect_attempt), (2, 0));
+            assert_eq!(d.backends[0].scoring.total_requests, 1);
+            assert_eq!(d.active_streams, 0);
+            assert!(d.discarding.is_empty() && d.live.is_empty());
+        }
     }
 
     #[tokio::test]

@@ -96,6 +96,9 @@ pub struct Seen {
     /// The text of every `start` received.
     pub texts: Vec<String>,
     pub pongs: usize,
+    /// Connections that the multiplexer closed or dropped while the backend,
+    /// waiting at a gate, was not done with the request.
+    pub cut_short: usize,
     /// The gates the test has opened, see `spawn_scripted_backend`.
     released: HashSet<String>,
 }
@@ -156,6 +159,10 @@ async fn gate_opened(seen: &Mutex<Seen>, gate: &str) {
     while !seen.lock().unwrap().released.contains(gate) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+}
+
+async fn closed_by_peer(ws: &mut WebSocketStream<TcpStream>) {
+    while matches!(ws.next().await, Some(Ok(msg)) if !msg.is_close()) {}
 }
 
 async fn serve_one_request(
@@ -241,7 +248,13 @@ async fn serve_one_request(
     let (mut chunks, mut ended) = (0.0, false);
     for word in text.split_whitespace().chain(["done"]) {
         if let Some(gate) = word.strip_prefix("until:") {
-            gate_opened(&seen, gate).await;
+            tokio::select! {
+                _ = gate_opened(&seen, gate) => {}
+                _ = closed_by_peer(&mut ws) => {
+                    seen.lock().unwrap().cut_short += usize::from(!ended);
+                    return None;
+                }
+            }
         } else if word != "done" {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let chunk = Message::binary(word.as_bytes().to_vec());
@@ -268,8 +281,14 @@ pub struct Mux {
 
 impl Mux {
     pub async fn over(backends: Vec<FakeBackend>) -> Self {
-        let addrs = backends.iter().map(|b| b.addr).collect();
-        let mut mux = Self::spawn_with(config(addrs)).await;
+        Self::over_with(backends, |_| {}).await
+    }
+
+    /// The same with changes to the test config.
+    pub async fn over_with(backends: Vec<FakeBackend>, change: impl FnOnce(&mut Config)) -> Self {
+        let mut config = config(backends.iter().map(|b| b.addr).collect());
+        change(Arc::make_mut(&mut config));
+        let mut mux = Self::spawn_with(config).await;
         mux.backends = backends;
         mux
     }
@@ -352,15 +371,25 @@ impl Mux {
         self.dispatch_tx.send(begin).await.ok().unwrap();
         done_rx
     }
+
+    /// The shutdown deadline is over.
+    pub async fn force_cancel_all(&self) {
+        let force = DispatchEvent::ForceCancelAll;
+        self.dispatch_tx.send(force).await.ok().unwrap();
+    }
 }
 
 /// A multiplexer in front of `backends` well-behaved fake backends.
 pub async fn spawn_mux(backends: usize) -> Mux {
+    spawn_mux_with(backends, |_| {}).await
+}
+
+pub async fn spawn_mux_with(backends: usize, change: impl FnOnce(&mut Config)) -> Mux {
     let mut fakes = Vec::new();
     for _ in 0..backends {
         fakes.push(spawn_scripted_backend(|_| OnAccept::Serve).await);
     }
-    Mux::over(fakes).await
+    Mux::over_with(fakes, change).await
 }
 
 /// What one stream received: its audio words in order, and its terminal frame.
@@ -435,6 +464,11 @@ impl TestClient {
                 return v;
             }
         }
+    }
+
+    /// The audio read so far for this stream.
+    pub fn heard(&self, stream_id: &str) -> Vec<String> {
+        self.audio.get(stream_id).cloned().unwrap_or_default()
     }
 
     /// Wait until the dispatcher has handled everything sent so far, and check

@@ -67,7 +67,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::test_support::{Mux, StreamResult, TestClient, config, spawn_mux};
+    use crate::config::Config;
+    use crate::test_support::{
+        Mux, StreamResult, TestClient, WAIT, config, spawn_mux, spawn_mux_with,
+    };
 
     fn text(word: &str, n: usize) -> String {
         vec![word; n].join(" ")
@@ -272,33 +275,193 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn disconnect_frees_a_silent_backend_for_other_connections() {
-        for close_message in [false, true] {
-            let mux = spawn_mux(1).await;
-            let mut gone = TestClient::connect(mux.addr).await;
-            let mut other = TestClient::connect(mux.addr).await;
-            gone.start("s1", "hang").await;
-            mux.started("hang").await;
-            gone.start("s2", "queued").await;
-            gone.expect_text("queued").await;
-            gone.expect_text("queued").await;
-            other.start("s1", "b b").await;
-            other.expect_text("queued").await;
-            let health = mux.health().await;
-            assert_eq!((health.active_streams, health.queue_depth), (1, 2));
+    /// How a client gives up a stream that is in flight.
+    #[derive(Clone, Copy, Debug)]
+    enum GiveUp {
+        Cancel,
+        CloseMessage,
+        Disconnect,
+    }
 
-            // Nothing but the disconnect frees the backend: the hang timeout
-            // is longer than the client waits.
-            if close_message {
-                gone.send_close().await;
-            } else {
-                drop(gone);
+    impl GiveUp {
+        /// Give up "s1", and return the client if it is still there.
+        async fn act(self, mut client: TestClient) -> Option<TestClient> {
+            match self {
+                Self::Cancel => {
+                    client.cancel("s1").await;
+                    client.sync().await;
+                    Some(client)
+                }
+                Self::CloseMessage => {
+                    client.send_close().await;
+                    None
+                }
+                Self::Disconnect => None,
             }
+        }
+    }
+
+    const WAYS: [GiveUp; 3] = [GiveUp::Cancel, GiveUp::CloseMessage, GiveUp::Disconnect];
+
+    /// Time for things that must not happen. Too little cannot fail a test.
+    async fn a_while() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// Before any audio, and mid-stream.
+    #[tokio::test]
+    async fn given_up_stream_is_discarded_until_the_backend_is_done() {
+        for (give_up, forwarded) in WAYS.into_iter().flat_map(|way| [(way, 0), (way, 1)]) {
+            let label = format!("{give_up:?} after {forwarded} chunks");
+            let short = |c: &mut Config| c.drain_timeout = Duration::from_millis(1);
+            let mux = spawn_mux_with(1, short).await;
+            let mut client = TestClient::connect(mux.addr).await;
+            let mut other = TestClient::connect(mux.addr).await;
+            let text = ["until:go b b", "a until:go b b"][forwarded];
+            client.start("s1", text).await;
+            client.expect_text("queued").await;
+            mux.started(text).await;
+            let chunks = || mux.metrics.chunk_forward_seconds.get_sample_count();
+            while chunks() < forwarded as u64 {
+                tokio::task::yield_now().await;
+            }
+            client.start("s2", "queued").await;
+            client.expect_text("queued").await;
+
+            let client = give_up.act(client).await;
+            mux.wait_for(|h| h.backends[0].state == "draining").await;
+            other.start("s1", "o o").await;
+            other.expect_text("queued").await;
+            a_while().await;
+            assert_eq!(mux.health().await.backends[0].state, "draining", "{label}");
+            {
+                let seen = mux.backends[0].seen.lock().unwrap();
+                assert_eq!((seen.cut_short, seen.accepted.len()), (0, 1), "{label}");
+            }
+
+            mux.release("go");
+            let texts = match client {
+                Some(mut client) => {
+                    let s2 = &client.finish(1).await["s2"];
+                    assert_done(s2, "queued", 1);
+                    client.sync().await; // no terminal frame for "s1"
+                    assert!(!client.heard("s1").contains(&"b".into()), "{label}");
+                    vec![text, "queued", "o o"]
+                }
+                None => vec![text, "o o"],
+            };
+            assert_done(&other.finish(1).await["s1"], "o", 2);
+            mux.all_ready().await;
+            // Every connect was welcome, and every exchange a good sample.
+            let seen = mux.backends[0].seen.lock().unwrap();
+            assert_eq!(seen.texts, texts, "{label}");
+            assert_eq!(seen.accepted.len(), texts.len() + 1, "{label}");
+            drop(seen);
+            let backend = &mux.health().await.backends[0];
+            assert_eq!(backend.total_requests, texts.len() as u64, "{label}");
+            assert_eq!((backend.error_rate, backend.consecutive_failures), (0.0, 0));
+            // Only what a client was still there for.
+            let served = texts.len() as u64 - 1;
+            let count = |status| {
+                let requests = &mux.metrics.requests_total;
+                requests.with_label_values(&[status]).get()
+            };
+            assert_eq!([count("success"), count("retry"), count("error")], [served, 0, 0]);
+            assert_eq!(mux.metrics.ttfc_seconds.get_sample_count(), served);
+            let words: usize = texts[1..].iter().map(|t| t.split(' ').count()).sum();
+            assert_eq!(chunks(), (forwarded + words) as u64, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_that_falls_silent_after_the_client_gave_up_is_hung() {
+        for give_up in WAYS {
+            let hang = |c: &mut Config| c.hang_timeout = Duration::from_millis(400);
+            let mux = spawn_mux_with(1, hang).await;
+            let mut client = TestClient::connect(mux.addr).await;
+            let mut other = TestClient::connect(mux.addr).await;
+            client.start("s1", "hang").await;
+            client.expect_text("queued").await;
+            mux.started("hang").await;
+            other.start("s1", "b b").await;
+            let client = give_up.act(client).await;
+
+            // The hang timeout frees the backend for others.
             assert_done(&other.finish(1).await["s1"], "b", 2);
             let texts = mux.backends[0].seen.lock().unwrap().texts.clone();
-            assert_eq!(texts, ["hang", "b b"], "the queued request ran");
+            assert_eq!(texts, ["hang", "b b"], "retried after {give_up:?}");
+            let backend = &mux.health().await.backends[0];
+            let record = (backend.total_requests, backend.error_rate);
+            assert_eq!(record, (2, 0.5), "{give_up:?}");
+            let retries = mux.metrics.requests_total.with_label_values(&["retry"]);
+            assert_eq!(retries.get(), 0);
+            if let Some(mut client) = client {
+                client.sync().await; // no frame for "s1"
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_live_streams_but_not_for_discarded_ones() {
+        // Only a discard.
+        for give_up in WAYS {
+            let mux = spawn_mux(1).await;
+            let mut client = TestClient::connect(mux.addr).await;
+            client.start("s1", "a until:never").await;
+            client.expect_text("queued").await;
+            mux.started("a until:never").await;
+            let _client = give_up.act(client).await;
+            mux.wait_for(|h| h.backends[0].state == "draining").await;
+            let drained = mux.begin_shutdown().await;
+            let drained = tokio::time::timeout(WAIT, drained).await;
+            drained.expect("shutdown waits for the discard").unwrap();
+        }
+
+        // A stream given up before the shutdown, and one after, next to a live
+        // one.
+        for before in [true, false] {
+            let mux = spawn_mux(2).await;
+            let mut client = TestClient::connect(mux.addr).await;
+            client.start("s1", "a until:never").await;
+            client.expect_text("queued").await;
+            mux.started("a until:never").await;
+            client.start("live", "l until:live l").await;
+            client.expect_text("queued").await;
+            mux.started("l until:live l").await;
+            let mut drained = if before {
+                client.cancel("s1").await;
+                client.sync().await;
+                mux.begin_shutdown().await
+            } else {
+                let drained = mux.begin_shutdown().await;
+                client.cancel("s1").await;
+                client.sync().await;
+                drained
+            };
+            mux.wait_for(|h| h.active_streams == 1).await;
+            a_while().await;
+            assert!(drained.try_recv().is_err(), "did not wait for the live stream");
+            mux.release("live");
+            assert_done(&client.finish(1).await["live"], "l", 2);
+            let drained = tokio::time::timeout(WAIT, drained).await;
+            drained.expect("shutdown waits for the discard").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_deadline_stops_the_live_streams() {
+        let mux = spawn_mux(1).await;
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("s1", "a until:never").await;
+        client.expect_text("queued").await;
+        mux.started("a until:never").await;
+        let drained = mux.begin_shutdown().await;
+        mux.force_cancel_all().await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        let message = s1.terminal["message"].as_str().unwrap();
+        assert!(message.contains("deadline exceeded"), "{message}");
+        let drained = tokio::time::timeout(WAIT, drained).await;
+        drained.expect("the attempt goes on").unwrap();
     }
 
     #[tokio::test]

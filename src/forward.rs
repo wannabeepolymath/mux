@@ -2,8 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::backend::{BackendWs, ConnectionLoss, clip};
@@ -30,7 +29,7 @@ pub enum ForwardOutcome {
     MalformedResponse(String),
     /// An `error` after the backend had begun: after `queued` or audio.
     BackendError(String),
-    ClientGone,
+    /// The dispatcher stopped the attempt. Says nothing about the backend.
     Cancelled,
 }
 
@@ -84,11 +83,11 @@ impl ForwardResult {
 
 /// Execute a single forwarding attempt using the warm `ws` connection passed in.
 ///
-/// `cancel_rx` lets the dispatcher abort an in-flight stream on client request.
-/// The dispatcher holds the sender until the attempt completes or it signals a
-/// cancel, so a sender dropped without a send means the dispatcher itself is
-/// gone. Nobody is left to act on a result, so that also ends the attempt as
-/// `Cancelled` and frees the backend.
+/// `cancel_rx` turns true once nobody wants the audio any more. The backend
+/// cannot be told, so the attempt goes on without forwarding anything until the
+/// backend is done with it, and reports how that ended. The dispatcher holds the
+/// sender until the attempt completes. If it drops it before that, or is gone
+/// itself, the attempt ends at once as `Cancelled` and drops the connection.
 /// `drain_timeout` bounds the post-terminal read-to-EOF window.
 /// `dispatch_tx` is used to fire `DispatchEvent::DrainStarted` immediately
 /// before each drain so the dispatcher can flip backend state Busy → Draining.
@@ -99,7 +98,7 @@ pub async fn run_forwarding(
     request: PendingRequest,
     hang_timeout: Duration,
     drain_timeout: Duration,
-    cancel_rx: oneshot::Receiver<()>,
+    cancel_rx: watch::Receiver<bool>,
     metrics: Arc<Metrics>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
 ) -> ForwardResult {
@@ -120,8 +119,8 @@ pub async fn run_forwarding(
     .await;
 
     // ws is dropped here — by this point either drain_close has consumed the
-    // peer's FIN (passive-close path) or the peer never sent FIN (active-close
-    // path: hang/cancel). Either way, the slot is consumed.
+    // peer's FIN (passive-close path) or the peer never sent FIN (hung, or the
+    // attempt was stopped). Either way, the slot is consumed.
     drop(ws);
 
     ForwardResult::new(backend_id, request, outcome)
@@ -137,7 +136,7 @@ async fn do_forward(
     channel: &ClientChannel,
     hang_timeout: Duration,
     drain_timeout: Duration,
-    mut cancel_rx: oneshot::Receiver<()>,
+    mut cancel_rx: watch::Receiver<bool>,
     metrics: &Arc<Metrics>,
     backend_id: BackendId,
     dispatch_tx: &mpsc::Sender<DispatchEvent>,
@@ -149,7 +148,12 @@ async fn do_forward(
     });
     let start = Message::Text(start_json.to_string().into());
     // However much of it is out: no backend begins an incomplete message.
-    match tokio::time::timeout(hang_timeout, ws.send(start)).await {
+    let sent = tokio::select! {
+        biased;
+        _ = stopped(&mut cancel_rx) => return ForwardOutcome::Cancelled,
+        sent = tokio::time::timeout(hang_timeout, ws.send(start)) => sent,
+    };
+    match sent {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             return ForwardOutcome::SlotLost(ConnectionLoss::Closed(format!("send start: {e}")));
@@ -169,14 +173,7 @@ async fn do_forward(
     loop {
         tokio::select! {
             biased;
-            _ = &mut cancel_rx => {
-                tracing::debug!(stream = %stream_id, "stream cancelled");
-                // Best-effort: try to send WS Close, then short drain. Backend
-                // doesn't support cancel, so we'll likely end as active closer.
-                notify_drain_started(dispatch_tx, backend_id).await;
-                active_close(ws, drain_timeout).await;
-                return ForwardOutcome::Cancelled;
-            }
+            _ = stopped(&mut cancel_rx) => return ForwardOutcome::Cancelled,
             // Before the timer, so that audio that is already here still counts.
             // The condition keeps other frames from putting the timer off.
             read = ws.next(), if tokio::time::Instant::now() < hung_at => {
@@ -202,20 +199,9 @@ async fn do_forward(
                             if first_chunk_time.is_none() {
                                 first_chunk_time = Some(Instant::now());
                             }
-                            // Cancel check first — non-blocking, no yield.
-                            // Anything but Empty (a cancel, or the sender gone)
-                            // completes the receiver, and polling it again in
-                            // the select would panic: always return.
-                            if !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty)) {
-                                notify_drain_started(dispatch_tx, backend_id).await;
-                                active_close(ws, drain_timeout).await;
-                                return ForwardOutcome::Cancelled;
-                            }
-                            // Client-gone check.
-                            if channel.is_closed() {
-                                notify_drain_started(dispatch_tx, backend_id).await;
-                                active_close(ws, drain_timeout).await;
-                                return ForwardOutcome::ClientGone;
+                            // Discarded, or stopped since the select looked.
+                            if *cancel_rx.borrow() || cancel_rx.has_changed().is_err() {
+                                continue;
                             }
                             let chunk_start = Instant::now();
                             // None is unreachable: the client reader bounds the id.
@@ -278,10 +264,13 @@ async fn do_forward(
     }
 }
 
+/// Wait until the dispatcher has dropped its end of the cancel channel.
+async fn stopped(cancel_rx: &mut watch::Receiver<bool>) {
+    while cancel_rx.changed().await.is_ok() {}
+}
+
 /// Best-effort active close: send WS Close frame (capped at 50ms), then drain.
-/// Used on Cancel/ClientGone paths where we want to be polite even though the
-/// server doesn't support cancellation and will likely keep producing frames,
-/// and for a warm connection the dispatcher no longer wants.
+/// Used for a warm connection the dispatcher no longer wants.
 pub async fn active_close(ws: &mut BackendWs, drain_timeout: Duration) {
     let _ = tokio::time::timeout(Duration::from_millis(50), ws.close(None)).await;
     drain_close(ws, drain_timeout).await;
@@ -302,9 +291,8 @@ pub async fn drain_close(ws: &mut BackendWs, deadline: Duration) {
 /// gauge lie. The dispatcher channel is capped at 256; this send is at most
 /// one per terminal outcome.
 ///
-/// Call once per terminal path BEFORE `drain_close` / `active_close`. Do not
-/// embed in `drain_close` itself — `active_close` calls `drain_close` and
-/// double-firing would be a bug.
+/// Call once per terminal path BEFORE `drain_close`. Not embedded there: a
+/// connection without a request is drained as well.
 async fn notify_drain_started(
     dispatch_tx: &mpsc::Sender<DispatchEvent>,
     backend_id: BackendId,
@@ -358,7 +346,7 @@ mod tests {
     async fn attempt(ws: BackendWs, text: &str) -> ForwardOutcome {
         let mut request = request();
         request.text = text.into();
-        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
@@ -382,7 +370,7 @@ mod tests {
 
     /// An attempt on a paused clock, and what the test controls and sees of it.
     struct Paused {
-        cancel_tx: Option<oneshot::Sender<()>>,
+        cancel_tx: Option<watch::Sender<bool>>,
         metrics: Arc<Metrics>,
     }
 
@@ -397,7 +385,7 @@ mod tests {
             let mut request = request();
             request.text = text.into();
             request.retries_remaining = 3;
-            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
             let metrics = Arc::new(Metrics::new().unwrap());
             let test = Self {
                 cancel_tx: Some(cancel_tx),
@@ -605,6 +593,100 @@ mod tests {
         assert!(took > HANG * 5 / 4);
     }
 
+    /// When something happens to the attempt.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum When {
+        WritingStart,
+        BeforeAudio,
+        MidStream,
+    }
+
+    /// An attempt that is at this point, and the backend's end of it.
+    async fn attempt_at(
+        when: When,
+    ) -> (Paused, BackendEnd, impl Future<Output = (ForwardResult, Duration)>) {
+        let (ws, mut backend) = connection().await;
+        let size = if when == When::WritingStart { 8 << 20 } else { 2 };
+        let (test, attempt) = Paused::run(ws, &"x".repeat(size));
+        let mut attempt = Box::pin(attempt);
+        let reached = async {
+            if when == When::WritingStart {
+                assert_eq!(backend.get_ref().peek(&mut [0]).await.unwrap(), 1);
+                return;
+            }
+            assert!(backend.next().await.unwrap().unwrap().is_text());
+            backend.send(queued()).await.unwrap();
+            if when == When::MidStream {
+                backend.send(Message::binary("audio")).await.unwrap();
+                test.forwarded(1).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut attempt => panic!("ended before {when:?}"),
+            _ = reached => {}
+        }
+        (test, backend, attempt)
+    }
+
+    const POINTS: [When; 3] = [When::WritingStart, When::BeforeAudio, When::MidStream];
+
+    #[tokio::test(start_paused = true)]
+    async fn discarded_attempt_reads_on_unseen_and_reports_how_the_backend_ended() {
+        for (when, silent) in POINTS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+            let label = format!("{when:?}, silent={silent}");
+            let (test, mut backend, attempt) = attempt_at(when).await;
+            test.cancel_tx.as_ref().unwrap().send(true).unwrap();
+            let ((result, took), ()) = tokio::join!(attempt, async {
+                if when == When::WritingStart {
+                    assert!(backend.next().await.unwrap().unwrap().is_text());
+                }
+                // Longer than the hang timeout in all.
+                for _ in 0..3 {
+                    advance(HANG * 3 / 4).await;
+                    backend.send(Message::binary("audio")).await.unwrap();
+                    // The Pong is all that comes back, and no Close.
+                    backend.send(ping()).await.unwrap();
+                    let answer = backend.next().await.unwrap().unwrap();
+                    assert!(answer.is_pong(), "{label}: {answer:?}");
+                }
+                if silent {
+                    advance(HANG).await;
+                } else {
+                    backend.send(done()).await.unwrap();
+                    backend.close(None).await.unwrap();
+                }
+                while let Some(Ok(_)) = backend.next().await {}
+                drop(backend);
+            });
+            let as_expected = match result.outcome {
+                ForwardOutcome::Success { .. } => !silent,
+                ForwardOutcome::BackendHung => silent,
+                _ => false,
+            };
+            assert!(as_expected, "{label}: {:?}", result.outcome);
+            assert!(took > 2 * HANG, "{label}: {took:?}");
+            let forwarded = test.metrics.chunk_forward_seconds.get_sample_count();
+            assert_eq!(forwarded, u64::from(when == When::MidStream), "{label}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_attempt_ends_at_once() {
+        for (when, discarding) in POINTS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+            let (mut test, _backend, attempt) = attempt_at(when).await;
+            let cancel_tx = test.cancel_tx.take().unwrap();
+            if discarding {
+                cancel_tx.send(true).unwrap();
+            }
+            drop(cancel_tx);
+            let (result, took) = attempt.await;
+            let label = format!("{when:?}, discarding={discarding}");
+            let outcome = result.outcome;
+            assert!(matches!(outcome, ForwardOutcome::Cancelled), "{label}: {outcome:?}");
+            assert_eq!(took, Duration::ZERO, "{label}");
+        }
+    }
+
     /// Whether the first poll of the write fails, writes nothing or writes a
     /// part says nothing about the request: without its `start` complete, no
     /// backend has begun it.
@@ -724,7 +806,7 @@ mod tests {
 
     /// A waker that drops the cancel sender together with its last clone.
     struct SenderInWaker {
-        _cancel_tx: oneshot::Sender<()>,
+        _cancel_tx: watch::Sender<bool>,
         woken: Arc<Notify>,
     }
 
@@ -750,7 +832,7 @@ mod tests {
         let (ws, mut backend) = (ws.unwrap().0, backend);
 
         let metrics = Arc::new(Metrics::new().unwrap());
-        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
         let mut attempt = Box::pin(run_forwarding(
