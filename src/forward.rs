@@ -22,7 +22,8 @@ pub enum ForwardOutcome {
         audio_duration: f64,
     },
     /// The backend cannot have begun the request: the connection was gone
-    /// before all of `start` was written, or the first answer was an `error`.
+    /// before all of `start` was written, that took longer than the hang
+    /// timeout, or the first answer was an `error`.
     SlotLost(ConnectionLoss),
     BackendCrashed,
     BackendHung,
@@ -147,9 +148,16 @@ async fn do_forward(
         "speaker_id": speaker_id,
     });
     let start = Message::Text(start_json.to_string().into());
-    if let Err(e) = ws.send(start).await {
-        // However much of it is out: no backend begins an incomplete message.
-        return ForwardOutcome::SlotLost(ConnectionLoss::Closed(format!("send start: {e}")));
+    // However much of it is out: no backend begins an incomplete message.
+    match tokio::time::timeout(hang_timeout, ws.send(start)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return ForwardOutcome::SlotLost(ConnectionLoss::Closed(format!("send start: {e}")));
+        }
+        Err(_) => {
+            let error = format!("send start: not taken in {hang_timeout:?}");
+            return ForwardOutcome::SlotLost(ConnectionLoss::Failed(error));
+        }
     }
 
     let request_start = Instant::now();
@@ -315,6 +323,7 @@ mod tests {
     use std::os::fd::AsFd;
     use std::pin::pin;
     use std::task::{Context, Wake, Waker};
+    use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::sync::Notify;
     use tokio::task::{consume_budget, yield_now};
@@ -542,6 +551,58 @@ mod tests {
         let outcome = result.outcome;
         assert!(matches!(outcome, ForwardOutcome::Success { .. }), "{outcome:?}");
         assert!(took > 9 * HANG);
+    }
+
+    /// The handshake is all this backend ever reads.
+    #[tokio::test(start_paused = true)]
+    async fn start_that_nobody_reads_is_given_up_after_the_hang_timeout() {
+        let (ws, backend) = connection().await;
+        let (_test, attempt) = Paused::run(ws, &"x".repeat(8 << 20));
+        let ((result, took), ()) = tokio::join!(attempt, async {
+            assert_eq!(backend.get_ref().peek(&mut [0]).await.unwrap(), 1);
+            for _ in 0..3 * HANG.as_secs() {
+                advance(STEP).await;
+            }
+            reset(backend);
+        });
+        assert!(took >= HANG && took <= HANG + STEP, "{took:?}");
+        let ForwardOutcome::SlotLost(ConnectionLoss::Failed(e)) = &result.outcome else {
+            panic!("{:?}", result.outcome);
+        };
+        assert!(e.starts_with("send start: "), "{e}");
+        let request = result.into_request();
+        assert_eq!(request.retries_remaining, 3);
+        assert!(request.tried_backends.is_empty());
+    }
+
+    /// The backend takes most of the hang timeout to read the `start`, and then
+    /// most of another to send the first chunk.
+    #[tokio::test(start_paused = true)]
+    async fn start_that_is_read_slowly_is_delivered() {
+        const PART: usize = 1 << 14;
+        let text = "x".repeat(64 * PART);
+        let start = serde_json::json!({"type": "start", "text": text, "speaker_id": 0});
+        // With the frame's header: 2 bytes, a 64-bit length and the mask.
+        let mut left = 2 + 8 + 4 + start.to_string().len();
+        let parts = left.div_ceil(PART) as u32;
+        let (ws, mut backend) = connection().await;
+        let (test, attempt) = Paused::run(ws, &text);
+        let ((result, took), ()) = tokio::join!(attempt, async {
+            while left > 0 {
+                advance(HANG * 3 / 4 / parts).await;
+                let mut part = vec![0; left.min(PART)];
+                left -= backend.get_mut().read_exact(&mut part).await.unwrap();
+            }
+            backend.send(queued()).await.unwrap();
+            advance(HANG * 3 / 4).await;
+            backend.send(Message::binary("audio")).await.unwrap();
+            test.forwarded(1).await;
+            backend.send(done()).await.unwrap();
+            drop(backend);
+        });
+        let outcome = result.outcome;
+        assert!(matches!(outcome, ForwardOutcome::Success { .. }), "{outcome:?}");
+        assert!(took > HANG * 5 / 4);
     }
 
     /// Whether the first poll of the write fails, writes nothing or writes a
