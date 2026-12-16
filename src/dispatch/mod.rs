@@ -351,7 +351,10 @@ impl Dispatcher {
 
                 {
                     let backend = &mut self.backends[backend_idx];
-                    backend.scoring.record_ttfc(ttfc.as_secs_f64() * 1000.0);
+                    // Zero if there was no chunk to measure.
+                    if !ttfc.is_zero() {
+                        backend.scoring.record_ttfc(ttfc.as_secs_f64() * 1000.0);
+                    }
                     backend.scoring.record_result(true);
                     backend.circuit.record_success();
                     backend.state = BackendState::Disconnected;
@@ -461,8 +464,6 @@ impl Dispatcher {
     ) {
         let backend = &mut self.backends[backend_id.0];
         backend.scoring.record_result(false);
-        let penalty_ms = self.config.hang_timeout.as_secs_f64() * 1000.0;
-        backend.scoring.record_ttfc(penalty_ms);
         let circuit_just_opened = backend.circuit.record_failure();
         backend.state = BackendState::Disconnected;
         backend.conn = None;
@@ -2714,6 +2715,39 @@ mod warm_slot_tests {
         half_open(&mut d);
         run_one(&mut d, ForwardOutcome::Cancelled);
         assert_shown(&d, "half_open", "connecting");
+    }
+
+    #[tokio::test]
+    async fn only_measured_times_to_the_first_chunk_enter_the_score() {
+        let shown = |d: &Dispatcher| d.snapshot().backends[0].ttfc_ewma_ms;
+        let served = |ms: u32, audio_duration| ForwardOutcome::Success {
+            ttfc: ms * MS,
+            audio_duration,
+        };
+        let failures = [
+            ForwardOutcome::BackendHung,
+            ForwardOutcome::BackendCrashed,
+            ForwardOutcome::MalformedResponse("x".into()),
+            ForwardOutcome::BackendError("x".into()),
+        ];
+        for failure in failures {
+            let label = format!("{failure:?}");
+            let mut d = dispatcher(1);
+            run_one(&mut d, failure);
+            assert_eq!(shown(&d), 0.0, "{label}");
+            run_one(&mut d, served(300, 1.0));
+            assert_eq!(shown(&d), 300.0, "{label}");
+        }
+
+        let mut d = dispatcher(1);
+        run_one(&mut d, served(300, 1.0));
+        run_one(&mut d, ForwardOutcome::BackendHung);
+        // A `done` without any audio before it.
+        run_one(&mut d, served(0, 0.0));
+        assert_eq!(shown(&d), 300.0);
+        run_one(&mut d, served(400, 1.0));
+        assert_eq!(shown(&d), 330.0);
+        assert_eq!(d.backends[0].scoring.total_requests, 4);
     }
 
     #[tokio::test]

@@ -6,7 +6,8 @@ const WINDOW_SIZE: usize = 20;
 /// Tracks per-backend performance metrics for adaptive routing.
 #[derive(Debug)]
 pub struct BackendScoring {
-    /// Exponentially weighted moving average of time-to-first-chunk (ms).
+    /// Exponentially weighted moving average of time-to-first-chunk (ms), over
+    /// measured ones only. 0 until there is one.
     ttfc_ewma_ms: f64,
     /// Sliding window of recent request outcomes (true = success).
     recent_results: VecDeque<bool>,
