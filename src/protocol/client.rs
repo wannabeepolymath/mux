@@ -27,16 +27,19 @@ impl ClientMessage {
     /// stream if it can, and quotes only a little of what the client sent.
     pub fn parse(text: &str) -> Result<Self, String> {
         let invalid = |e: serde_json::Error| format!("invalid message: {}", clip(&e.to_string()));
-        let value: Value = serde_json::from_str(text).map_err(invalid)?;
         // From an array serde would take the fields in their order.
-        if !value.is_object() {
+        if !text.trim_start().starts_with('{') {
             return Err("invalid message: not a JSON object".into());
         }
-        Self::deserialize(&value).map_err(|e| match value["stream_id"].as_str() {
-            Some(id) if (1..=MAX_STREAM_ID_BYTES).contains(&id.len()) => {
-                format!("{} (stream_id {:?})", invalid(e), clip(id))
+        // Not by way of a `Value`: that keeps the last of two equal keys.
+        serde_json::from_str(text).map_err(|e| {
+            let value: Value = serde_json::from_str(text).unwrap_or_default();
+            match value["stream_id"].as_str() {
+                Some(id) if (1..=MAX_STREAM_ID_BYTES).contains(&id.len()) => {
+                    format!("{} (stream_id {:?})", invalid(e), clip(id))
+                }
+                _ => invalid(e),
             }
-            _ => invalid(e),
         })
     }
 }

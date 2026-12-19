@@ -922,6 +922,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_that_repeats_a_key_is_refused() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        c.start("s1", "a until:repeated a").await;
+        c.expect_text("queued").await;
+        for repeats in [
+            r#"{"type":"start","type":"cancel","stream_id":"s1"}"#,
+            r#"{"type":"start","type":"close"}"#,
+            r#"{"type":"cancel","stream_id":"s2","stream_id":"s1"}"#,
+            r#"{"type":"start","stream_id":"s2","text":"b","text":"c"}"#,
+        ] {
+            c.send(repeats).await;
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], "", "{repeats}: {err}");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains("duplicate field"), "{message}");
+        }
+        mux.release("repeated");
+        assert_done(&c.finish(1).await["s1"], "a", 2);
+        c.send(r#"{"text":"b","priority":10,"speaker_id":0,"stream_id":"s1","type":"start"}"#)
+            .await;
+        assert_done(&c.finish(1).await["s1"], "b", 1);
+    }
+
+    #[tokio::test]
     async fn unusable_message_names_its_stream_but_does_not_end_it() {
         let mux = spawn_mux(1).await;
         let mut c = TestClient::connect(mux.addr).await;
