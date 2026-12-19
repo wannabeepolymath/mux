@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
-use tokio::time::{MissedTickBehavior, interval_at, timeout};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{MissedTickBehavior, interval_at, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -31,6 +31,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A client that sent nothing for this long, not even a Pong, is gone. Two
 /// Pings and some time to answer.
+///
+/// The time starts again with each completed write of a frame other than a
+/// Ping: a slow client gets to a Ping only after the audio ahead of it. A write
+/// completes only while the kernel still takes data. A client that is gone
+/// fills the send buffer, and then runs into `WRITE_TIMEOUT`; if there are only
+/// Pings to write, this limit applies.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Handle a single client WebSocket connection.
@@ -48,20 +54,28 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let router = BinaryRouter::new(config.client_buffer_bytes);
     let channel = ClientChannel::new(router.clone(), metrics.clone());
 
-    let mut writer_handle = tokio::spawn(client_writer(ws_sink, router.clone()));
+    let (written_tx, written) = watch::channel(tokio::time::Instant::now());
+    let mut writer_handle = tokio::spawn(client_writer(ws_sink, router.clone(), written_tx));
 
     tracing::debug!(client = %client_addr, "client connected");
 
     loop {
         let read = async {
             router.text_room().await;
-            timeout(IDLE_TIMEOUT, ws_stream.next()).await
+            let mut alive = tokio::time::Instant::now();
+            loop {
+                match timeout_at(alive + IDLE_TIMEOUT, ws_stream.next()).await {
+                    Ok(msg_result) => return Ok(msg_result),
+                    Err(_) if *written.borrow() > alive => alive = *written.borrow(),
+                    Err(_) => return Err(format!("nothing received in {IDLE_TIMEOUT:?}")),
+                }
+            }
         };
         let msg_result = tokio::select! {
             read = read => match read {
                 Ok(msg_result) => msg_result,
-                Err(_) => {
-                    tracing::debug!(client = %client_addr, "nothing received in {IDLE_TIMEOUT:?}");
+                Err(reason) => {
+                    tracing::debug!(client = %client_addr, "client given up: {reason}");
                     break;
                 }
             },
@@ -175,9 +189,11 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 /// Dedicated writer task: drains the BinaryRouter and writes frames to the WS,
 /// with a Ping between them now and then. Ends early if the client is gone.
+/// `written` is when it last completed the write of a frame other than a Ping.
 async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
     mut sink: futures_util::stream::SplitSink<WebSocketStream<S>, Message>,
     router: Arc<BinaryRouter>,
+    written: watch::Sender<tokio::time::Instant>,
 ) {
     let mut ping = interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -194,8 +210,14 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
             },
         };
 
+        let is_ping = msg.is_ping();
         let error = match timeout(WRITE_TIMEOUT, sink.send(msg)).await {
-            Ok(Ok(())) => continue,
+            Ok(Ok(())) => {
+                if !is_ping {
+                    written.send_replace(tokio::time::Instant::now());
+                }
+                continue;
+            }
             Ok(Err(e)) => e.to_string(),
             Err(_) => format!("frame not taken in {WRITE_TIMEOUT:?}"),
         };
@@ -271,8 +293,12 @@ mod tests {
         /// Connected by a pipe that holds less than one chunk. The kernel would
         /// need real time to deliver, and hold an amount of its own choice.
         async fn connect() -> (Self, Client) {
+            Self::connect_over(1 << 14).await
+        }
+
+        async fn connect_over(pipe: usize) -> (Self, Client) {
             hold_clock();
-            let (client, server) = tokio::io::duplex(1 << 14);
+            let (client, server) = tokio::io::duplex(pipe);
             let (client, ws) = tokio::join!(
                 WebSocketStream::from_raw_socket(client, Role::Client, None),
                 WebSocketStream::from_raw_socket(server, Role::Server, None)
@@ -451,5 +477,53 @@ mod tests {
     async fn silent_client_is_given_up() {
         let (mut conn, _client) = Handled::connect().await;
         assert_took(conn.given_up().await, IDLE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_silent_since_its_last_audio_is_given_up() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        pass(40).await;
+        req.channel
+            .push_chunk(&req.stream_id, req.request_id, "a".into());
+        settle().await;
+        assert_took(conn.given_up().await, IDLE_TIMEOUT);
+    }
+
+    /// The first Ping is behind 2 MiB of audio, which takes the client over 100 s
+    /// to read. No single write takes long.
+    #[tokio::test(start_paused = true)]
+    async fn slow_reader_whose_pong_comes_late_stays_connected() {
+        const PIPE: usize = 2 << 20;
+        const CHUNK: usize = 40_000;
+        let (mut conn, mut client) = Handled::connect_over(PIPE).await;
+        let req = conn.start(&mut client).await;
+        let push = || {
+            let chunk = vec![0; CHUNK].into();
+            req.channel
+                .push_chunk(&req.stream_id, req.request_id, chunk);
+        };
+        for _ in 0..PIPE / CHUNK + 3 {
+            push();
+            settle().await;
+        }
+        let mut first_ping = None;
+        let since = tokio::time::Instant::now();
+        while since.elapsed() < 3 * IDLE_TIMEOUT {
+            pass(2).await;
+            conn.assert_open();
+            loop {
+                match timeout(WAIT, client.next()).await.unwrap() {
+                    Some(Ok(Message::Binary(_))) => break,
+                    Some(Ok(Message::Ping(_))) => {
+                        first_ping = first_ping.or(Some(since.elapsed()));
+                    }
+                    other => assert!(matches!(other, Some(Ok(Message::Text(_))))),
+                }
+            }
+            push();
+        }
+        assert!(first_ping.unwrap() > IDLE_TIMEOUT, "{first_ping:?}");
+        assert_eq!(conn.metrics.backpressure_drops_total.get(), 0);
     }
 }
