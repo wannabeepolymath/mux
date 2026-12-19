@@ -1,7 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::accept_async_with_config;
@@ -21,6 +22,13 @@ const MAX_MESSAGE: usize = 1 << 20;
 /// there is none, and every Ping of a client that does not read adds a Pong.
 /// Room for the largest frame that a backend may send, 16 MiB, with its tag.
 const MAX_WRITE_BUFFER: usize = 17 << 20;
+
+/// Send buffer of a client socket. Without a fixed size Linux grows it to
+/// several MiB, and a socket that was full is reported writable only when a
+/// third of that is free: longer than a slow client may take for one write.
+/// Linux caps this at `net.core.wmem_max` and doubles it for its own overhead,
+/// so the buffer has at most 512 KiB.
+const SEND_BUFFER: u32 = 256 << 10;
 
 /// How long a client may take from the TCP accept to the end of the WebSocket
 /// handshake.
@@ -55,6 +63,19 @@ impl LogLimit {
         self.logged = Some(Instant::now());
         Some(std::mem::take(&mut self.events))
     }
+}
+
+/// Listen for clients, as `TcpListener::bind` does, on a socket that passes
+/// `SEND_BUFFER` on to those it accepts.
+pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(SEND_BUFFER)?;
+    socket.bind(addr)?;
+    socket.listen(128)
 }
 
 /// Accept client WebSocket connections and spawn a handler for each.
@@ -792,6 +813,22 @@ mod tests {
         }
         mux.release("rejected");
         assert_done(&c.finish(1).await["s1"], "a", 2);
+    }
+
+    /// The kernel may double the size, cap it, or round it to whole segments.
+    #[tokio::test]
+    async fn accepted_socket_has_the_configured_send_buffer() {
+        let listener = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let accepted = listener.accept().await.unwrap().0.into_std().unwrap();
+        let size = TcpSocket::from_std_stream(accepted).send_buffer_size();
+        let size = size.unwrap();
+        assert!((200 << 10..=512 << 10).contains(&size), "{size}");
+
+        let listener = OwnedFd::from(listener.into_std().unwrap());
+        let listener = TcpSocket::from_std_stream(listener.into());
+        assert!(listener.reuseaddr().unwrap());
     }
 
     /// Whether the multiplexer has closed this connection, on which it never

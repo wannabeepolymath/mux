@@ -22,9 +22,15 @@ use crate::types::{ConnId, RequestId, StreamId};
 use router::{BinaryRouter, ClientChannel, WriteWork};
 
 /// How long the write of one frame to a client may take. A client that takes
-/// longer is gone or stuck: a usual chunk, 1.6 s of audio, needs 3.2 s at half
-/// the speed of playback.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// longer is gone or stuck.
+///
+/// Linux reports a full socket writable again only when a third of its send
+/// buffer is free. That is 175 KB of the 512 KiB that `server::SEND_BUFFER`
+/// makes at most, and more than a usual chunk, 77 KB for 1.6 s of audio. At
+/// 24 KB/s, half the speed of playback, it takes 7.3 s. A client is given up
+/// if it reads less than 175 KB in this time: below 5.8 KB/s, an eighth of the
+/// speed of playback.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a client is pinged. Its Pong shows that it is still there.
 const PING_INTERVAL: Duration = Duration::from_secs(30);

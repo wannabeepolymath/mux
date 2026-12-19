@@ -18,7 +18,6 @@ use clap::Parser;
 use config::{CliArgs, Config};
 use dispatch::Dispatcher;
 use metrics::Metrics;
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use shutdown::{run_shutdown, wait_for_signal, ShutdownPhase};
@@ -71,7 +70,7 @@ async fn main() {
         }
     };
 
-    let listener = match TcpListener::bind(config.listen_addr).await {
+    let listener = match server::bind(config.listen_addr) {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("failed to bind {}: {e}", config.listen_addr);
