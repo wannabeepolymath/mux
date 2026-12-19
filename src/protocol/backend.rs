@@ -8,7 +8,8 @@ use serde::Deserialize;
 pub enum BackendMessage {
     Queued,
     Done {
-        audio_duration: f64,
+        /// None if the backend gave none that makes sense.
+        audio_duration: Option<f64>,
     },
     Error {
         message: String,
@@ -20,9 +21,15 @@ pub enum BackendMessage {
 struct RawBackendText {
     #[serde(rename = "type")]
     msg_type: String,
-    #[serde(default)]
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDone {
     audio_duration: f64,
-    #[serde(default)]
+}
+
+#[derive(Debug, Deserialize)]
+struct RawError {
     message: Option<String>,
 }
 
@@ -36,11 +43,18 @@ impl BackendMessage {
 
         match raw.msg_type.as_str() {
             "queued" => Self::Queued,
+            // Whatever its other fields are: all the audio has been sent.
             "done" => Self::Done {
-                audio_duration: raw.audio_duration,
+                audio_duration: serde_json::from_str(text)
+                    .ok()
+                    .map(|done: RawDone| done.audio_duration)
+                    .filter(|seconds| *seconds >= 0.0),
             },
-            "error" => Self::Error {
-                message: raw.message.unwrap_or_else(|| "unknown backend error".into()),
+            "error" => match serde_json::from_str(text) {
+                Ok(RawError { message }) => Self::Error {
+                    message: message.unwrap_or_else(|| "unknown backend error".into()),
+                },
+                Err(_) => Self::Unknown(text.to_owned()),
             },
             _ => Self::Unknown(text.to_owned()),
         }
@@ -64,7 +78,7 @@ mod tests {
         );
         match msg {
             BackendMessage::Done { audio_duration } => {
-                assert!((audio_duration - 3.2).abs() < 0.01);
+                assert_eq!(audio_duration, Some(3.2));
             }
             _ => panic!("expected Done"),
         }

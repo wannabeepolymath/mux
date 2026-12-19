@@ -16,6 +16,7 @@ use crate::types::{BackendId, ConnId, RequestId, StreamId};
 
 /// Size of one sample of the audio, which is PCM int16, 24 kHz, mono.
 const SAMPLE_BYTES: usize = 2;
+const SAMPLE_RATE: f64 = 24_000.0;
 
 /// Outcome of a forwarding attempt.
 #[derive(Debug)]
@@ -173,6 +174,7 @@ async fn do_forward(
 
     let request_start = Instant::now();
     let mut first_chunk_time: Option<Instant> = None;
+    let mut audio_bytes = 0;
     let mut queued = false;
     // Only audio moves it: a stuck worker's connection may still send Pings.
     let mut hung_at = tokio::time::Instant::now() + hang_timeout;
@@ -221,6 +223,7 @@ async fn do_forward(
                             }
                             hung_at = tokio::time::Instant::now() + hang_timeout;
                             first_chunk_time.get_or_insert_with(Instant::now);
+                            audio_bytes += data.len();
                             // Discarded, or stopped since the select looked.
                             if *cancel_rx.borrow() || cancel_rx.has_changed().is_err() {
                                 continue;
@@ -246,9 +249,11 @@ async fn do_forward(
                                         let reason = "done without audio".into();
                                         return ForwardOutcome::MalformedResponse(reason);
                                     };
+                                    let samples = (audio_bytes / SAMPLE_BYTES) as f64;
                                     return ForwardOutcome::Success {
                                         ttfc: first_chunk_time.duration_since(request_start),
-                                        audio_duration,
+                                        audio_duration: audio_duration
+                                            .unwrap_or(samples / SAMPLE_RATE),
                                     };
                                 }
                                 BackendMessage::Error { message } => {
@@ -1097,6 +1102,32 @@ mod tests {
                 // Not `assert_eq`, which would print the audio.
                 assert!(heard == vec![chunk().into_data(); chunks], "{label}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn done_after_audio_succeeds_whatever_its_other_fields_are() {
+        // Two chunks are 3.2 s of audio.
+        for (fields, expected) in [
+            (r#""audio_duration":5.25"#, 5.25),
+            (r#""audio_duration":4"#, 4.0),
+            (r#""audio_duration":0"#, 0.0),
+            (r#""audio_duration":null"#, 3.2),
+            (r#""audio_duration":"5.25""#, 3.2),
+            (r#""audio_duration":-1"#, 3.2),
+            (r#""audio_duration":1e999"#, 3.2),
+            (r#""audio_duration":{}"#, 3.2),
+            (r#""total_bytes":153600"#, 3.2),
+            (r#""message":5"#, 3.2),
+        ] {
+            let done = Message::text(format!(r#"{{"type":"done",{fields}}}"#));
+            let frames = vec![queued(), chunk(), chunk(), done];
+            let (outcome, heard) = judged(frames, false).await;
+            let ForwardOutcome::Success { audio_duration, .. } = outcome else {
+                panic!("{fields}: {outcome:?}");
+            };
+            assert_eq!(audio_duration, expected, "{fields}");
+            assert_eq!(heard.len(), 2, "{fields}");
         }
     }
 }
