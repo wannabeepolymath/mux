@@ -60,9 +60,9 @@ pub enum DispatchEvent {
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
     /// no backend is in Busy/Draining.
     BeginShutdown { done_tx: oneshot::Sender<()> },
-    /// Force-cancel every in-flight stream and push a "deadline exceeded"
-    /// error frame to each client channel. Fired by main when the shutdown
-    /// timer expires before the dispatcher signals drain-complete.
+    /// End every request that is still queued or in flight with a "deadline
+    /// exceeded" error, and dispatch nothing after that. Sent when the shutdown
+    /// deadline or a second signal comes before the drain is complete.
     ForceCancelAll,
 }
 
@@ -757,16 +757,22 @@ impl Dispatcher {
     /// Dropping the handles stops the attempts. Those that were only being
     /// discarded were already stopped when the shutdown began.
     fn handle_force_cancel_all(&mut self) {
-        let drained: Vec<_> = self.in_flight.drain().map(|(_, f)| f).collect();
-        let count = drained.len() as u64;
-        for in_flight in drained {
-            self.live.remove(&in_flight.key);
-            let (_, stream_id) = &in_flight.key;
+        // The deadline may have come before the `BeginShutdown` got here.
+        self.shutting_down = true;
+        let running = self.in_flight.drain().map(|(_, f)| (f.key.1, f.channel));
+        let queued = std::iter::from_fn(|| self.queue.remove_at(0));
+        let queued = queued.map(|req| (req.stream_id, req.channel));
+        let ended: Vec<_> = running.chain(queued).collect();
+        self.live.clear();
+        self.metrics.queue_depth.set(0);
+
+        let count = ended.len() as u64;
+        for (stream_id, channel) in ended {
             let err = ServerMessage::Error {
                 stream_id: stream_id.0.clone(),
                 message: "server shutting down: deadline exceeded".into(),
             };
-            in_flight.channel.push_terminal(stream_id, err.to_json());
+            channel.push_terminal(&stream_id, err.to_json());
         }
         if count > 0 {
             self.metrics
@@ -774,7 +780,7 @@ impl Dispatcher {
                 .with_label_values(&["error"])
                 .inc_by(count);
             self.metrics.shutdown_force_cancelled_total.inc_by(count);
-            tracing::warn!(count, "shutdown deadline expired; force-cancelled in-flight streams");
+            tracing::warn!(count, "force-cancelled the streams that were left");
         }
     }
 
@@ -1072,7 +1078,7 @@ impl Dispatcher {
 #[cfg(test)]
 mod drain_tests {
     use super::*;
-    use crate::test_support::{TwoInFlight, success};
+    use crate::test_support::{TwoInFlight, announce, success, waiting_errors};
 
     fn test_config() -> Arc<Config> {
         crate::test_support::config(vec!["127.0.0.1:9100".parse().unwrap()])
@@ -1364,6 +1370,42 @@ mod drain_tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn force_cancel_ends_queued_and_running_requests_and_nothing_is_dispatched_after_it() {
+        let mut mux = TwoInFlight::new(|_| {}).await;
+        let (done_tx, _done_rx) = oneshot::channel();
+        mux.send(DispatchEvent::BeginShutdown { done_tx });
+        // The retry waits for backend 1.
+        mux.end(0, ForwardOutcome::BackendCrashed);
+        assert_eq!(mux.health().await.queue_depth, 1);
+
+        mux.send(DispatchEvent::ForceCancelAll);
+        mux.end(1, ForwardOutcome::Cancelled);
+        let mut job_rx = announce(&mux.dispatch_tx, 1, 2);
+        let health = mux.health().await;
+        assert_eq!(health.backends[1].state, "ready");
+        assert!(job_rx.try_recv().is_err(), "dispatched after it");
+        assert_eq!((health.queue_depth, mux.metrics.queue_depth.get()), (0, 0));
+        for (_, client) in &mux.clients {
+            let errors = waiting_errors(client);
+            assert_eq!(errors, ["server shutting down: deadline exceeded"]);
+        }
+        let errors = mux.metrics.requests_total.with_label_values(&["error"]);
+        let forced = &mux.metrics.shutdown_force_cancelled_total;
+        assert_eq!((errors.get(), forced.get()), (2, 2));
+    }
+
+    /// The deadline can expire before the dispatcher got to the `BeginShutdown`.
+    #[tokio::test]
+    async fn force_cancel_alone_refuses_new_requests() {
+        let mux = TwoInFlight::new(|_| {}).await;
+        mux.send(DispatchEvent::ForceCancelAll);
+        let (late, client) = crate::test_support::routed_request();
+        mux.send(DispatchEvent::NewRequest(late));
+        assert_eq!(mux.health().await.queue_depth, 0);
+        assert_eq!(waiting_errors(&client), ["server shutting down"]);
     }
 }
 
