@@ -2,13 +2,30 @@ use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::client;
 use crate::config::Config;
 use crate::dispatch::DispatchEvent;
 use crate::metrics::Metrics;
 use crate::shutdown::ShutdownPhase;
+
+/// Largest message a client may send. Text for speech is far smaller, and a
+/// `start` of this size still fits what may wait to be written to a backend.
+const MAX_MESSAGE: usize = 1 << 20;
+
+/// Limit on what one client socket may have waiting to be written. By default
+/// there is none, and every Ping of a client that does not read adds a Pong.
+/// Room for the largest frame that a backend may send, 16 MiB, with its tag.
+const MAX_WRITE_BUFFER: usize = 17 << 20;
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+        .max_write_buffer_size(MAX_WRITE_BUFFER)
+}
 
 /// Accept client WebSocket connections and spawn a handler for each.
 pub async fn run_server(
@@ -39,7 +56,7 @@ pub async fn run_server(
                 let metrics = metrics.clone();
 
                 tokio::spawn(async move {
-                    match accept_async(tcp_stream).await {
+                    match accept_async_with_config(tcp_stream, Some(websocket_config())).await {
                         Ok(ws) => {
                             client::handle_client(ws, dispatch_tx, config, metrics, addr).await;
                         }
@@ -64,10 +81,15 @@ pub async fn run_server(
 /// forward tasks against in-process backends.
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use crate::config::Config;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use super::*;
     use crate::test_support::{
         Mux, OnAccept, StreamResult, TestClient, WAIT, config, spawn_mux, spawn_mux_with,
         spawn_scripted_backend,
@@ -613,6 +635,100 @@ mod tests {
         mux.release("rejected");
         assert_done(&c.finish(1).await["s1"], "one", 2);
         drained.await.unwrap();
+    }
+
+    /// A `start` for stream "s1" whose message has this many bytes. Its text is
+    /// one word.
+    fn start_of(bytes: usize) -> String {
+        let frame = |text: &str| format!(r#"{{"type":"start","stream_id":"s1","text":"{text}"}}"#);
+        frame(&"x".repeat(bytes - frame("").len()))
+    }
+
+    /// The largest one also shows that the limit fits the write buffer of a
+    /// backend connection, or the `start` would not get through.
+    #[tokio::test]
+    async fn start_up_to_the_message_limit_is_served() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        for bytes in [512 << 10, MAX_MESSAGE] {
+            let start = start_of(bytes);
+            c.send_bytes(&frame(0x81, bytes, &start)).await;
+            let result = c.finish(1).await.remove("s1").unwrap();
+            assert_eq!(result.terminal["type"], "done", "{bytes}");
+            let word = result.words.concat();
+            assert!(word.len() > bytes - 100 && start.contains(&word));
+        }
+    }
+
+    /// The bytes of a masked frame that says it has `len` bytes of payload.
+    fn frame(first_byte: u8, len: usize, payload: &str) -> Vec<u8> {
+        let mut frame = vec![first_byte, 0x80 | 127];
+        frame.extend((len as u64).to_be_bytes());
+        frame.extend([0; 4]); // the mask
+        frame.extend(payload.bytes());
+        frame
+    }
+
+    #[tokio::test]
+    async fn message_over_the_limit_ends_the_connection() {
+        const TEXT: u8 = 1;
+        const LAST: u8 = 0x80;
+        let whole = |bytes| frame(LAST | TEXT, bytes, &start_of(bytes));
+        let long = start_of(2 << 20);
+        let (first, second) = long.split_at(1 << 20);
+        let fragments = [
+            frame(TEXT, first.len(), first),
+            frame(LAST, second.len(), second),
+        ];
+        for (label, bytes) in [
+            ("one byte too long", whole(MAX_MESSAGE + 1)),
+            ("2 MiB", whole(2 << 20)),
+            ("2 MiB announced", frame(LAST | TEXT, 2 << 20, "")),
+            ("2 MiB in two fragments", fragments.concat()),
+        ] {
+            let mux = spawn_mux(1).await;
+            let mut c = TestClient::connect(mux.addr).await;
+            c.send_bytes(&bytes).await;
+            assert!(c.is_closed_soon().await, "{label}: still open");
+            mux.wait_for(|h| h.active_connections == 0).await;
+            assert_eq!(mux.backends[0].seen.lock().unwrap().starts, 0, "{label}");
+        }
+    }
+
+    /// The client stops reading and pings on, with a frame of the largest size
+    /// already waiting to be written.
+    #[tokio::test]
+    async fn unread_pongs_do_not_pile_up_without_limit() {
+        const PIPE: usize = 1 << 16;
+        const PINGS: usize = 20_000;
+        let (near, far) = tokio::io::duplex(PIPE);
+        let config = Some(websocket_config());
+        let mut ws = WebSocketStream::from_raw_socket(near, Role::Server, config).await;
+        let frame = 16 << 20;
+        ws.feed(Message::binary(vec![0; frame])).await.unwrap();
+
+        let (mut far_rx, mut far_tx) = tokio::io::split(far);
+        // Masked, as a client must, with a key of zeros.
+        let ping = [&[0x89, 0x80 | 125, 0, 0, 0, 0][..], &[b'p'; 125]].concat();
+        let pings = ping.repeat(PINGS);
+        let (written, ()) = tokio::join!(far_tx.write_all(&pings), async {
+            for _ in 0..PINGS {
+                assert!(ws.next().await.unwrap().unwrap().is_ping());
+            }
+        });
+        written.unwrap();
+
+        // Everything that was waiting, now that the client reads again.
+        let mut waiting = Vec::new();
+        let (read, ()) = tokio::join!(far_rx.read_to_end(&mut waiting), async {
+            ws.flush().await.unwrap();
+            drop(ws);
+        });
+        read.unwrap();
+        assert!(waiting.len() > frame, "the frame did not fit");
+        // One Pong more is held outside the buffer.
+        let limit = MAX_WRITE_BUFFER + PIPE + 131;
+        assert!(waiting.len() <= limit, "{}", waiting.len());
     }
 
     /// Each one gets its error, however fast they come: this client does read.

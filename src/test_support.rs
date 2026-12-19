@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
@@ -445,6 +446,18 @@ impl TestClient {
             ws: tokio_tungstenite::connect_async(url).await.unwrap().0,
             audio: HashMap::new(),
         }
+    }
+
+    /// Send bytes past the WebSocket. The multiplexer may close the connection
+    /// before it has read all of them.
+    pub async fn send_bytes(&mut self, bytes: &[u8]) {
+        let _ = self.ws.get_mut().write_all(bytes).await;
+    }
+
+    /// Whether the multiplexer closes the connection in time.
+    pub async fn is_closed_soon(&mut self) -> bool {
+        let end = async { while matches!(self.ws.next().await, Some(Ok(_))) {} };
+        tokio::time::timeout(WAIT, end).await.is_ok()
     }
 
     pub async fn start(&mut self, stream_id: &str, text: &str) {
