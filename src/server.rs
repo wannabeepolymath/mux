@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::accept_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -83,6 +83,7 @@ pub async fn run_server(
                         continue;
                     }
                 };
+                let handshake_end = Instant::now() + HANDSHAKE_TIMEOUT;
                 // Held until the connection ends, from before its handshake.
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     if let Some(refused) = refusals.count() {
@@ -102,7 +103,7 @@ pub async fn run_server(
                 tokio::spawn(async move {
                     let _slot = slot;
                     let handshake = accept_async_with_config(tcp_stream, Some(websocket_config()));
-                    match timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                    match timeout_at(handshake_end, handshake).await {
                         Ok(Ok(ws)) => {
                             client::handle_client(ws, dispatch_tx, config, metrics, addr).await;
                         }
@@ -812,6 +813,29 @@ mod tests {
         tcp.writable().await.unwrap();
         assert!(!is_closed(&tcp));
         pass(2).await;
+        assert!(is_closed(&tcp));
+    }
+
+    /// The whole limit goes by before the task for the handshake first runs.
+    #[tokio::test(start_paused = true)]
+    async fn handshake_limit_runs_from_the_accept() {
+        hold_clock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+        let server = run_server(listener, dispatch_tx, config(Vec::new()), metrics, phase_rx);
+        tokio::pin!(server);
+        let runtime = tokio::runtime::Handle::current().metrics();
+        let before = runtime.num_alive_tasks();
+        while runtime.num_alive_tasks() == before {
+            tokio::task::yield_now().await;
+            assert!(futures_util::poll!(&mut server).is_pending());
+        }
+        tokio::time::advance(HANDSHAKE_TIMEOUT).await;
+        settle().await;
         assert!(is_closed(&tcp));
     }
 
