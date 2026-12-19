@@ -824,6 +824,38 @@ mod tests {
         assert!(c.is_closed_soon().await);
     }
 
+    #[tokio::test]
+    async fn unusable_message_names_its_stream_but_does_not_end_it() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        c.start("live", "a until:refused a").await;
+        c.expect_text("queued").await;
+        for unusable in [
+            json!({"type": "start", "stream_id": "live"}),
+            json!({"type": "start", "stream_id": "live", "text": 1}),
+            json!({"type": "start", "stream_id": "live", "text": "b", "speaker_id": "0"}),
+            json!({"type": "stop", "stream_id": "live"}),
+            json!({"stream_id": "live"}),
+        ] {
+            c.send(unusable.to_string()).await;
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], "", "{unusable}: ends the live stream");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains(r#"stream_id "live""#), "{message}");
+        }
+        // Without an id that can be named.
+        for id in [json!(""), json!("x".repeat(256)), json!(7), json!(null)] {
+            c.send(json!({"type": "start", "stream_id": id}).to_string())
+                .await;
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], "");
+            let message = err["message"].as_str().unwrap();
+            assert!(!message.contains("(stream_id"), "{message}");
+        }
+        mux.release("refused");
+        assert_done(&c.finish(1).await["live"], "a", 2);
+    }
+
     /// The client stops reading and pings on, with a frame of the largest size
     /// already waiting to be written.
     #[tokio::test]

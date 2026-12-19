@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::backend::connection::clip;
+use crate::protocol::frame::MAX_STREAM_ID_BYTES;
 
 /// Messages sent from Client -> Multiplexer.
 ///
@@ -22,8 +23,8 @@ pub enum ClientMessage {
 }
 
 impl ClientMessage {
-    /// Parse a text frame. The error is for the client and the log: it
-    /// quotes only a little of what the client sent.
+    /// Parse a text frame. The error is for the client and the log: it names the
+    /// stream if it can, and quotes only a little of what the client sent.
     pub fn parse(text: &str) -> Result<Self, String> {
         let invalid = |e: serde_json::Error| format!("invalid message: {}", clip(&e.to_string()));
         let value: Value = serde_json::from_str(text).map_err(invalid)?;
@@ -31,7 +32,12 @@ impl ClientMessage {
         if !value.is_object() {
             return Err("invalid message: not a JSON object".into());
         }
-        Self::deserialize(&value).map_err(invalid)
+        Self::deserialize(&value).map_err(|e| match value["stream_id"].as_str() {
+            Some(id) if (1..=MAX_STREAM_ID_BYTES).contains(&id.len()) => {
+                format!("{} (stream_id {:?})", invalid(e), clip(id))
+            }
+            _ => invalid(e),
+        })
     }
 }
 
