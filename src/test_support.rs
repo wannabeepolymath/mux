@@ -40,6 +40,7 @@ pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
         max_queue_depth: 64,
         queue_timeout: 6 * WAIT,
         max_streams_per_conn: 4,
+        max_connections: 1024,
         max_retries: 3,
         drain_timeout: Duration::from_millis(100),
         connect_timeout: Duration::from_secs(3),

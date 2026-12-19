@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
-use tokio::time::timeout;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::time::{Instant, timeout};
 use tokio_tungstenite::accept_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -33,6 +33,26 @@ fn websocket_config() -> WebSocketConfig {
         .max_write_buffer_size(MAX_WRITE_BUFFER)
 }
 
+/// Counts events that may come at any rate, and lets one log line per second
+/// speak for them.
+#[derive(Default)]
+struct LogLimit {
+    logged: Option<Instant>,
+    events: u64,
+}
+
+impl LogLimit {
+    /// Count an event. If a line is due, returns how many it stands for.
+    fn count(&mut self) -> Option<u64> {
+        self.events += 1;
+        if (self.logged).is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return None;
+        }
+        self.logged = Some(Instant::now());
+        Some(std::mem::take(&mut self.events))
+    }
+}
+
 /// Accept client WebSocket connections and spawn a handler for each.
 pub async fn run_server(
     listener: TcpListener,
@@ -42,6 +62,9 @@ pub async fn run_server(
     mut phase_rx: watch::Receiver<ShutdownPhase>,
 ) {
     tracing::info!("WebSocket server listening on {}", config.listen_addr);
+
+    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let mut refusals = LogLimit::default();
 
     loop {
         tokio::select! {
@@ -53,6 +76,14 @@ pub async fn run_server(
                         continue;
                     }
                 };
+                // Held until the connection ends, from before its handshake.
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    if let Some(refused) = refusals.count() {
+                        let max = config.max_connections;
+                        tracing::warn!(refused, max, "too many client connections");
+                    }
+                    continue;
+                };
                 if let Err(e) = tcp_stream.set_nodelay(true) {
                     tracing::debug!(client = %addr, "set_nodelay on client: {e}");
                 }
@@ -62,6 +93,7 @@ pub async fn run_server(
                 let metrics = metrics.clone();
 
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let handshake = accept_async_with_config(tcp_stream, Some(websocket_config()));
                     match timeout(HANDSHAKE_TIMEOUT, handshake).await {
                         Ok(Ok(ws)) => {
@@ -91,6 +123,7 @@ pub async fn run_server(
 /// forward tasks against in-process backends.
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use futures_util::{SinkExt, StreamExt};
@@ -792,5 +825,87 @@ mod tests {
         // The limit is for the handshake only.
         pass(HANDSHAKE_TIMEOUT.as_secs()).await;
         c.sync().await;
+    }
+
+    #[tokio::test]
+    async fn connection_beyond_the_cap_is_closed_before_the_handshake() {
+        let mux = spawn_mux_with(2, |c| c.max_connections = 2).await;
+        let mut first = TestClient::connect(mux.addr).await;
+        let mut second = TestClient::connect(mux.addr).await;
+        second.sync().await;
+
+        let mut third = TcpStream::connect(mux.addr).await.unwrap();
+        let read = tokio::time::timeout(WAIT, third.read(&mut [0])).await;
+        assert_eq!(read.expect("still open").unwrap_or(0), 0);
+        assert_eq!(mux.health().await.active_connections, 2);
+        for (c, word) in [(&mut first, "a"), (&mut second, "b")] {
+            c.start("s1", word).await;
+            assert_done(&c.finish(1).await["s1"], word, 1);
+        }
+
+        drop(first);
+        mux.wait_for(|h| h.active_connections == 1).await;
+        let mut fourth = TestClient::connect(mux.addr).await;
+        fourth.start("s1", "d").await;
+        assert_done(&fourth.finish(1).await["s1"], "d", 1);
+        second.sync().await;
+    }
+
+    /// Log lines written in this test, on its thread.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(line);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logs = Self::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (logs, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The numbers after `field=` in the lines of this level.
+        fn counts(&self, level: &str, field: &str) -> Vec<u64> {
+            let logs = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            let lines = logs.lines().filter(|line| line.contains(level));
+            let count = |line: &str| {
+                let (_, rest) = line.split_once(&format!("{field}="))?;
+                rest.split(' ').next()?.parse().ok()
+            };
+            lines.map(|line| count(line).unwrap_or(0)).collect()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_connections_are_logged_once_a_second() {
+        let (logs, _guard) = Logs::capture();
+        hold_clock();
+        let mut config = config(Vec::new());
+        Arc::get_mut(&mut config).unwrap().max_connections = 1;
+        let mux = Mux::spawn_with(config).await;
+        let mut only = TestClient::connect(mux.addr).await;
+        for _ in 0..5 {
+            let _ = TcpStream::connect(mux.addr).await.unwrap();
+        }
+        settle().await;
+        assert_eq!(logs.counts("WARN", "refused"), [1]);
+        pass(1).await;
+        let _ = TcpStream::connect(mux.addr).await.unwrap();
+        settle().await;
+        assert_eq!(logs.counts("WARN", "refused"), [1, 5]);
+        only.sync().await;
     }
 }

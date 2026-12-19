@@ -43,6 +43,11 @@ pub struct CliArgs {
     #[arg(long, default_value = "4")]
     pub max_streams_per_conn: usize,
 
+    /// Max simultaneous client connections. One accepted beyond that is closed
+    /// at once, before the WebSocket handshake.
+    #[arg(long, default_value = "1024", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_connections: u32,
+
     /// Max retry attempts per request (so total attempts = 1 + max_retries)
     #[arg(long, default_value = "3")]
     pub max_retries: u32,
@@ -77,6 +82,7 @@ pub struct Config {
     pub max_queue_depth: usize,
     pub queue_timeout: Duration,
     pub max_streams_per_conn: usize,
+    pub max_connections: usize,
     pub max_retries: u32,
     pub drain_timeout: Duration,
     pub connect_timeout: Duration,
@@ -105,6 +111,7 @@ impl Config {
             max_queue_depth: args.max_queue_depth,
             queue_timeout: Duration::from_secs(args.queue_timeout_secs),
             max_streams_per_conn: args.max_streams_per_conn,
+            max_connections: args.max_connections as usize,
             max_retries: args.max_retries,
             drain_timeout: Duration::from_millis(args.drain_timeout_ms),
             connect_timeout: Duration::from_secs(args.connect_timeout_secs),
@@ -126,5 +133,16 @@ mod tests {
             let config = Config::from_cli(args).unwrap();
             assert_eq!(config.queue_timeout, Duration::from_secs(secs));
         }
+    }
+
+    #[test]
+    fn max_connections_is_1024_unless_set_and_never_0() {
+        let required = ["tts-multiplexer", "--backends", "127.0.0.1:9100"];
+        for (flags, max) in [(&[][..], 1024), (&["--max-connections", "7"], 7)] {
+            let args = CliArgs::parse_from(required.iter().chain(flags));
+            assert_eq!(Config::from_cli(args).unwrap().max_connections, max);
+        }
+        let none = required.iter().chain(&["--max-connections", "0"]);
+        assert!(CliArgs::try_parse_from(none).is_err());
     }
 }
