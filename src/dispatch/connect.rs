@@ -410,8 +410,11 @@ mod tests {
                 _ = flood => panic!("connection lost"),
                 start = start => start,
             };
+            let queued = r#"{"type":"queued","queue_depth":0}"#;
             let done = r#"{"type":"done","audio_duration":1.0}"#;
             let finish = async {
+                tx.send(Message::text(queued)).await.unwrap();
+                tx.send(Message::binary("sample")).await.unwrap();
                 tx.send(Message::text(done)).await.unwrap();
                 tx.close().await.unwrap();
             };

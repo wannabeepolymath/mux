@@ -190,6 +190,14 @@ pub async fn spawn_scripted_backend(
     backend
 }
 
+/// A chunk with this word: whole samples, as the multiplexer takes no others, so
+/// a word of odd length gets a NUL that `TestClient` removes.
+fn chunk_of(word: &str) -> Message {
+    let mut chunk = word.as_bytes().to_vec();
+    chunk.resize(chunk.len().next_multiple_of(2), 0);
+    Message::binary(chunk)
+}
+
 async fn gate_opened(seen: &Mutex<Seen>, gate: &str) {
     while !seen.lock().unwrap().released.contains(gate) {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -271,7 +279,7 @@ async fn serve_one_request(
 
     let queued = json!({"type": "queued", "queue_depth": 0});
     if let OnAccept::ErrorAfter(frames, message) = on_accept {
-        let answer = [Message::text(queued.to_string()), Message::binary("chunk")];
+        let answer = [Message::text(queued.to_string()), chunk_of("chunk")];
         for frame in answer.into_iter().take(frames) {
             ws.send(frame).await.ok()?;
         }
@@ -292,8 +300,7 @@ async fn serve_one_request(
             }
         } else if word != "done" {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let chunk = Message::binary(word.as_bytes().to_vec());
-            ws.send(chunk).await.ok()?;
+            ws.send(chunk_of(word)).await.ok()?;
             chunks += 1.0;
         } else if !ended {
             let done = json!({"type": "done", "audio_duration": chunks});
@@ -506,7 +513,7 @@ impl TestClient {
                 let (id, payload) = b[1..].split_at(b[0] as usize);
                 let utf8 = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
                 let words = self.audio.entry(utf8(id)).or_default();
-                words.push(utf8(payload));
+                words.push(utf8(payload).trim_end_matches('\0').to_owned());
                 None
             }
             other => panic!("unexpected frame {other:?}"),

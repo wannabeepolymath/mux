@@ -454,12 +454,26 @@ mod tests {
         Message::text(r#"{"type":"queued","queue_depth":0}"#)
     }
 
+    fn audio() -> Message {
+        Message::binary("sample")
+    }
+
     fn done() -> Message {
         Message::text(r#"{"type":"done","audio_duration":1.0}"#)
     }
 
     fn ping() -> Message {
         Message::Ping("keepalive".into())
+    }
+
+    /// Send `queued`, and return once the attempt has read it and waits for more.
+    async fn begin(backend: &mut BackendEnd, attempt: impl Future) {
+        backend.send(queued()).await.unwrap();
+        backend.send(ping()).await.unwrap();
+        tokio::select! {
+            _ = attempt => panic!("ended before any audio"),
+            pong = backend.next() => assert!(pong.unwrap().unwrap().is_pong()),
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -477,7 +491,7 @@ mod tests {
                 assert!(backend.next().await.unwrap().unwrap().is_text());
                 backend.send(queued()).await.unwrap();
                 for _ in 0..chunks {
-                    backend.send(Message::binary("audio")).await.unwrap();
+                    backend.send(audio()).await.unwrap();
                 }
                 test.forwarded(chunks).await;
                 for _ in 0..3 * HANG.as_secs() {
@@ -503,7 +517,7 @@ mod tests {
     async fn frames_waiting_at_the_hang_timeout_count_only_if_they_are_audio() {
         for (label, frames, hung) in [
             ("pings", vec![ping(); 50], true),
-            ("audio", vec![Message::binary("audio")], false),
+            ("audio", vec![audio()], false),
         ] {
             let (ws, mut backend) = connection().await;
             let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
@@ -514,6 +528,7 @@ mod tests {
             let mut attempt = pin!(attempt);
             assert!(poll_immediate(&mut attempt).await.is_none());
             assert!(backend.next().await.unwrap().unwrap().is_text());
+            begin(&mut backend, &mut attempt).await;
 
             let last = done();
             // Every frame has a header of 2 bytes.
@@ -554,7 +569,7 @@ mod tests {
                 backend.send(ping()).await.unwrap();
                 assert!(backend.next().await.unwrap().unwrap().is_pong());
                 advance(HANG / 2 - Duration::from_millis(1)).await;
-                backend.send(Message::binary("audio")).await.unwrap();
+                backend.send(audio()).await.unwrap();
                 test.forwarded(n).await;
             }
             backend.send(done()).await.unwrap();
@@ -612,7 +627,7 @@ mod tests {
             }
             backend.send(queued()).await.unwrap();
             advance(HANG * 3 / 4).await;
-            backend.send(Message::binary("audio")).await.unwrap();
+            backend.send(audio()).await.unwrap();
             test.forwarded(1).await;
             backend.send(done()).await.unwrap();
             drop(backend);
@@ -657,7 +672,7 @@ mod tests {
             assert!(backend.next().await.unwrap().unwrap().is_text());
             backend.send(queued()).await.unwrap();
             if when == When::MidStream {
-                backend.send(Message::binary("audio")).await.unwrap();
+                backend.send(audio()).await.unwrap();
                 test.forwarded(1).await;
             }
         };
@@ -678,10 +693,11 @@ mod tests {
             let ((result, took), ()) = tokio::join!(attempt, async {
                 if when == When::WritingStart {
                     assert!(backend.next().await.unwrap().unwrap().is_text());
+                    backend.send(queued()).await.unwrap();
                 }
                 for _ in 0..3 {
                     advance(HANG / 4).await;
-                    backend.send(Message::binary("audio")).await.unwrap();
+                    backend.send(audio()).await.unwrap();
                     // The Pong is all that comes back, and no Close.
                     backend.send(ping()).await.unwrap();
                     let answer = backend.next().await.unwrap().unwrap();
@@ -718,9 +734,10 @@ mod tests {
                     advance(HANG / 4).await;
                     if n == 0 && when == When::WritingStart {
                         assert!(backend.next().await.unwrap().unwrap().is_text());
+                        backend.send(queued()).await.unwrap();
                     }
                     // The Pong tells that the attempt has read the audio.
-                    let _ = backend.send(Message::binary("audio")).await;
+                    let _ = backend.send(audio()).await;
                     let _ = backend.send(ping()).await;
                     if !matches!(backend.next().await, Some(Ok(msg)) if msg.is_pong()) {
                         break;
@@ -858,8 +875,6 @@ mod tests {
     /// Where the `error` comes decides, not what it says.
     #[tokio::test]
     async fn error_is_a_refusal_only_as_the_first_answer() {
-        let queued = || Message::text(r#"{"type":"queued","queue_depth":0}"#);
-        let audio = || Message::binary("audio");
         for text in [
             "Worker busy — one request at a time",
             "Worker unavailable (restarting)",
@@ -872,7 +887,7 @@ mod tests {
                 );
                 assert!(refused, "{outcome:?}");
             }
-            for before in [vec![queued()], vec![audio()], vec![queued(), audio()]] {
+            for before in [vec![queued()], vec![queued(), audio()]] {
                 let outcome = answered([before, vec![error(text)]].concat()).await;
                 let failed = matches!(&outcome, ForwardOutcome::BackendError(e) if e == text);
                 assert!(failed, "{outcome:?}");
@@ -883,11 +898,10 @@ mod tests {
     #[tokio::test]
     async fn backend_text_is_kept_only_up_to_the_limit() {
         let huge = "é".repeat(2 << 20);
-        let queued = Message::text(r#"{"type":"queued","queue_depth":0}"#);
         for frames in [
             vec![Message::text(huge.clone())],
             vec![error(&huge)],
-            vec![queued, error(&huge)],
+            vec![queued(), error(&huge)],
         ] {
             match answered(frames).await {
                 ForwardOutcome::MalformedResponse(s)
@@ -944,7 +958,8 @@ mod tests {
         ));
         assert!(poll_immediate(&mut attempt).await.is_none());
         let start = backend.next().await.unwrap().unwrap();
-        assert!(start.is_text(), "the attempt is not waiting for a chunk");
+        assert!(start.is_text());
+        begin(&mut backend, &mut attempt).await;
 
         let woken = Arc::new(Notify::new());
         let waker = Waker::from(Arc::new(SenderInWaker {
@@ -954,7 +969,7 @@ mod tests {
         let polled = attempt.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(polled.is_pending());
         drop(waker);
-        backend.send(Message::binary("chunk")).await.unwrap();
+        backend.send(audio()).await.unwrap();
         woken.notified().await;
 
         let outcome = attempt.await.outcome;
