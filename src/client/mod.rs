@@ -49,6 +49,9 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// completes only while the kernel still takes data. A client that is gone
 /// fills the send buffer, and then runs into `WRITE_TIMEOUT`; if there are only
 /// Pings to write, this limit applies.
+///
+/// It runs on while reading is paused. What the client sent meanwhile is read
+/// first, and counts, even if the time is over by then.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// How long a client may take for the Close frame, and for the rest of a frame
@@ -77,15 +80,18 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // Ends with the code for the Close frame, or without one if the dispatcher
     // is gone: then the process is shutting down.
     let reader = async {
+        let mut alive = tokio::time::Instant::now();
         loop {
             let read = async {
                 if timeout(PAUSE_LIMIT, router.room()).await.is_err() {
                     return Err(format!("replies not taken in {PAUSE_LIMIT:?}"));
                 }
-                let mut alive = tokio::time::Instant::now();
                 loop {
                     match timeout_at(alive + IDLE_TIMEOUT, ws_stream.next()).await {
-                        Ok(msg_result) => return Ok(msg_result),
+                        Ok(msg_result) => {
+                            alive = tokio::time::Instant::now();
+                            return Ok(msg_result);
+                        }
                         Err(_) if *written.borrow() > alive => alive = *written.borrow(),
                         Err(_) => return Err(format!("nothing received in {IDLE_TIMEOUT:?}")),
                     }
@@ -772,6 +778,40 @@ mod tests {
             .push_chunk(&req.stream_id, req.request_id, "a".into());
         settle().await;
         assert_took(conn.given_up().await, IDLE_TIMEOUT);
+    }
+
+    /// A Ping is being written when reading pauses, and the frames that caused
+    /// the pause are discarded. So no other write shows that the client lives.
+    #[tokio::test(start_paused = true)]
+    async fn silence_goes_on_while_reading_is_paused() {
+        const PAUSE: Duration = Duration::from_secs(20);
+        for (sends_in_the_pause, given_up) in [(false, IDLE_TIMEOUT), (true, PAUSE + IDLE_TIMEOUT)]
+        {
+            let (mut conn, mut client) = Handled::connect().await;
+            let req = conn.start(&mut client).await;
+            client.next().await.unwrap().unwrap();
+            // With its header this fills the pipe.
+            let chunk = vec![0; (1 << 14) - 4].into();
+            req.channel
+                .push_chunk(&req.stream_id, req.request_id, chunk);
+            pass(PING_INTERVAL.as_secs() + 1).await;
+
+            let ids = Vec::from_iter((0..64).map(|n| StreamId(n.to_string())));
+            for id in &ids {
+                req.channel.open(id, req.request_id, "ack".into());
+            }
+            client.send(Message::Pong(Bytes::new())).await.unwrap();
+            settle().await;
+            pass(PAUSE.as_secs()).await;
+            if sends_in_the_pause {
+                client.send(Message::Pong(Bytes::new())).await.unwrap();
+            }
+            ids.iter().for_each(|id| req.channel.discard(id));
+            assert!(client.next().await.unwrap().unwrap().is_binary());
+            settle().await;
+            conn.assert_open();
+            assert_took(PAUSE + conn.given_up().await, given_up);
+        }
     }
 
     /// The first Ping is behind 2 MiB of audio, which takes the client over 100 s
