@@ -20,7 +20,7 @@ use dispatch::Dispatcher;
 use metrics::Metrics;
 use tokio::sync::watch;
 
-use shutdown::{run_shutdown, wait_for_signal, ShutdownPhase};
+use shutdown::{ShutdownPhase, exit_status, run_shutdown, wait_for_signal};
 
 #[tokio::main]
 async fn main() {
@@ -103,19 +103,24 @@ async fn main() {
     wait_for_signal().await;
     tracing::info!("shutdown signal received; starting graceful drain");
 
-    run_shutdown(phase_tx, dispatch_tx.clone(), config.shutdown_timeout).await;
+    let end = run_shutdown(
+        phase_tx,
+        dispatch_tx,
+        config.shutdown_timeout,
+        // This one waits for the second signal.
+        wait_for_signal(),
+    )
+    .await;
 
-    // Drain is complete (happy path) or force-cancelled with the 500ms
-    // writer-flush grace already taken inside run_shutdown (deadline path).
-    // The Dispatcher holds its own self.dispatch_tx (used to enqueue events
-    // to itself, e.g. from connect tasks), so dropping our external senders
-    // does NOT cause recv() to return None — the actor loop would hang and
-    // only be torn down when the runtime exits. Abort the dispatcher handle
-    // directly; at this point there is no useful work it can still do.
-    drop(dispatch_tx);
+    // The Dispatcher holds a sender to itself, so its loop does not end when ours
+    // are dropped. There is no useful work left that any of the tasks can do.
     dispatcher_handle.abort();
     server_handle.abort();
     health_handle.abort();
 
-    tracing::info!("multiplexer exited cleanly");
+    let status = exit_status(&end);
+    if status != 0 {
+        // Returning would wait for tasks, and one that hangs may be the reason.
+        std::process::exit(status);
+    }
 }
