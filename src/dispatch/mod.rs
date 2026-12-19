@@ -369,10 +369,7 @@ impl Dispatcher {
 
                 {
                     let backend = &mut self.backends[backend_idx];
-                    // Zero if there was no chunk to measure.
-                    if !ttfc.is_zero() {
-                        backend.scoring.record_ttfc(ttfc.as_secs_f64() * 1000.0);
-                    }
+                    backend.scoring.record_ttfc(ttfc.as_secs_f64() * 1000.0);
                     backend.scoring.record_result(true);
                     backend.circuit.record_success();
                     backend.state = BackendState::Disconnected;
@@ -3082,12 +3079,10 @@ mod warm_slot_tests {
         let mut d = dispatcher(1);
         run_one(&mut d, served(300, 1.0));
         run_one(&mut d, ForwardOutcome::BackendHung);
-        // A `done` without any audio before it.
-        run_one(&mut d, served(0, 0.0));
         assert_eq!(shown(&d), 300.0);
         run_one(&mut d, served(400, 1.0));
         assert_eq!(shown(&d), 330.0);
-        assert_eq!(d.backends[0].scoring.total_requests, 4);
+        assert_eq!(d.backends[0].scoring.total_requests, 3);
     }
 
     /// Two ready backends. The first is half-open after five failed requests and
@@ -3310,6 +3305,22 @@ mod warm_slot_tests {
             assert_eq!(record(&backends[0]), (1, 1.0));
             assert_eq!(record(&backends[1]), (1, 0.0));
             assert_eq!(backends[0].consecutive_failures, 1);
+        }
+    }
+
+    /// The first answer is only `queued` and `done`.
+    #[tokio::test]
+    async fn done_without_audio_is_charged_and_a_normal_one_is_not() {
+        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let mux = Mux::over_with(vec![backend], |c| c.max_retries = 0).await;
+        let mut client = TestClient::connect(mux.addr).await;
+        for (text, end, failures, served) in [("done", "error", 1, 0), ("one", "done", 0, 1)] {
+            client.start("s1", text).await;
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], end, "{:?}", s1.terminal);
+            let backend = &mux.health().await.backends[0];
+            assert_eq!(backend.consecutive_failures, failures, "{text}");
+            assert_eq!(mux.metrics.ttfc_seconds.get_sample_count(), served);
         }
     }
 

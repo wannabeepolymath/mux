@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use bytes::Bytes;
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -15,7 +16,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::client::router::{BinaryRouter, ClientChannel};
+use crate::client::router::{BinaryRouter, ClientChannel, WriteWork};
 use crate::config::Config;
 use crate::dispatch::{DispatchEvent, Dispatcher, PendingRequest};
 use crate::health::HealthSnapshot;
@@ -95,6 +96,27 @@ pub fn request() -> PendingRequest {
         created_at: Instant::now(),
         tried_backends: Vec::new(),
     }
+}
+
+/// The same, and the router from which its client would be served.
+pub fn routed_request() -> (PendingRequest, Arc<BinaryRouter>) {
+    let router = BinaryRouter::new(1 << 20);
+    let mut request = request();
+    request.channel = ClientChannel::new(router.clone(), Arc::new(Metrics::new().unwrap()));
+    let ack = "ack".into();
+    (request.channel).open(&request.stream_id, request.request_id, ack);
+    (request, router)
+}
+
+/// The chunks that wait for the client of stream "s1", without their tag.
+pub fn waiting_audio(router: &Arc<BinaryRouter>) -> Vec<Bytes> {
+    let mut audio = Vec::new();
+    while let Some(Some(work)) = router.next_work().now_or_never() {
+        if let WriteWork::Chunk(chunk) = work {
+            audio.push(chunk.slice(1 + "s1".len()..));
+        }
+    }
+    audio
 }
 
 /// What a fake backend does with a connection it has just accepted.

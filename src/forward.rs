@@ -14,6 +14,9 @@ use crate::protocol::backend::BackendMessage;
 use crate::protocol::frame::encode_binary_frame;
 use crate::types::{BackendId, ConnId, RequestId, StreamId};
 
+/// Size of one sample of the audio, which is PCM int16, 24 kHz, mono.
+const SAMPLE_BYTES: usize = 2;
+
 /// Outcome of a forwarding attempt.
 #[derive(Debug)]
 pub enum ForwardOutcome {
@@ -28,7 +31,7 @@ pub enum ForwardOutcome {
     BackendCrashed,
     BackendHung,
     MalformedResponse(String),
-    /// An `error` after the backend had begun: after `queued` or audio.
+    /// An `error` after the backend had begun: after `queued`.
     BackendError(String),
     /// The dispatcher stopped the attempt, or had given it up and the backend did
     /// not end it in time. Says nothing about the backend.
@@ -203,12 +206,21 @@ async fn do_forward(
                     }
                     Some(Ok(msg)) => match msg {
                         Message::Binary(data) => {
-                            if !data.is_empty() {
-                                hung_at = tokio::time::Instant::now() + hang_timeout;
+                            if data.is_empty() {
+                                continue;
                             }
-                            if first_chunk_time.is_none() {
-                                first_chunk_time = Some(Instant::now());
+                            if !queued || data.len() % SAMPLE_BYTES != 0 {
+                                notify_drain_started(dispatch_tx, backend_id).await;
+                                drain_close(ws, drain_timeout).await;
+                                let reason = if queued {
+                                    format!("{} bytes are not whole samples", data.len())
+                                } else {
+                                    "binary frame before queued".into()
+                                };
+                                return ForwardOutcome::MalformedResponse(reason);
                             }
+                            hung_at = tokio::time::Instant::now() + hang_timeout;
+                            first_chunk_time.get_or_insert_with(Instant::now);
                             // Discarded, or stopped since the select looked.
                             if *cancel_rx.borrow() || cancel_rx.has_changed().is_err() {
                                 continue;
@@ -228,13 +240,14 @@ async fn do_forward(
                             match backend_msg {
                                 BackendMessage::Queued => queued = true,
                                 BackendMessage::Done { audio_duration } => {
-                                    let ttfc = first_chunk_time
-                                        .map(|t| t.duration_since(request_start))
-                                        .unwrap_or_default();
                                     notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
+                                    let Some(first_chunk_time) = first_chunk_time else {
+                                        let reason = "done without audio".into();
+                                        return ForwardOutcome::MalformedResponse(reason);
+                                    };
                                     return ForwardOutcome::Success {
-                                        ttfc,
+                                        ttfc: first_chunk_time.duration_since(request_start),
                                         audio_duration,
                                     };
                                 }
@@ -242,7 +255,7 @@ async fn do_forward(
                                     notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
                                     let message = clip(&message).into();
-                                    if queued || first_chunk_time.is_some() {
+                                    if queued {
                                         return ForwardOutcome::BackendError(message);
                                     }
                                     return ForwardOutcome::SlotLost(ConnectionLoss::Failed(message));
@@ -320,7 +333,8 @@ async fn notify_drain_started(
 mod tests {
     use super::*;
     use crate::backend::connection::MAX_DETAIL_BYTES;
-    use crate::test_support::{WAIT, request};
+    use crate::test_support::{WAIT, request, routed_request, waiting_audio};
+    use bytes::Bytes;
     use futures_util::future::poll_immediate;
     use std::os::fd::AsFd;
     use std::task::{Context, Wake, Waker};
@@ -975,5 +989,114 @@ mod tests {
         let outcome = attempt.await.outcome;
         assert!(matches!(outcome, ForwardOutcome::Cancelled), "{outcome:?}");
         assert_eq!(metrics.chunk_forward_seconds.get_sample_count(), 0);
+    }
+
+    /// How an attempt ends that the backend answers with these frames, and the
+    /// audio that its client gets.
+    async fn judged(frames: Vec<Message>, discarded: bool) -> (ForwardOutcome, Vec<Bytes>) {
+        let (ws, mut backend) = connection().await;
+        let (request, router) = routed_request();
+        let (_cancel_tx, cancel_rx) = watch::channel(discarded);
+        let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
+        let id = BackendId(0);
+        let run = run_forwarding(
+            id,
+            ws,
+            request,
+            hang,
+            drain,
+            cancel_rx,
+            metrics,
+            dispatch_tx,
+        );
+        let (result, ()) = tokio::join!(tokio::time::timeout(WAIT, run), async {
+            backend.next().await.unwrap().unwrap();
+            for frame in frames {
+                // Fails if the attempt has already ended.
+                let _ = backend.send(frame).await;
+            }
+            drop(backend);
+        });
+        let outcome = result.expect("attempt stuck").outcome;
+        (outcome, waiting_audio(&router))
+    }
+
+    /// As many bytes as the mock sends at once.
+    fn chunk() -> Message {
+        Message::binary(vec![1; 76_800])
+    }
+
+    /// The `done` that the mock sends after two chunks.
+    fn mock_done() -> Message {
+        Message::text(
+            r#"{"type":"done","audio_duration":3.2,"total_time":2.5,"rtf":1.28,"total_bytes":153600}"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn answer_that_breaks_the_protocol_is_malformed_and_not_forwarded() {
+        let garbage = |n| Message::binary(vec![7; n]);
+        let empty = || Message::binary("");
+        for (label, frames, forwarded) in [
+            ("the mock's binary_instead", vec![garbage(64)], 0),
+            ("the mock's partial", vec![queued(), garbage(13)], 0),
+            ("half a sample", vec![queued(), chunk(), garbage(13)], 1),
+            (
+                "audio, then queued",
+                vec![chunk(), queued(), mock_done()],
+                0,
+            ),
+            ("done only", vec![mock_done()], 0),
+            ("done without audio", vec![queued(), mock_done()], 0),
+            ("no audio in it", vec![queued(), empty(), mock_done()], 0),
+        ] {
+            for discarded in [false, true] {
+                let (outcome, heard) = judged(frames.clone(), discarded).await;
+                assert!(
+                    matches!(outcome, ForwardOutcome::MalformedResponse(_)),
+                    "{label}, discarded={discarded}: {outcome:?}"
+                );
+                let forwarded = if discarded { 0 } else { forwarded };
+                assert_eq!(heard.len(), forwarded, "{label}, discarded={discarded}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_of_the_mock_is_forwarded_as_it_came() {
+        let empty = || Message::binary("");
+        for (label, frames) in [
+            ("normal", vec![queued(), chunk(), chunk(), mock_done()]),
+            (
+                "with empty frames",
+                vec![
+                    empty(),
+                    queued(),
+                    empty(),
+                    chunk(),
+                    empty(),
+                    chunk(),
+                    mock_done(),
+                ],
+            ),
+        ] {
+            for discarded in [false, true] {
+                let (outcome, heard) = judged(frames.clone(), discarded).await;
+                let ForwardOutcome::Success {
+                    ttfc,
+                    audio_duration,
+                } = outcome
+                else {
+                    panic!("{label}, discarded={discarded}: {outcome:?}");
+                };
+                assert!(!ttfc.is_zero());
+                assert_eq!(audio_duration, 3.2);
+                let chunks = if discarded { 0 } else { 2 };
+                // Not `assert_eq`, which would print the audio.
+                assert!(heard == vec![chunk().into_data(); chunks], "{label}");
+            }
+        }
     }
 }
