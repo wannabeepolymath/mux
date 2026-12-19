@@ -16,13 +16,15 @@ use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::backend::SlotJob;
 use crate::client::router::{BinaryRouter, ClientChannel, WriteWork};
 use crate::config::Config;
 use crate::dispatch::{DispatchEvent, Dispatcher, PendingRequest};
+use crate::forward::{ForwardOutcome, ForwardResult};
 use crate::health::HealthSnapshot;
 use crate::metrics::Metrics;
 use crate::shutdown::ShutdownPhase;
-use crate::types::{ConnId, RequestId, StreamId};
+use crate::types::{BackendId, ConnId, RequestId, StreamId};
 
 /// How long the helpers wait for something that must happen. Only a failing
 /// test waits this long, so it can be generous to a loaded machine.
@@ -106,6 +108,101 @@ pub fn routed_request() -> (PendingRequest, Arc<BinaryRouter>) {
     let ack = "ack".into();
     (request.channel).open(&request.stream_id, request.request_id, ack);
     (request, router)
+}
+
+/// A running dispatcher with two backends, each busy with a request that has one
+/// retry left. The test plays the backends; real connects to them are refused.
+pub struct TwoInFlight {
+    pub dispatch_tx: mpsc::Sender<DispatchEvent>,
+    pub metrics: Arc<Metrics>,
+    pub task: tokio::task::JoinHandle<()>,
+    /// The name of each request, by backend, and what its client is sent.
+    pub clients: [(ConnId, Arc<BinaryRouter>); 2],
+    jobs: [Option<SlotJob>; 2],
+}
+
+impl TwoInFlight {
+    pub async fn new(change: impl FnOnce(&mut Config)) -> Self {
+        let mut config = config(vec!["127.0.0.1:1".parse().unwrap(); 2]);
+        change(Arc::make_mut(&mut config));
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let dispatcher = Dispatcher::new(config, metrics.clone());
+        let dispatch_tx = dispatcher.sender();
+        // All of it is handled before the first refused connect.
+        let hand_over = |backend| {
+            let (mut request, client) = routed_request();
+            request.retries_remaining = 1;
+            let conn_id = request.conn_id;
+            let job_rx = announce(&dispatch_tx, backend, 1);
+            let start = DispatchEvent::NewRequest(request);
+            dispatch_tx.try_send(start).ok().unwrap();
+            (job_rx, (conn_id, client))
+        };
+        let [(first, client_0), (second, client_1)] = [0, 1].map(hand_over);
+        let task = tokio::spawn(dispatcher.run());
+        Self {
+            dispatch_tx,
+            metrics,
+            task,
+            clients: [client_0, client_1],
+            jobs: [first.await.ok(), second.await.ok()],
+        }
+    }
+
+    pub fn send(&self, event: DispatchEvent) {
+        self.dispatch_tx.try_send(event).ok().unwrap();
+    }
+
+    /// The attempt on this backend ends.
+    pub fn end(&mut self, backend: usize, outcome: ForwardOutcome) {
+        let request = self.jobs[backend].take().unwrap().request;
+        let result = ForwardResult::new(BackendId(backend), request, outcome);
+        self.send(DispatchEvent::StreamCompleted(result));
+    }
+
+    /// What `/health` would report once everything sent so far is handled.
+    pub async fn health(&self) -> HealthSnapshot {
+        let (tx, rx) = oneshot::channel();
+        self.send(DispatchEvent::QueryHealth(tx));
+        rx.await.unwrap()
+    }
+}
+
+/// Tell the dispatcher that connection `epoch` of this backend is ready. The
+/// test holds its other end.
+pub fn announce(
+    dispatch_tx: &mpsc::Sender<DispatchEvent>,
+    backend: usize,
+    epoch: u64,
+) -> oneshot::Receiver<SlotJob> {
+    let (slot, job_rx) = oneshot::channel();
+    let ready = DispatchEvent::ConnectionEstablished {
+        backend_id: BackendId(backend),
+        epoch,
+        slot,
+    };
+    dispatch_tx.try_send(ready).ok().unwrap();
+    job_rx
+}
+
+pub fn success() -> ForwardOutcome {
+    ForwardOutcome::Success {
+        ttfc: Duration::from_millis(1),
+        audio_duration: 1.0,
+    }
+}
+
+/// The messages of the errors that wait for a client.
+pub fn waiting_errors(router: &Arc<BinaryRouter>) -> Vec<String> {
+    let mut errors = Vec::new();
+    while let Some(Some(work)) = router.next_work().now_or_never() {
+        if let WriteWork::Terminal(end) = work {
+            let end: Value = serde_json::from_str(&end).unwrap();
+            assert_eq!(end["type"], "error", "{end}");
+            errors.push(end["message"].as_str().unwrap().to_owned());
+        }
+    }
+    errors
 }
 
 /// The chunks that wait for the client of stream "s1", without their tag.

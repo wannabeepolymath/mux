@@ -192,6 +192,8 @@ impl Dispatcher {
         tracing::info!("dispatcher started with {} backends", self.backends.len());
 
         loop {
+            // Here for every way in which the last piece of work can go.
+            self.maybe_signal_drain_complete();
             let waited = self.queue.longest_wait();
             let wait_left = waited.map_or(Duration::MAX, |waited| {
                 self.config.queue_timeout.saturating_sub(waited)
@@ -464,7 +466,6 @@ impl Dispatcher {
         }
 
         self.try_dispatch();
-        self.maybe_signal_drain_complete();
     }
 
     /// Count a failed attempt against the backend, and against the request if
@@ -528,8 +529,6 @@ impl Dispatcher {
         request
             .channel
             .push_terminal(&request.stream_id, err.to_json());
-        // Without an attempt left, no completion will do it.
-        self.maybe_signal_drain_complete();
     }
 
     /// End the requests that were not dispatched within the queue timeout.
@@ -696,12 +695,10 @@ impl Dispatcher {
         self.spawn_reconnect_if_circuit_allows(backend_id);
         // For a retry that was waiting for this backend.
         self.try_dispatch();
-        self.maybe_signal_drain_complete();
     }
 
     /// Enter shutdown mode: flush pending queue with error frames and
     /// remember `done_tx` so we can fire it when the drain condition is met.
-    /// If no streams are in flight when called, fires `done_tx` immediately.
     /// Attempts that are only being discarded are stopped, not waited for.
     fn handle_begin_shutdown(&mut self, done_tx: oneshot::Sender<()>) {
         if self.shutting_down {
@@ -732,7 +729,6 @@ impl Dispatcher {
         self.metrics.queue_depth.set(0);
 
         tracing::info!(flushed, "begin shutdown: queue drained, awaiting in-flight");
-        self.maybe_signal_drain_complete();
     }
 
     /// Fire `drain_done_tx` if (a) we are shutting down, (b) the queue is
@@ -838,8 +834,6 @@ impl Dispatcher {
             released = before - self.live.len(),
             "client disconnected, streams released"
         );
-        // During shutdown a queued retry may have been the last thing left.
-        self.maybe_signal_drain_complete();
     }
 
     /// Attempt to match queued requests with available backends.
@@ -1066,8 +1060,19 @@ fn round_2(v: f64) -> f64 {
 }
 
 #[cfg(test)]
+impl Dispatcher {
+    /// Whether the drain is complete, for a test that calls the handlers itself:
+    /// looks as `run` does after every event.
+    fn drained(&mut self, done_rx: &mut oneshot::Receiver<()>) -> bool {
+        self.maybe_signal_drain_complete();
+        done_rx.try_recv().is_ok()
+    }
+}
+
+#[cfg(test)]
 mod drain_tests {
     use super::*;
+    use crate::test_support::{TwoInFlight, success};
 
     fn test_config() -> Arc<Config> {
         crate::test_support::config(vec!["127.0.0.1:9100".parse().unwrap()])
@@ -1086,7 +1091,7 @@ mod drain_tests {
         dispatcher.handle_begin_shutdown(done_tx);
 
         assert!(
-            done_rx.try_recv().is_ok(),
+            dispatcher.drained(&mut done_rx),
             "idle Ready backend must not block drain completion"
         );
     }
@@ -1103,7 +1108,7 @@ mod drain_tests {
         dispatcher.handle_begin_shutdown(done_tx);
 
         assert!(
-            done_rx.try_recv().is_err(),
+            !dispatcher.drained(&mut done_rx),
             "Busy backend must hold drain open"
         );
     }
@@ -1161,7 +1166,7 @@ mod drain_tests {
         assert!(terminals.iter().all(|t| t.contains("server shutting down")));
 
         // done_tx fired immediately because no in-flight streams.
-        assert!(done_rx.try_recv().is_ok());
+        assert!(dispatcher.drained(&mut done_rx));
     }
 
     #[tokio::test]
@@ -1288,7 +1293,7 @@ mod drain_tests {
 
         // Busy backend should hold drain open.
         assert!(
-            done_rx.try_recv().is_err(),
+            !dispatcher.drained(&mut done_rx),
             "done must not fire while a backend is Busy"
         );
 
@@ -1318,9 +1323,47 @@ mod drain_tests {
         // Backend is no longer Busy/Draining, queue empty, shutting_down=true:
         // maybe_signal_drain_complete should have fired.
         assert!(
-            done_rx.try_recv().is_ok(),
+            dispatcher.drained(&mut done_rx),
             "done must fire after the last in-flight stream completes during shutdown"
         );
+    }
+
+    /// A retry is queued when the shutdown has begun, and goes away without
+    /// another attempt.
+    #[tokio::test(start_paused = true)]
+    async fn drain_is_complete_when_the_last_queued_request_goes_whatever_its_way() {
+        let limit = Duration::from_secs(30);
+        for way in ["cancelled", "disconnected", "overdue"] {
+            for is_last in [true, false] {
+                let label = format!("{way}, last: {is_last}");
+                let mut mux = TwoInFlight::new(|c| c.queue_timeout = limit).await;
+                let (done_tx, mut done_rx) = oneshot::channel();
+                mux.send(DispatchEvent::BeginShutdown { done_tx });
+                mux.end(0, ForwardOutcome::BackendCrashed);
+                if is_last {
+                    mux.end(1, success());
+                }
+                assert_eq!(mux.health().await.queue_depth, 1, "{label}");
+                assert!(done_rx.try_recv().is_err(), "{label}: a retry is left");
+
+                let conn_id = mux.clients[0].0;
+                match way {
+                    "cancelled" => mux.send(DispatchEvent::CancelStream {
+                        conn_id,
+                        stream_id: StreamId::from("s1"),
+                    }),
+                    "disconnected" => mux.send(DispatchEvent::ClientDisconnected(conn_id)),
+                    _ => tokio::time::sleep(limit).await,
+                }
+                assert_eq!(mux.health().await.queue_depth, 0, "{label}");
+                assert_eq!(done_rx.try_recv().is_ok(), is_last, "{label}");
+                if !is_last {
+                    mux.end(1, success());
+                    mux.health().await;
+                    assert!(done_rx.try_recv().is_ok(), "{label}: never done");
+                }
+            }
+        }
     }
 }
 
@@ -1855,11 +1898,11 @@ mod identity_tests {
         assert_eq!(f.dispatcher.queue.len(), 1);
         let retry = f.dispatcher.queue.peek_at(0).unwrap();
         assert_eq!((retry.conn_id, retry.request_id), (ConnId(1), RequestId(1)));
-        assert!(done_rx.try_recv().is_err(), "a retry is still queued");
+        assert!(!f.dispatcher.drained(&mut done_rx), "a retry is still queued");
 
         f.dispatcher.handle_client_disconnected(ConnId(1));
         assert_eq!(f.dispatcher.queue.len(), 0);
-        assert!(done_rx.try_recv().is_ok());
+        assert!(f.dispatcher.drained(&mut done_rx));
     }
 }
 
@@ -2075,9 +2118,9 @@ mod warm_slot_tests {
         let crashed = ForwardOutcome::BackendCrashed;
         complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), crashed);
         assert!(d.live.is_empty());
-        assert!(done_rx.try_recv().is_err(), "a backend is draining");
+        assert!(!d.drained(&mut done_rx), "a backend is draining");
         d.handle_drain_ended(BackendId(0), 1);
-        assert!(done_rx.try_recv().is_ok());
+        assert!(d.drained(&mut done_rx));
     }
 
     #[tokio::test]
@@ -2196,10 +2239,10 @@ mod warm_slot_tests {
         for _ in 1..MAX_FREE_RETURNS {
             lose_slot(&mut d, false);
         }
-        assert!(done_rx.try_recv().is_err(), "a request is still queued");
+        assert!(!d.drained(&mut done_rx), "a request is still queued");
         lose_slot(&mut d, false);
         assert_eq!(d.live.len(), 0);
-        assert!(done_rx.try_recv().is_ok());
+        assert!(d.drained(&mut done_rx));
     }
 
     #[tokio::test]
@@ -3838,10 +3881,10 @@ mod queue_wait_tests {
         let (done_tx, mut done_rx) = oneshot::channel();
         d.handle_begin_shutdown(done_tx);
         end(&mut d, request, ForwardOutcome::BackendCrashed);
-        assert!(done_rx.try_recv().is_err(), "a retry is still queued");
+        assert!(!d.drained(&mut done_rx), "a retry is still queued");
         advance(LIMIT).await;
         d.fail_overdue_requests();
         gave_up(&client).await;
-        assert!(done_rx.try_recv().is_ok());
+        assert!(d.drained(&mut done_rx));
     }
 }
