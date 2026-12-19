@@ -722,7 +722,7 @@ mod tests {
         let mut c = TestClient::connect(mux.addr).await;
         for bytes in [512 << 10, MAX_MESSAGE] {
             let start = start_of(bytes);
-            c.send_bytes(&frame(0x81, bytes, &start)).await;
+            c.send_bytes(&frame(0x81, bytes, &start)).await.unwrap();
             let result = c.finish(1).await.remove("s1").unwrap();
             assert_eq!(result.terminal["type"], "done", "{bytes}");
             let word = result.words.concat();
@@ -758,12 +758,25 @@ mod tests {
         ] {
             let mux = spawn_mux(1).await;
             let mut c = TestClient::connect(mux.addr).await;
-            c.send_bytes(&bytes).await;
+            let _ = c.send_bytes(&bytes).await;
             assert_eq!(c.close_code().await, Some(1009), "{label}");
             assert!(c.is_closed_soon().await, "{label}: still open");
             mux.wait_for(|h| h.active_connections == 0).await;
             assert_eq!(mux.backends[0].seen.lock().unwrap().starts, 0, "{label}");
         }
+    }
+
+    /// It gets to read only when it has sent everything, far more than fits into
+    /// the sockets.
+    #[tokio::test]
+    async fn client_that_sends_on_after_a_message_over_the_limit_gets_the_reason() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        let long = frame(0x81, 8 << 20, &start_of(8 << 20));
+        let sent = c.send_bytes(&long).await;
+        assert!(sent.is_ok(), "cut off: {sent:?}");
+        assert_eq!(c.close_code().await, Some(1009));
+        assert!(c.is_closed_soon().await);
     }
 
     /// What the client sent is quoted in the reply and in the log.

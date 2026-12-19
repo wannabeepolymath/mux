@@ -585,10 +585,10 @@ impl TestClient {
         }
     }
 
-    /// Send bytes past the WebSocket. The multiplexer may close the connection
-    /// before it has read all of them.
-    pub async fn send_bytes(&mut self, bytes: &[u8]) {
-        let _ = self.ws.get_mut().write_all(bytes).await;
+    /// Send bytes past the WebSocket. Fails if the multiplexer closes the
+    /// connection before it has read all of them.
+    pub async fn send_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.ws.get_mut().write_all(bytes).await
     }
 
     /// Whether the multiplexer closes the connection in time.

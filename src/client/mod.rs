@@ -54,8 +54,8 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// first, and counts, even if the time is over by then.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
-/// How long a client may take for the Close frame, and for the rest of a frame
-/// that was being written.
+/// How long a client may take for the Close frame, for the rest of a frame that
+/// was being written, and to close in turn.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Handle a single client WebSocket connection.
@@ -203,8 +203,24 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let frame = Message::Close(Some(CloseFrame { code, reason }));
         // Fails if the client sent a Close frame. The reply to that one is
         // already queued, and `close` writes it out.
-        let _ = ws_sink.send(frame).await;
+        let sent = ws_sink.send(frame).await;
         let _ = ws_sink.close().await;
+        if code == CloseCode::Normal || sent.is_err() {
+            return;
+        }
+        // Closing a socket with unread input resets the connection, and then the
+        // client may not get to see the Close frame. So read until it closes.
+        let mut broken = matches!(code, CloseCode::Size | CloseCode::Protocol);
+        while !broken {
+            match ws_stream.next().await {
+                Some(Ok(Message::Close(_))) | None => return,
+                Some(msg) => broken = msg.is_err(),
+            }
+        }
+        // It hands out no more messages after an error.
+        if let Ok(mut ws) = ws_stream.reunite(ws_sink) {
+            let _ = tokio::io::copy(ws.get_mut(), &mut tokio::io::sink()).await;
+        }
     };
     // Together, because either can be held up.
     let _ = tokio::join!(
@@ -384,13 +400,16 @@ mod tests {
             assert!(matches!(event, Err(TryRecvError::Disconnected)));
         }
 
-        /// Read what is left for the client. Returns the number of frames before
-        /// the Close frame, and its code.
+        /// Read what is left for the client, and answer the Close frame. Returns
+        /// the number of frames before it, and its code.
         async fn rest(&mut self, client: &mut Client) -> (usize, Option<CloseCode>) {
             for frames in 0.. {
                 let msg = timeout(WAIT, client.next()).await.unwrap();
                 match msg.expect("no Close frame").expect("no Close frame") {
-                    Message::Close(frame) => return (frames, frame.map(|f| f.code)),
+                    Message::Close(frame) => {
+                        let _ = client.flush().await;
+                        return (frames, frame.map(|f| f.code));
+                    }
                     _ => settle().await,
                 }
             }
@@ -702,7 +721,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silent_client_is_sent_the_reason() {
         let (mut conn, mut client) = Handled::connect().await;
-        pass(IDLE_TIMEOUT.as_secs()).await;
+        pass((IDLE_TIMEOUT + CLOSE_TIMEOUT).as_secs()).await;
         let mut bytes = Vec::new();
         client.get_mut().read_to_end(&mut bytes).await.unwrap();
         let [high, low] = u16::from(CloseCode::Policy).to_be_bytes();
