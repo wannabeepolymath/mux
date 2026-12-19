@@ -67,7 +67,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
     loop {
         let read = async {
-            router.text_room().await;
+            router.room().await;
             let mut alive = tokio::time::Instant::now();
             loop {
                 match timeout_at(alive + IDLE_TIMEOUT, ws_stream.next()).await {
@@ -236,7 +236,7 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::Sink;
+    use futures_util::{FutureExt, Sink};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::DuplexStream;
     use tokio::net::{TcpListener, TcpStream};
@@ -458,6 +458,65 @@ mod tests {
             }
         });
         conn.start(&mut sink).await;
+        conn.assert_open();
+    }
+
+    /// Each start has an id of its own. Half of them are rejected, the others are
+    /// short streams.
+    #[tokio::test(start_paused = true)]
+    async fn replies_to_a_slow_reader_do_not_pile_up() {
+        const STARTS: usize = 2000;
+        // One below the pause, and two for each start that was already read:
+        // 16 in the channel, one in the reader and one here.
+        const BOUND: usize = 63 + 2 * 18;
+        let (mut conn, client) = Handled::connect().await;
+        let (mut sink, mut stream) = client.split();
+        let flood = tokio::spawn(async move {
+            for n in 0..STARTS {
+                let start = format!(r#"{{"type":"start","stream_id":"{n}","text":"hi"}}"#);
+                sink.send(Message::text(start)).await.unwrap();
+            }
+            sink
+        });
+        let frame = |id: &StreamId, kind: &str| format!("{id} {kind} {}", "x".repeat(200));
+        let mut received = vec![Vec::new(); STARTS];
+        let mut left = STARTS / 2 * (1 + 3);
+        while left > 0 {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                let Ok(event) = conn.dispatch_rx.try_recv() else {
+                    continue;
+                };
+                let DispatchEvent::NewRequest(req) = event else {
+                    panic!("given up");
+                };
+                let (channel, id) = (&req.channel, &req.stream_id);
+                if id.0.parse::<usize>().unwrap() % 2 == 0 {
+                    channel.push_terminal(id, frame(id, "rejected"));
+                } else {
+                    channel.open(id, req.request_id, frame(id, "ack"));
+                    channel.push_chunk(id, req.request_id, frame(id, "audio").into());
+                    channel.push_terminal(id, frame(id, "done"));
+                }
+                let waiting = channel.waiting();
+                assert!(waiting <= BOUND, "{waiting} frames wait");
+            }
+            for _ in 0..10 {
+                let Some(msg) = stream.next().now_or_never() else {
+                    break;
+                };
+                let msg = msg.unwrap().unwrap().into_text().unwrap();
+                let mut words = msg.split(' ').map(str::to_owned);
+                let id: usize = words.next().unwrap().parse().unwrap();
+                received[id].push(words.next().unwrap());
+                left -= 1;
+            }
+        }
+        for replies in received.chunks(2) {
+            assert_eq!(replies[0], ["rejected"]);
+            assert_eq!(replies[1], ["ack", "audio", "done"]);
+        }
+        conn.start(&mut flood.await.unwrap()).await;
         conn.assert_open();
     }
 

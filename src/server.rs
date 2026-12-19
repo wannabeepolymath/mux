@@ -815,6 +815,22 @@ mod tests {
         assert_done(&c.finish(1).await["s1"], "a", 2);
     }
 
+    /// The same for errors that name a stream.
+    #[tokio::test]
+    async fn burst_of_rejected_starts_gets_every_error_in_order() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        for n in 0..1000 {
+            c.start(&format!("r{n}"), "").await;
+        }
+        for n in 0..1000 {
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], format!("r{n}"));
+        }
+        c.start("s1", "a a").await;
+        assert_done(&c.finish(1).await["s1"], "a", 2);
+    }
+
     /// The kernel may double the size, cap it, or round it to whole segments.
     #[tokio::test]
     async fn accepted_socket_has_the_configured_send_buffer() {

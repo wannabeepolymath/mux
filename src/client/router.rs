@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use tokio::sync::Notify;
@@ -9,10 +9,26 @@ use crate::types::{RequestId, StreamId};
 
 use super::buffer::{StreamBuffer, StreamEvent};
 
-/// Most connection-level frames that may wait for one client. They are errors
-/// about its messages; a client that lets this many wait does not read them.
-/// From half of it on, no more of its messages are read, see `text_room`.
-const MAX_PENDING_TEXT: usize = 512;
+/// From this many waiting frames on, not counting audio, no more messages of
+/// the client are read, see `room`.
+///
+/// This also bounds the audio of finished streams: it goes ahead of their
+/// terminal, which still waits then. With the numbers below, 63 of them can be
+/// waiting when the last message is read. The 4 live streams, and 4 that the
+/// messages already read may start, make it 71 stream buffers, or 17.75 MiB
+/// per connection at the default 256 KiB. (A chunk larger than that is
+/// buffered alone.)
+const PAUSE_READING: usize = 64;
+
+/// Most frames that may wait for one client, not counting audio. One that lets
+/// this many wait does not read them, and is given up.
+///
+/// A client that reads cannot get here. Its last message is read when at most
+/// 63 frames wait. The dispatcher may have 257 earlier ones ahead of it: 256 in
+/// its channel, one in hand. It answers each of the 258 with one frame at most.
+/// A stream ends without a message only by a terminal of its own: those of the
+/// 4 that were live, and of 4 started by these messages. That makes 329.
+const MAX_WAITING: usize = 512;
 
 #[derive(Debug, Default)]
 pub(crate) struct RouterState {
@@ -22,6 +38,9 @@ pub(crate) struct RouterState {
     /// One entry per stream id that has an owner or unsent frames.
     pub streams: HashMap<StreamId, StreamBuffer>,
     pub drain_order: VecDeque<StreamId>,
+    /// How many frames wait that are not audio: `text`, and every ack and
+    /// terminal in `streams`.
+    waiting: usize,
     pub closed: bool,
 }
 
@@ -39,8 +58,8 @@ impl RouterState {
 pub struct BinaryRouter {
     state: Mutex<RouterState>,
     notify: Notify,
-    /// Signalled for each connection-level frame that the writer takes.
-    text_taken: Notify,
+    /// Signalled when `RouterState::waiting` goes down.
+    taken: Notify,
     cap_bytes: usize,
 }
 
@@ -62,7 +81,7 @@ impl BinaryRouter {
         Arc::new(Self {
             state: Mutex::default(),
             notify: Notify::new(),
-            text_taken: Notify::new(),
+            taken: Notify::new(),
             cap_bytes,
         })
     }
@@ -77,7 +96,8 @@ impl BinaryRouter {
             {
                 let mut s = self.state.lock().expect("router mutex poisoned");
                 if let Some(t) = s.text.pop_front() {
-                    self.text_taken.notify_one();
+                    s.waiting -= 1;
+                    self.taken.notify_one();
                     return Some(WriteWork::Text(t));
                 }
                 if let Some(sid) = s.drain_order.pop_front() {
@@ -94,6 +114,10 @@ impl BinaryRouter {
                         s.drain_order.push_back(sid.clone());
                     } else if ended {
                         s.streams.remove(&sid);
+                    }
+                    if !matches!(event, StreamEvent::Chunk(_)) {
+                        s.waiting -= 1;
+                        self.taken.notify_one();
                     }
                     return Some(match event {
                         StreamEvent::Ack(t) => WriteWork::Text(t),
@@ -123,18 +147,17 @@ impl BinaryRouter {
         self.notify.notify_one();
     }
 
-    /// Wait until the client may cause more errors. Its messages are handled
-    /// faster than their errors are written, so a burst of bad ones would fill
-    /// the queue of a client that does read. The other half of the queue is for
-    /// the messages that the dispatcher still has to judge.
-    pub async fn text_room(&self) {
+    /// Wait until the client may cause more frames. Its messages are handled
+    /// faster than the replies are written, so a burst of them would pile up
+    /// replies even for a client that does read.
+    pub async fn room(&self) {
         loop {
-            let taken = self.text_taken.notified();
+            let taken = self.taken.notified();
             let waiting = {
                 let s = self.state.lock().expect("router mutex poisoned");
-                s.text.len()
+                s.waiting
             };
-            if waiting < MAX_PENDING_TEXT / 2 {
+            if waiting < PAUSE_READING {
                 return;
             }
             taken.await;
@@ -147,13 +170,29 @@ impl ClientChannel {
         Self { router, metrics }
     }
 
+    /// Count a frame that is not audio, for the caller to add. `None` if there
+    /// is no client to send it to, or it is given up because too many wait.
+    fn count_frame(&self) -> Option<MutexGuard<'_, RouterState>> {
+        let mut s = self.router.state.lock().expect("router mutex poisoned");
+        if s.closed {
+            return None;
+        }
+        if s.waiting == MAX_WAITING {
+            tracing::warn!("client does not read its replies: closing the connection");
+            s.abandon();
+            self.router.notify.notify_one();
+            return None;
+        }
+        s.waiting += 1;
+        Some(s)
+    }
+
     /// Make `request_id` the owner of `stream_id` and queue its ack.
     pub fn open(&self, stream_id: &StreamId, request_id: RequestId, ack: String) {
         {
-            let mut s = self.router.state.lock().expect("router mutex poisoned");
-            if s.closed {
+            let Some(mut s) = self.count_frame() else {
                 return;
-            }
+            };
             let cap = self.router.cap_bytes;
             let buf = s
                 .streams
@@ -180,7 +219,8 @@ impl ClientChannel {
         if buf.owner.take().is_none() {
             return;
         }
-        buf.discard_unfinished();
+        s.waiting -= buf.discard_unfinished();
+        self.router.taken.notify_one();
         if buf.is_empty() {
             s.streams.remove(stream_id);
             s.drain_order.retain(|sid| sid != stream_id);
@@ -224,10 +264,9 @@ impl ClientChannel {
     /// before it owned the stream, so it is not checked against the owner.
     pub fn push_terminal(&self, stream_id: &StreamId, json: String) {
         {
-            let mut s = self.router.state.lock().expect("router mutex poisoned");
-            if s.closed {
+            let Some(mut s) = self.count_frame() else {
                 return;
-            }
+            };
             let cap = self.router.cap_bytes;
             let buf = s
                 .streams
@@ -245,19 +284,25 @@ impl ClientChannel {
 
     /// Queue a connection-level frame, one with an empty `stream_id`.
     pub fn push_text(&self, json: String) {
-        {
-            let mut s = self.router.state.lock().expect("router mutex poisoned");
-            if s.closed {
-                return;
-            }
-            if s.text.len() < MAX_PENDING_TEXT {
-                s.text.push_back(json);
-            } else {
-                tracing::warn!("client does not read its errors: closing the connection");
-                s.abandon();
-            }
-        }
+        let Some(mut s) = self.count_frame() else {
+            return;
+        };
+        s.text.push_back(json);
+        drop(s);
         self.router.notify.notify_one();
+    }
+}
+
+#[cfg(test)]
+impl ClientChannel {
+    /// The waiting frames that are not audio, counted one by one. That must
+    /// agree with the count that is kept.
+    pub fn waiting(&self) -> usize {
+        let s = self.router.state.lock().unwrap();
+        let control = s.streams.values().map(StreamBuffer::control_frames);
+        let waiting = s.text.len() + control.sum::<usize>();
+        assert_eq!(s.waiting, waiting);
+        waiting
     }
 }
 
@@ -372,40 +417,96 @@ mod tests {
         assert!(r.next_work().await.is_none());
     }
 
-    /// The last one that fits is still sent. One more, and the client is not
-    /// reading: nothing is kept for it any longer.
-    #[tokio::test]
-    async fn text_frames_are_bounded() {
-        let (r, c) = mk();
-        let sid = open(&r, &c, "s1").await;
-        c.push_chunk(&sid, REQ, Bytes::from_static(b"a"));
-        for n in 0..MAX_PENDING_TEXT {
-            c.push_text(n.to_string());
+    /// Add the n-th frame that is not audio: an error that names no stream, an
+    /// error for a rejected start, or an ack, each for a stream of its own.
+    fn push_nth(c: &ClientChannel, n: usize) {
+        let sid = StreamId(format!("n{n}"));
+        match n % 3 {
+            0 => c.push_text(n.to_string()),
+            1 => c.push_terminal(&sid, n.to_string()),
+            _ => c.open(&sid, REQ, n.to_string()),
         }
-        assert!(matches!(r.next_work().await, Some(WriteWork::Text(t)) if t == "0"));
-        c.push_text("last".into());
-        assert_eq!(r.state.lock().unwrap().text.len(), MAX_PENDING_TEXT);
-        assert!(!r.state.lock().unwrap().closed);
+    }
 
-        c.push_text("one too many".into());
-        assert!(drain(&r).await.is_empty());
+    /// The last one that fits is still kept. One more, of any kind, and the
+    /// client is not reading: nothing is kept for it any longer.
+    #[tokio::test]
+    async fn waiting_frames_are_bounded() {
+        for one_too_many in 0..3 {
+            let (r, c) = mk();
+            let sid = open(&r, &c, "s1").await;
+            c.push_chunk(&sid, REQ, Bytes::from_static(b"a"));
+            (0..MAX_WAITING).for_each(|n| push_nth(&c, n));
+            assert!(matches!(r.next_work().await, Some(WriteWork::Text(t)) if t == "0"));
+            push_nth(&c, MAX_WAITING);
+            assert_eq!(c.waiting(), MAX_WAITING);
+            assert!(!r.state.lock().unwrap().closed);
+
+            push_nth(&c, 3000 + one_too_many);
+            assert!(drain(&r).await.is_empty());
+        }
     }
 
     #[tokio::test]
-    async fn text_room_waits_while_half_of_the_text_queue_is_taken() {
+    async fn room_waits_while_too_many_frames_wait() {
         let (r, c) = mk();
-        for _ in 1..MAX_PENDING_TEXT / 2 {
-            c.push_text("t".into());
-        }
-        let soon = Duration::from_millis(50);
-        timeout(soon, r.text_room()).await.expect("there is room");
+        // The first one taken is of another kind each time.
+        for first in 0..3 {
+            (first..first + PAUSE_READING - 1).for_each(|n| push_nth(&c, 3 * n + first));
+            let soon = Duration::from_millis(50);
+            timeout(soon, r.room()).await.expect("there is room");
 
-        c.push_text("t".into());
-        let room = r.text_room();
+            push_nth(&c, 3000 + first);
+            let room = r.room();
+            tokio::pin!(room);
+            assert!(timeout(soon, &mut room).await.is_err());
+            r.next_work().await;
+            timeout(soon, room).await.expect("there is room again");
+            while c.waiting() > 0 {
+                r.next_work().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discarded_ack_makes_room() {
+        let (r, c) = mk();
+        let ids = (0..PAUSE_READING).map(|n| StreamId(n.to_string()));
+        let ids = Vec::from_iter(ids);
+        ids.iter().for_each(|id| c.open(id, REQ, "ack".into()));
+        let room = r.room();
         tokio::pin!(room);
+        let soon = Duration::from_millis(50);
         assert!(timeout(soon, &mut room).await.is_err());
-        r.next_work().await;
+        c.discard(&ids[0]);
         timeout(soon, room).await.expect("there is room again");
+    }
+
+    #[tokio::test]
+    async fn waiting_frames_are_counted_on_every_path() {
+        let (r, c) = mk();
+        let (s1, s2) = (StreamId::from("s1"), StreamId::from("s2"));
+        c.push_text("connection".into());
+        c.open(&s1, REQ, "ack".into());
+        c.push_chunk(&s1, REQ, "audio".into());
+        assert_eq!(c.waiting(), 2);
+        c.push_terminal(&s1, "done".into());
+        c.open(&s1, RequestId(2), "ack".into());
+        c.open(&s2, RequestId(3), "ack".into());
+        c.push_chunk(&s2, RequestId(3), "audio".into());
+        assert_eq!(c.waiting(), 5);
+        c.discard(&s1);
+        c.discard(&s2);
+        assert_eq!(c.waiting(), 3);
+        for left in [2, 1, 1, 0] {
+            r.next_work().await;
+            assert_eq!(c.waiting(), left);
+        }
+        c.push_terminal(&s1, "rejected".into());
+        r.abandon();
+        assert_eq!(c.waiting(), 0);
+        c.push_text("too late".into());
+        assert_eq!(c.waiting(), 0);
     }
 
     /// The frames waiting for the writer, in the order it would send them.

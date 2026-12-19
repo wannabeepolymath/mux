@@ -74,17 +74,28 @@ impl StreamBuffer {
     }
 
     /// Drop everything after the last terminal: the frames of the request that
-    /// has not finished. What is left belongs to earlier requests.
-    pub fn discard_unfinished(&mut self) {
+    /// has not finished. What is left belongs to earlier requests. Returns the
+    /// number of acks dropped.
+    pub fn discard_unfinished(&mut self) -> usize {
+        let mut acks = 0;
         while let Some(StreamEvent::Ack(_) | StreamEvent::Chunk(_)) = self.queue.back() {
-            if let Some(StreamEvent::Chunk(chunk)) = self.queue.pop_back() {
-                self.bytes -= chunk.len();
+            match self.queue.pop_back() {
+                Some(StreamEvent::Chunk(chunk)) => self.bytes -= chunk.len(),
+                _ => acks += 1,
             }
         }
+        acks
     }
 
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
+    }
+
+    /// Its acks and terminals, counted one by one.
+    #[cfg(test)]
+    pub fn control_frames(&self) -> usize {
+        let is_audio = |e: &&StreamEvent| matches!(e, StreamEvent::Chunk(_));
+        self.queue.len() - self.queue.iter().filter(is_audio).count()
     }
 
     pub fn bytes(&self) -> usize {
@@ -216,7 +227,7 @@ mod tests {
         b.push_ack("ack".into());
         b.push_chunk(chunk(50));
         b.push_chunk(chunk(50));
-        b.discard_unfinished();
+        assert_eq!(b.discard_unfinished(), 1);
         assert_eq!(b.bytes(), 100, "discarded bytes must not count to the cap");
         assert!(matches!(b.pop(), Some(StreamEvent::Chunk(_))));
         assert!(matches!(b.pop(), Some(StreamEvent::Terminal(_))));
