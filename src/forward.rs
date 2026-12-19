@@ -485,13 +485,18 @@ mod tests {
         Message::Ping("keepalive".into())
     }
 
-    /// Send `queued`, and return once the attempt has read it and waits for more.
+    /// Answer the `start` with `queued`, and return once the attempt has read that
+    /// and waits for more. It runs all the while, or a paused clock could move.
     async fn begin(backend: &mut BackendEnd, attempt: impl Future) {
-        backend.send(queued()).await.unwrap();
-        backend.send(ping()).await.unwrap();
+        let answer = async {
+            assert!(backend.next().await.unwrap().unwrap().is_text());
+            backend.send(queued()).await.unwrap();
+            backend.send(ping()).await.unwrap();
+            assert!(backend.next().await.unwrap().unwrap().is_pong());
+        };
         tokio::select! {
             _ = attempt => panic!("ended before any audio"),
-            pong = backend.next() => assert!(pong.unwrap().unwrap().is_pong()),
+            _ = answer => {}
         }
     }
 
@@ -546,7 +551,6 @@ mod tests {
             let (_test, attempt) = Paused::run(ws, "hi");
             let mut attempt = pin!(attempt);
             assert!(poll_immediate(&mut attempt).await.is_none());
-            assert!(backend.next().await.unwrap().unwrap().is_text());
             begin(&mut backend, &mut attempt).await;
 
             let last = done();
@@ -976,8 +980,6 @@ mod tests {
             dispatch_tx,
         ));
         assert!(poll_immediate(&mut attempt).await.is_none());
-        let start = backend.next().await.unwrap().unwrap();
-        assert!(start.is_text());
         begin(&mut backend, &mut attempt).await;
 
         let woken = Arc::new(Notify::new());
