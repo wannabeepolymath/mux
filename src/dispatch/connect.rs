@@ -73,11 +73,19 @@ const MAX_IDLE_FRAMES: u32 = 20;
 /// does not grow on the way.
 const MAX_WRITE_BUFFER: usize = 17 << 20;
 
+/// Largest message a backend may send, in one frame or in fragments. Must stay
+/// below the write buffer of a client connection, see `MAX_WRITE_BUFFER` in
+/// `server.rs`: audio that does not fit there with its tag ends that connection.
+const MAX_MESSAGE: usize = 16 << 20;
+
 /// Open a WebSocket connection to a backend.
 async fn open(addr: SocketAddr) -> Result<BackendWs, WsError> {
     let url = format!("ws://{addr}/v1/ws/speech");
     // No Nagle, for low TTFC.
-    let config = WebSocketConfig::default().max_write_buffer_size(MAX_WRITE_BUFFER);
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+        .max_write_buffer_size(MAX_WRITE_BUFFER);
     let (ws, _response) = connect_async_with_config(&url, Some(config), true).await?;
     Ok(ws)
 }
@@ -253,11 +261,13 @@ mod tests {
     use super::*;
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::dispatch::PendingRequest;
-    use crate::test_support::{WAIT, config, request};
+    use crate::test_support::{WAIT, config, request, routed_request, waiting_audio};
     use futures_util::SinkExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
     /// A connection opened as `connect_task` does, and the backend's end of it.
@@ -504,6 +514,45 @@ mod tests {
         // One Pong more is held outside the buffer.
         let limit = MAX_WRITE_BUFFER + PIPE + 131;
         assert!(waiting.len() <= limit, "{}", waiting.len());
+    }
+
+    /// Each fragment is well below the limit.
+    #[tokio::test]
+    async fn fragmented_message_is_taken_only_up_to_the_limit() {
+        const LIMIT: usize = 16 << 20;
+        // The first is the size of the mock's chunks.
+        for (size, taken) in [(76_800, true), (LIMIT, true), (LIMIT + 2, false)] {
+            let (ws, mut backend) = connection().await;
+            let backend = tokio::spawn(async move {
+                assert!(backend.next().await.unwrap().unwrap().is_text());
+                let fragment = |kind, last| {
+                    let half = vec![0; size / 2];
+                    Message::Frame(Frame::message(half, OpCode::Data(kind), last))
+                };
+                for frame in [
+                    Message::text(r#"{"type":"queued","queue_depth":0}"#),
+                    fragment(Data::Binary, false),
+                    fragment(Data::Continue, true),
+                    Message::text(r#"{"type":"done","audio_duration":1.0}"#),
+                ] {
+                    // Fails if the message was refused.
+                    let _ = backend.send(frame).await;
+                }
+            });
+            let (request, router) = routed_request();
+            let DispatchEvent::StreamCompleted(result) = report(ws, Some(request)).await else {
+                panic!("the request was not taken");
+            };
+            backend.await.unwrap();
+            let as_expected = match result.outcome {
+                ForwardOutcome::Success { .. } => taken,
+                ForwardOutcome::BackendCrashed => !taken,
+                _ => false,
+            };
+            assert!(as_expected, "{size}: {:?}", result.outcome);
+            let heard: Vec<_> = waiting_audio(&router).iter().map(|c| c.len()).collect();
+            assert_eq!(heard, vec![size; usize::from(taken)]);
+        }
     }
 
     /// The mock refuses with an error, or with a plain close, right after the
