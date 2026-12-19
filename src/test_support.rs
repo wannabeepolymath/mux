@@ -448,6 +448,16 @@ impl TestClient {
         }
     }
 
+    /// Do the WebSocket handshake over a connection that is already there.
+    pub async fn over(tcp: TcpStream) -> Self {
+        let url = format!("ws://{}/v1/ws/speech", tcp.peer_addr().unwrap());
+        let tcp = MaybeTlsStream::Plain(tcp);
+        Self {
+            ws: tokio_tungstenite::client_async(url, tcp).await.unwrap().0,
+            audio: HashMap::new(),
+        }
+    }
+
     /// Send bytes past the WebSocket. The multiplexer may close the connection
     /// before it has read all of them.
     pub async fn send_bytes(&mut self, bytes: &[u8]) {

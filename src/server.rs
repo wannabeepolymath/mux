@@ -1,7 +1,9 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
 use tokio_tungstenite::accept_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -19,6 +21,10 @@ const MAX_MESSAGE: usize = 1 << 20;
 /// there is none, and every Ping of a client that does not read adds a Pong.
 /// Room for the largest frame that a backend may send, 16 MiB, with its tag.
 const MAX_WRITE_BUFFER: usize = 17 << 20;
+
+/// How long a client may take from the TCP accept to the end of the WebSocket
+/// handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -56,12 +62,16 @@ pub async fn run_server(
                 let metrics = metrics.clone();
 
                 tokio::spawn(async move {
-                    match accept_async_with_config(tcp_stream, Some(websocket_config())).await {
-                        Ok(ws) => {
+                    let handshake = accept_async_with_config(tcp_stream, Some(websocket_config()));
+                    match timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                        Ok(Ok(ws)) => {
                             client::handle_client(ws, dispatch_tx, config, metrics, addr).await;
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::debug!(client = %addr, "ws handshake failed: {e}");
+                        }
+                        Err(_) => {
+                            tracing::debug!(client = %addr, "no ws handshake in {HANDSHAKE_TIMEOUT:?}");
                         }
                     }
                 });
@@ -81,18 +91,19 @@ pub async fn run_server(
 /// forward tasks against in-process backends.
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
     use crate::test_support::{
-        Mux, OnAccept, StreamResult, TestClient, WAIT, config, spawn_mux, spawn_mux_with,
-        spawn_scripted_backend,
+        Mux, OnAccept, StreamResult, TestClient, WAIT, config, hold_clock, pass, settle, spawn_mux,
+        spawn_mux_with, spawn_scripted_backend,
     };
 
     fn text(word: &str, n: usize) -> String {
@@ -746,5 +757,40 @@ mod tests {
         }
         mux.release("rejected");
         assert_done(&c.finish(1).await["s1"], "a", 2);
+    }
+
+    /// Whether the multiplexer has closed this connection, on which it never
+    /// sent anything.
+    fn is_closed(tcp: &TcpStream) -> bool {
+        match tcp.try_read(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_without_a_handshake_is_dropped() {
+        hold_clock();
+        let mux = Mux::spawn_with(config(Vec::new())).await;
+        let tcp = TcpStream::connect(mux.addr).await.unwrap();
+        settle().await;
+        pass(HANDSHAKE_TIMEOUT.as_secs() - 1).await;
+        tcp.writable().await.unwrap();
+        assert!(!is_closed(&tcp));
+        pass(2).await;
+        assert!(is_closed(&tcp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_handshake_succeeds() {
+        hold_clock();
+        let mux = Mux::spawn_with(config(Vec::new())).await;
+        let tcp = TcpStream::connect(mux.addr).await.unwrap();
+        settle().await;
+        pass(HANDSHAKE_TIMEOUT.as_secs() - 1).await;
+        let mut c = TestClient::over(tcp).await;
+        // The limit is for the handshake only.
+        pass(HANDSHAKE_TIMEOUT.as_secs()).await;
+        c.sync().await;
     }
 }
