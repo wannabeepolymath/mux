@@ -216,14 +216,6 @@ impl ClientChannel {
         }
         self.router.notify.notify_one();
     }
-
-    pub fn is_closed(&self) -> bool {
-        self.router
-            .state
-            .lock()
-            .expect("router mutex poisoned")
-            .closed
-    }
 }
 
 #[cfg(test)]
