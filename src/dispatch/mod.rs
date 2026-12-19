@@ -14,7 +14,7 @@ use crate::backend::{ConnectionLoss, MIN_READY_TIME, SlotJob, WarmSlot};
 use crate::client::router::ClientChannel;
 use crate::config::Config;
 use crate::forward::{ForwardOutcome, ForwardResult};
-use crate::health::{BackendHealth, HealthSnapshot};
+use crate::health::{BackendHealth, HealthSnapshot, UNAVAILABLE};
 use crate::metrics::Metrics;
 use crate::protocol::client::ServerMessage;
 use crate::types::{BackendId, ConnId, RequestId, StreamId};
@@ -1051,8 +1051,9 @@ impl Dispatcher {
             })
             .collect();
 
+        let usable = self.backends.iter().any(|b| b.circuit.can_attempt());
         HealthSnapshot {
-            status: "ok",
+            status: if usable { "ok" } else { UNAVAILABLE },
             backends,
             queue_depth: self.queue.len(),
             active_streams: self.active_streams,

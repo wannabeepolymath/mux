@@ -16,6 +16,9 @@ use crate::dispatch::DispatchEvent;
 use crate::metrics::Metrics;
 use crate::shutdown::ShutdownPhase;
 
+/// The status while the circuit of every backend is open.
+pub const UNAVAILABLE: &str = "unavailable";
+
 /// Snapshot of multiplexer health, returned to /health.
 #[derive(Debug, Serialize)]
 pub struct HealthSnapshot {
@@ -96,7 +99,13 @@ async fn health_handler(State(state): State<AppState>) -> Response {
     }
 
     match tokio::time::timeout(Duration::from_secs(2), rx).await {
-        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Ok(snapshot)) => {
+            let code = match snapshot.status {
+                UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::OK,
+            };
+            (code, Json(snapshot)).into_response()
+        }
         _ => (StatusCode::SERVICE_UNAVAILABLE, "health query timed out").into_response(),
     }
 }
@@ -120,36 +129,79 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shutdown::ShutdownPhase;
+    use crate::forward::ForwardOutcome;
+    use crate::test_support::TwoInFlight;
     use axum::body::Body;
     use axum::http::Request;
-    use tokio::sync::watch;
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    fn build_router(phase: ShutdownPhase) -> Router {
-        let (_tx, rx) = watch::channel(phase);
-        let (dispatch_tx, _dispatch_rx) = mpsc::channel(8);
-        let metrics = Arc::new(Metrics::new().unwrap());
+    /// The status code and the JSON of `GET /health`.
+    async fn get_health(
+        phase: ShutdownPhase,
+        dispatch_tx: mpsc::Sender<DispatchEvent>,
+    ) -> (StatusCode, Value) {
         let state = AppState {
             dispatch_tx,
-            metrics,
-            phase_rx: rx,
+            metrics: Arc::new(Metrics::new().unwrap()),
+            phase_rx: watch::channel(phase).1,
         };
-        Router::new()
+        let app = Router::new()
             .route("/health", get(health_handler))
-            .with_state(state)
+            .with_state(state);
+        let request = Request::builder().uri("/health").body(Body::empty());
+        let response = app.oneshot(request.unwrap()).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await;
+        (status, serde_json::from_slice(&body.unwrap()).unwrap())
     }
 
     #[tokio::test]
     async fn health_returns_503_during_draining() {
-        let app = build_router(ShutdownPhase::Draining);
-        let response = app
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
-        let text = std::str::from_utf8(&body).unwrap();
-        assert!(text.contains("\"status\":\"draining\""));
+        let (dispatch_tx, _dispatch_rx) = mpsc::channel(8);
+        let (code, body) = get_health(ShutdownPhase::Draining, dispatch_tx).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, json!({"status": "draining"}));
+    }
+
+    #[tokio::test]
+    async fn health_is_ok_until_the_circuit_of_every_backend_is_open() {
+        let mut mux = TwoInFlight::new(|c| c.circuit_threshold = 1).await;
+        let mut circuits = ["closed", "closed"];
+        for (failing, code, status) in [
+            (None, StatusCode::OK, "ok"),
+            (Some(0), StatusCode::OK, "ok"),
+            (Some(1), StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        ] {
+            if let Some(backend) = failing {
+                mux.end(backend, ForwardOutcome::BackendCrashed);
+                circuits[backend] = "open";
+            }
+            let (got, body) = get_health(ShutdownPhase::Running, mux.dispatch_tx.clone()).await;
+            assert_eq!((got, &body["status"]), (code, &json!(status)), "{body}");
+            let shown = [0, 1].map(|i| body["backends"][i]["circuit"].clone());
+            assert_eq!(shown, circuits);
+
+            // Every field of the README's example, and no other.
+            let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+            let top = [
+                "active_connections",
+                "active_streams",
+                "backends",
+                "queue_depth",
+                "status",
+            ];
+            assert_eq!(keys(&body), top);
+            let backend = [
+                "addr",
+                "circuit",
+                "consecutive_failures",
+                "error_rate",
+                "state",
+                "total_requests",
+                "ttfc_ewma_ms",
+            ];
+            assert_eq!(keys(&body["backends"][1]), backend);
+        }
     }
 }
