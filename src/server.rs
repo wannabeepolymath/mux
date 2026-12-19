@@ -162,7 +162,8 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
-    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 
     use super::*;
     use crate::test_support::{
@@ -757,6 +758,7 @@ mod tests {
             let mux = spawn_mux(1).await;
             let mut c = TestClient::connect(mux.addr).await;
             c.send_bytes(&bytes).await;
+            assert_eq!(c.close_code().await, Some(1009), "{label}");
             assert!(c.is_closed_soon().await, "{label}: still open");
             mux.wait_for(|h| h.active_connections == 0).await;
             assert_eq!(mux.backends[0].seen.lock().unwrap().starts, 0, "{label}");
@@ -787,6 +789,22 @@ mod tests {
         assert!(lines.iter().all(|line| line.len() < 600));
         c.start("s1", "a a").await;
         assert_done(&c.finish(1).await["s1"], "a", 2);
+    }
+
+    #[tokio::test]
+    async fn binary_frame_is_refused_and_the_connection_goes_on() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        for payload in [&b""[..], br#"{"type":"close"}"#] {
+            c.send(payload.to_vec()).await;
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], "");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains("binary"), "{message}");
+        }
+        c.send(r#"{"type":"start","stream_id":"s1","text":"hello","speaker_id":0}"#)
+            .await;
+        assert_done(&c.finish(1).await["s1"], "hello", 1);
     }
 
     /// The arrays hold the fields in their order, which serde would accept.
@@ -856,20 +874,24 @@ mod tests {
         assert_done(&c.finish(1).await["live"], "a", 2);
     }
 
+    /// As the harness ends each of its connections, here with a stream that is
+    /// still running.
     #[tokio::test]
-    async fn binary_frame_is_refused_and_the_connection_goes_on() {
+    async fn close_frame_of_a_client_is_answered_at_once() {
         let mux = spawn_mux(1).await;
         let mut c = TestClient::connect(mux.addr).await;
-        for payload in [&b""[..], br#"{"type":"close"}"#] {
-            c.send(payload.to_vec()).await;
-            let err = c.expect_text("error").await;
-            assert_eq!(err["stream_id"], "");
-            let message = err["message"].as_str().unwrap();
-            assert!(message.contains("binary"), "{message}");
-        }
-        c.send(r#"{"type":"start","stream_id":"s1","text":"hello","speaker_id":0}"#)
-            .await;
-        assert_done(&c.finish(1).await["s1"], "hello", 1);
+        c.start("s1", "a until:never").await;
+        c.expect_text("queued").await;
+        let sent = Instant::now();
+        let normal = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "".into(),
+        };
+        c.send(Message::Close(Some(normal))).await;
+        assert_eq!(c.close_code().await, Some(1000));
+        assert!(c.is_closed_soon().await);
+        assert!(sent.elapsed() < Duration::from_millis(500));
+        mux.wait_for(|h| h.active_connections == 0).await;
     }
 
     /// The client stops reading and pings on, with a frame of the largest size

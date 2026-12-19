@@ -10,7 +10,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval_at, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::config::Config;
 use crate::dispatch::{DispatchEvent, PendingRequest};
@@ -49,6 +51,10 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Pings to write, this limit applies.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// How long a client may take for the Close frame, and for the rest of a frame
+/// that was being written.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Handle a single client WebSocket connection.
 pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     ws: WebSocketStream<S>,
@@ -59,145 +65,158 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 ) {
     metrics.active_connections.inc();
     let conn_id = ConnId::next();
-    let (ws_sink, mut ws_stream) = ws.split();
+    let (mut ws_sink, mut ws_stream) = ws.split();
 
     let router = BinaryRouter::new(config.client_buffer_bytes);
     let channel = ClientChannel::new(router.clone(), metrics.clone());
 
     let (written_tx, written) = watch::channel(tokio::time::Instant::now());
-    let mut writer_handle = tokio::spawn(client_writer(ws_sink, router.clone(), written_tx));
 
     tracing::debug!(client = %client_addr, "client connected");
 
-    loop {
-        let read = async {
-            if timeout(PAUSE_LIMIT, router.room()).await.is_err() {
-                return Err(format!("replies not taken in {PAUSE_LIMIT:?}"));
-            }
-            let mut alive = tokio::time::Instant::now();
-            loop {
-                match timeout_at(alive + IDLE_TIMEOUT, ws_stream.next()).await {
-                    Ok(msg_result) => return Ok(msg_result),
-                    Err(_) if *written.borrow() > alive => alive = *written.borrow(),
-                    Err(_) => return Err(format!("nothing received in {IDLE_TIMEOUT:?}")),
+    // Ends with the code for the Close frame, or without one if the dispatcher
+    // is gone: then the process is shutting down.
+    let reader = async {
+        loop {
+            let read = async {
+                if timeout(PAUSE_LIMIT, router.room()).await.is_err() {
+                    return Err(format!("replies not taken in {PAUSE_LIMIT:?}"));
                 }
-            }
-        };
-        let msg_result = tokio::select! {
-            read = read => match read {
-                Ok(msg_result) => msg_result,
-                Err(reason) => {
-                    tracing::debug!(client = %client_addr, "client given up: {reason}");
-                    // It may be in the middle of a write, for `WRITE_TIMEOUT`.
-                    writer_handle.abort();
-                    router.abandon();
-                    break;
-                }
-            },
-            // Until the router is closed below, the writer ends only if the
-            // client was given up.
-            _ = &mut writer_handle => break,
-        };
-        let msg = match msg_result {
-            None => break,
-            Some(Ok(m)) => m,
-            Some(Err(e)) => {
-                tracing::debug!(client = %client_addr, "ws read error: {e}");
-                break;
-            }
-        };
-
-        let parsed = match msg {
-            Message::Text(text) => ClientMessage::parse(&text),
-            Message::Binary(_) => Err("invalid message: binary frames are not accepted".to_owned()),
-            Message::Close(_) => {
-                tracing::debug!(client = %client_addr, "client closed connection");
-                break;
-            }
-            _ => continue,
-        };
-        let error = match parsed {
-            // The id is not echoed: "" and over-long ids cannot tag a frame.
-            Ok(ClientMessage::Start { stream_id, .. } | ClientMessage::Cancel { stream_id })
-                if !(1..=MAX_STREAM_ID_BYTES).contains(&stream_id.len()) =>
-            {
-                format!(
-                    "invalid stream_id: must be 1 to {MAX_STREAM_ID_BYTES} bytes of UTF-8, got {}",
-                    stream_id.len()
-                )
-            }
-            Ok(ClientMessage::Start {
-                stream_id,
-                text,
-                speaker_id,
-            }) => {
-                let req = PendingRequest {
-                    conn_id,
-                    request_id: RequestId::next(),
-                    stream_id: StreamId(stream_id),
-                    text,
-                    speaker_id,
-                    channel: channel.clone(),
-                    retries_remaining: config.max_retries,
-                    created_at: Instant::now(),
-                    tried_backends: Vec::new(),
-                };
-
-                if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req)) {
-                    if dispatch_tx.send(e.into_inner()).await.is_err() {
-                        tracing::error!("dispatcher channel closed");
-                        break;
+                let mut alive = tokio::time::Instant::now();
+                loop {
+                    match timeout_at(alive + IDLE_TIMEOUT, ws_stream.next()).await {
+                        Ok(msg_result) => return Ok(msg_result),
+                        Err(_) if *written.borrow() > alive => alive = *written.borrow(),
+                        Err(_) => return Err(format!("nothing received in {IDLE_TIMEOUT:?}")),
                     }
                 }
-                continue;
-            }
-            Ok(ClientMessage::Cancel { stream_id }) => {
-                let cancel = DispatchEvent::CancelStream {
-                    conn_id,
-                    stream_id: StreamId(stream_id),
-                };
-                if dispatch_tx.send(cancel).await.is_err() {
-                    break;
+            };
+            let msg = match read.await {
+                Ok(Some(Ok(m))) => m,
+                Ok(None) => break Some(CloseCode::Normal),
+                Ok(Some(Err(e))) => {
+                    tracing::debug!(client = %client_addr, "ws read error: {e}");
+                    break Some(match e {
+                        Error::Capacity(_) => CloseCode::Size,
+                        _ => CloseCode::Protocol,
+                    });
                 }
-                continue;
-            }
-            Ok(ClientMessage::Close) => {
-                tracing::debug!(client = %client_addr, "client sent close");
-                break;
-            }
-            Err(e) => {
-                tracing::warn!(client = %client_addr, "{e}");
-                e
-            }
-        };
-        // An error that carried the id would end the stream, if it is live.
-        let error = ServerMessage::Error {
-            stream_id: String::new(),
-            message: error,
-        };
-        channel.push_text(error.to_json());
-    }
+                Err(reason) => {
+                    tracing::debug!(client = %client_addr, "client given up: {reason}");
+                    break Some(CloseCode::Policy);
+                }
+            };
 
-    router.close();
-    // Before waiting for the writer, which a slow client can hold up.
-    let _ = dispatch_tx
-        .send(DispatchEvent::ClientDisconnected(conn_id))
-        .await;
-    // A handle that the select already took the result of must not be polled.
-    if !writer_handle.is_finished() {
-        let _ = writer_handle.await;
+            let parsed = match msg {
+                Message::Text(text) => ClientMessage::parse(&text),
+                Message::Binary(_) => {
+                    Err("invalid message: binary frames are not accepted".to_owned())
+                }
+                Message::Close(_) => {
+                    tracing::debug!(client = %client_addr, "client closed connection");
+                    break Some(CloseCode::Normal);
+                }
+                _ => continue,
+            };
+            let error = match parsed {
+                // The id is not echoed: "" and over-long ids cannot tag a frame.
+                Ok(
+                    ClientMessage::Start { stream_id, .. } | ClientMessage::Cancel { stream_id },
+                ) if !(1..=MAX_STREAM_ID_BYTES).contains(&stream_id.len()) => {
+                    format!(
+                        "invalid stream_id: must be 1 to {MAX_STREAM_ID_BYTES} bytes of UTF-8, got {}",
+                        stream_id.len()
+                    )
+                }
+                Ok(ClientMessage::Start {
+                    stream_id,
+                    text,
+                    speaker_id,
+                }) => {
+                    let req = PendingRequest {
+                        conn_id,
+                        request_id: RequestId::next(),
+                        stream_id: StreamId(stream_id),
+                        text,
+                        speaker_id,
+                        channel: channel.clone(),
+                        retries_remaining: config.max_retries,
+                        created_at: Instant::now(),
+                        tried_backends: Vec::new(),
+                    };
+
+                    if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req)) {
+                        if dispatch_tx.send(e.into_inner()).await.is_err() {
+                            tracing::error!("dispatcher channel closed");
+                            break None;
+                        }
+                    }
+                    continue;
+                }
+                Ok(ClientMessage::Cancel { stream_id }) => {
+                    let cancel = DispatchEvent::CancelStream {
+                        conn_id,
+                        stream_id: StreamId(stream_id),
+                    };
+                    if dispatch_tx.send(cancel).await.is_err() {
+                        break None;
+                    }
+                    continue;
+                }
+                Ok(ClientMessage::Close) => {
+                    tracing::debug!(client = %client_addr, "client sent close");
+                    break Some(CloseCode::Normal);
+                }
+                Err(e) => {
+                    tracing::warn!(client = %client_addr, "{e}");
+                    e
+                }
+            };
+            // An error that carried the id would end the stream, if it is live.
+            let error = ServerMessage::Error {
+                stream_id: String::new(),
+                message: error,
+            };
+            channel.push_text(error.to_json());
+        }
+    };
+    let code = tokio::select! {
+        code = reader => code,
+        // It ends only if the client was given up.
+        _ = client_writer(&mut ws_sink, &router, &written_tx) => Some(CloseCode::Policy),
+    };
+
+    if code.is_none() {
+        router.close();
+        client_writer(&mut ws_sink, &router, &written_tx).await;
     }
+    router.abandon();
+    let close = async {
+        let Some(code) = code else { return };
+        let reason = "".into();
+        let frame = Message::Close(Some(CloseFrame { code, reason }));
+        // Fails if the client sent a Close frame. The reply to that one is
+        // already queued, and `close` writes it out.
+        let _ = ws_sink.send(frame).await;
+        let _ = ws_sink.close().await;
+    };
+    // Together, because either can be held up.
+    let _ = tokio::join!(
+        dispatch_tx.send(DispatchEvent::ClientDisconnected(conn_id)),
+        timeout(CLOSE_TIMEOUT, close),
+    );
     metrics.active_connections.dec();
     tracing::debug!(client = %client_addr, "client handler finished");
 }
 
-/// Dedicated writer task: drains the BinaryRouter and writes frames to the WS,
-/// with a Ping between them now and then. Ends early if the client is gone.
+/// Drains the BinaryRouter and writes frames to the WS, with a Ping between them
+/// now and then. Ends when the router is closed, or early if the client is gone.
+/// It may be dropped at any time: a frame that it was writing stays in the sink.
 /// `written` is when it last completed the write of a frame other than a Ping.
 async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
-    mut sink: futures_util::stream::SplitSink<WebSocketStream<S>, Message>,
-    router: Arc<BinaryRouter>,
-    written: watch::Sender<tokio::time::Instant>,
+    sink: &mut futures_util::stream::SplitSink<WebSocketStream<S>, Message>,
+    router: &Arc<BinaryRouter>,
+    written: &watch::Sender<tokio::time::Instant>,
 ) {
     let mut ping = interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -226,7 +245,6 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) => format!("frame not taken in {WRITE_TIMEOUT:?}"),
         };
         tracing::debug!("client write error: {error}");
-        router.abandon();
         break;
     }
 }
@@ -236,10 +254,10 @@ mod tests {
     use super::*;
     use futures_util::{FutureExt, Sink};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::DuplexStream;
+    use tokio::io::{AsyncReadExt, DuplexStream};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::task::JoinHandle;
-    use tokio_tungstenite::tungstenite::Error;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use crate::test_support::{WAIT, hold_clock, pass, settle};
@@ -338,7 +356,8 @@ mod tests {
         }
 
         /// Let time pass until the dispatcher is told that the client is gone,
-        /// and check that the connection ends then. Returns how long it took.
+        /// and check that the connection ends then, also if the client does not
+        /// take the Close frame. Returns how long it took.
         async fn given_up(&mut self) -> Duration {
             let since = tokio::time::Instant::now();
             while self.dispatch_rx.try_recv().is_err() {
@@ -346,10 +365,35 @@ mod tests {
                 pass(1).await;
             }
             let took = since.elapsed();
-            settle().await;
+            pass(1).await;
+            self.assert_ended();
+            took
+        }
+
+        /// The dispatcher was told once, and nothing is held any longer.
+        fn assert_ended(&mut self) {
             assert!(self.handler.is_finished(), "the connection is still open");
             assert_eq!(self.metrics.active_connections.get(), 0);
-            took
+            let event = self.dispatch_rx.try_recv();
+            assert!(matches!(event, Err(TryRecvError::Disconnected)));
+        }
+
+        /// Read what is left for the client. Returns the number of frames before
+        /// the Close frame, and its code.
+        async fn rest(&mut self, client: &mut Client) -> (usize, Option<CloseCode>) {
+            for frames in 0.. {
+                let msg = timeout(WAIT, client.next()).await.unwrap();
+                match msg.expect("no Close frame").expect("no Close frame") {
+                    Message::Close(frame) => return (frames, frame.map(|f| f.code)),
+                    _ => settle().await,
+                }
+            }
+            unreachable!()
+        }
+
+        fn assert_told(&mut self) {
+            let event = self.dispatch_rx.try_recv();
+            assert!(matches!(event, Ok(DispatchEvent::ClientDisconnected(_))));
         }
 
         fn assert_open(&mut self) {
@@ -567,7 +611,132 @@ mod tests {
             timeout(WAIT, client.next()).await.unwrap();
         }
         conn.assert_open();
-        assert!(conn.given_up().await <= Duration::from_secs(2));
+        pass(1).await;
+        conn.assert_told();
+        let (_, code) = conn.rest(&mut client).await;
+        assert_eq!(code, Some(CloseCode::Policy));
+        settle().await;
+        conn.assert_ended();
+    }
+
+    /// Queue audio and replies for the client, more than it is sent at once.
+    fn queue_frames(req: &PendingRequest) {
+        for _ in 0..4 {
+            let chunk = vec![0; 40_000].into();
+            req.channel
+                .push_chunk(&req.stream_id, req.request_id, chunk);
+            req.channel.push_text("x".repeat(40_000));
+        }
+    }
+
+    const CLOSE: &str = r#"{"type":"close"}"#;
+
+    /// The client says goodbye in both ways, reads on or not, or just goes.
+    #[tokio::test(start_paused = true)]
+    async fn client_that_ends_the_connection_is_not_sent_what_still_waits() {
+        for (goodbye, reads) in [
+            (Some(Message::Close(None)), true),
+            (Some(CLOSE.into()), true),
+            (Some(Message::Close(None)), false),
+            (Some(CLOSE.into()), false),
+            (None, false),
+        ] {
+            let (mut conn, mut client) = Handled::connect().await;
+            let req = conn.start(&mut client).await;
+            queue_frames(&req);
+            settle().await;
+            let Some(goodbye) = goodbye else {
+                drop(client);
+                settle().await;
+                conn.assert_told();
+                conn.assert_ended();
+                continue;
+            };
+            client.send(goodbye).await.unwrap();
+            settle().await;
+            conn.assert_told();
+            assert_eq!(req.channel.waiting(), 0);
+            if reads {
+                // The acknowledgment, and the frame that was being written.
+                let (frames, _) = conn.rest(&mut client).await;
+                assert!(frames <= 2, "{frames} frames before the Close frame");
+                settle().await;
+            } else {
+                pass(1).await;
+            }
+            conn.assert_ended();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_that_reads_and_then_closes_has_received_everything() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        queue_frames(&req);
+        req.channel.push_terminal(&req.stream_id, "done".into());
+        let mut frames = 1;
+        while timeout(WAIT, client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            != "done".into()
+        {
+            frames += 1;
+        }
+        assert_eq!(frames, 1 + 2 * 4 + 1);
+        client.send(CLOSE.into()).await.unwrap();
+        assert_eq!(conn.rest(&mut client).await, (0, Some(CloseCode::Normal)));
+        settle().await;
+        conn.assert_told();
+        conn.assert_ended();
+    }
+
+    /// It reads, but does not answer the Pings.
+    #[tokio::test(start_paused = true)]
+    async fn silent_client_is_sent_the_reason() {
+        let (mut conn, mut client) = Handled::connect().await;
+        pass(IDLE_TIMEOUT.as_secs()).await;
+        let mut bytes = Vec::new();
+        client.get_mut().read_to_end(&mut bytes).await.unwrap();
+        let [high, low] = u16::from(CloseCode::Policy).to_be_bytes();
+        assert_eq!(bytes, [0x89, 0, 0x89, 0, 0x88, 2, high, low]);
+        conn.assert_told();
+        conn.assert_ended();
+    }
+
+    /// The limit is reached in the middle of a write.
+    #[tokio::test(start_paused = true)]
+    async fn client_that_lets_too_many_frames_wait_is_sent_the_reason() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        for _ in 0..600 {
+            req.channel.push_text("x".repeat(40_000));
+        }
+        settle().await;
+        let (frames, code) = conn.rest(&mut client).await;
+        assert!(frames <= 2, "{frames}");
+        assert_eq!(code, Some(CloseCode::Policy));
+        settle().await;
+        conn.assert_told();
+        conn.assert_ended();
+    }
+
+    /// Not an end of this connection alone: the process is shutting down.
+    #[tokio::test(start_paused = true)]
+    async fn frames_that_wait_when_the_dispatcher_is_gone_are_still_sent() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        queue_frames(&req);
+        let (_, gone) = mpsc::channel(1);
+        conn.dispatch_rx = gone;
+        let cancel = r#"{"type":"cancel","stream_id":"s1"}"#;
+        client.send(Message::text(cancel)).await.unwrap();
+        let mut frames = 0;
+        while let Some(Ok(_)) = timeout(WAIT, client.next()).await.unwrap() {
+            frames += 1;
+        }
+        assert_eq!(frames, 1 + 2 * 4);
     }
 
     /// Reading is what makes the client answer a Ping.

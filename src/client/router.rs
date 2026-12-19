@@ -133,6 +133,7 @@ impl BinaryRouter {
         }
     }
 
+    /// Take no more frames, but still hand out those that wait.
     pub fn close(self: &Arc<Self>) {
         {
             let mut s = self.state.lock().expect("router mutex poisoned");
@@ -141,7 +142,7 @@ impl BinaryRouter {
         self.notify.notify_one();
     }
 
-    /// Close without sending what still waits: the client is gone.
+    /// Close without sending what still waits: the connection ends.
     pub fn abandon(&self) {
         self.state.lock().expect("router mutex poisoned").abandon();
         self.notify.notify_one();

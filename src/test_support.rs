@@ -597,6 +597,21 @@ impl TestClient {
         tokio::time::timeout(WAIT, end).await.is_ok()
     }
 
+    /// The code of the Close frame that ends the connection, without one if it
+    /// just ends. Whatever comes before it is skipped.
+    pub async fn close_code(&mut self) -> Option<u16> {
+        let end = async {
+            loop {
+                match self.ws.next().await {
+                    Some(Ok(Message::Close(frame))) => return frame.map(|f| f.code.into()),
+                    Some(Ok(_)) => {}
+                    _ => return None,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, end).await.expect("still open")
+    }
+
     pub async fn send(&mut self, msg: impl Into<Message>) {
         self.ws.send(msg.into()).await.unwrap();
     }
