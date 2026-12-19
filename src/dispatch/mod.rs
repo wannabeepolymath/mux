@@ -669,7 +669,8 @@ impl Dispatcher {
 
     /// The cooldown is over: half-open the circuit and probe the backend with a
     /// connect, at once. If that fails the circuit opens again; if not, the
-    /// next request decides, and a later failed connect only backs off.
+    /// next request decides, and later failed connects back off until the one
+    /// that is `FAILED_CONNECTS_TO_OPEN` in a row opens it as well.
     fn handle_backend_recovered(&mut self, backend_id: BackendId) {
         let backend = &mut self.backends[backend_id.0];
         let waiting = matches!(backend.state, BackendState::Disconnected);
@@ -952,8 +953,9 @@ impl Dispatcher {
             let rank = (
                 tried(backend),
                 // One request decides about its circuit. Better now than when the
-                // others are all busy, which may be never. But not one that would
-                // end with an error if the backend is still broken.
+                // others are all busy, which may be never. One that would end with
+                // an error if the backend is still broken is not sent there for
+                // that, but may still get it by the rest of the rank.
                 request.retries_remaining == 0 || backend.circuit.state() != CircuitState::HalfOpen,
                 // Under chaos all of them may: then it makes no difference.
                 backend.scoring.fails_often(),
