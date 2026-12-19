@@ -878,7 +878,7 @@ impl Dispatcher {
 
             self.metrics.queue_depth.set(self.queue.len() as i64);
             if !self.dispatch_to(backend_id, req) {
-                // Back at the head, one backend fewer: scan again from there.
+                // Back in the queue, one backend fewer: scan again from the head.
                 idx = 0;
             }
             // Otherwise the next element shifted into our slot.
@@ -886,7 +886,7 @@ impl Dispatcher {
     }
 
     /// Hand the request to the backend's warm connection. Returns false if that
-    /// was already gone; the request is then back at the head of the queue.
+    /// was already gone; the request is then back in the queue.
     fn dispatch_to(&mut self, backend_id: BackendId, req: PendingRequest) -> bool {
         let slot = match self.backends[backend_id.0].take_for_dispatch() {
             Some(slot) => slot,
