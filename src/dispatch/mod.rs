@@ -24,8 +24,15 @@ use crate::types::{BackendId, ConnId, RequestId, StreamId};
 pub enum DispatchEvent {
     /// A client submitted a new TTS request.
     NewRequest(PendingRequest),
-    /// A forwarding task completed (success or failure).
+    /// An attempt ended (success or failure). Sent as soon as that is known: if
+    /// the connection still has to be drained, the result says so, and the backend
+    /// is Draining until the `DrainEnded`. That is after every end but a hang (the
+    /// server is asleep and won't FIN), a stopped attempt, and a connection lost
+    /// before the end of `start`.
     StreamCompleted(ForwardResult),
+    /// The drain that a `StreamCompleted` announced is over, and the connection
+    /// closed: the backend can reconnect.
+    DrainEnded { backend_id: BackendId, epoch: u64 },
     /// A backend's circuit cooldown is over: time to probe it with a connect.
     BackendRecovered(BackendId),
     /// A client cancelled one of its own streams.
@@ -49,15 +56,6 @@ pub enum DispatchEvent {
         epoch: u64,
         loss: ConnectionLoss,
     },
-    /// Forward task entered the post-terminal WS drain window.
-    /// Dispatcher flips state Busy → Draining; the drain itself runs in the
-    /// forward task and the eventual StreamCompleted will transition Draining
-    /// → Disconnected. Fired for every terminal path that calls drain_close
-    /// (i.e. every path except BackendHung — that one returns without draining
-    /// because the server is asleep and won't FIN — a stopped attempt, and a
-    /// SlotLost before the end of `start`, whose connection is of no more use).
-    /// An attempt that is discarded is Draining from the cancel on.
-    DrainStarted { backend_id: BackendId },
     /// Begin graceful shutdown: drain queue with error frames, set
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
     /// no backend is in Busy/Draining.
@@ -214,6 +212,9 @@ impl Dispatcher {
             match event {
                 DispatchEvent::NewRequest(req) => self.handle_new_request(req),
                 DispatchEvent::StreamCompleted(result) => self.handle_stream_completed(result),
+                DispatchEvent::DrainEnded { backend_id, epoch } => {
+                    self.handle_drain_ended(backend_id, epoch);
+                }
                 DispatchEvent::BackendRecovered(id) => self.handle_backend_recovered(id),
                 DispatchEvent::CancelStream { conn_id, stream_id } => {
                     self.handle_cancel((conn_id, stream_id));
@@ -235,9 +236,6 @@ impl Dispatcher {
                     loss,
                 } => {
                     self.handle_connection_lost(backend_id, epoch, loss);
-                }
-                DispatchEvent::DrainStarted { backend_id } => {
-                    self.handle_drain_started(backend_id);
                 }
                 DispatchEvent::BeginShutdown { done_tx } => {
                     self.handle_begin_shutdown(done_tx);
@@ -350,6 +348,11 @@ impl Dispatcher {
             self.backends[backend_idx].state,
         );
 
+        // The arms below reconnect it, unless it has to be drained first.
+        self.backends[backend_idx].state = match result.draining {
+            true => BackendState::Draining,
+            false => BackendState::Disconnected,
+        };
         if !matches!(result.outcome, ForwardOutcome::SlotLost(_)) {
             // The backend began the request, or at least did not refuse it.
             self.backends[backend_idx].reconnect_attempt = 0;
@@ -373,8 +376,6 @@ impl Dispatcher {
                     backend.scoring.record_ttfc(ttfc.as_secs_f64() * 1000.0);
                     backend.scoring.record_result(true);
                     backend.circuit.record_success();
-                    backend.state = BackendState::Disconnected;
-                    backend.conn = None;
                     self.metrics.set_backend_state(backend);
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
@@ -449,10 +450,7 @@ impl Dispatcher {
                 // too long after the cancel. Don't penalize the backend.
                 // The backend connection has been consumed; reconnect.
                 {
-                    let backend = &mut self.backends[backend_idx];
-                    backend.state = BackendState::Disconnected;
-                    backend.conn = None;
-                    self.metrics.set_backend_state(backend);
+                    self.metrics.set_backend_state(&self.backends[backend_idx]);
                     self.active_streams = self.active_streams.saturating_sub(1);
                     self.metrics.active_streams.set(self.active_streams as i64);
                 }
@@ -482,8 +480,6 @@ impl Dispatcher {
         let backend = &mut self.backends[backend_id.0];
         backend.scoring.record_result(false);
         let circuit_just_opened = backend.circuit.record_failure();
-        backend.state = BackendState::Disconnected;
-        backend.conn = None;
         self.metrics.set_backend_state(backend);
 
         tracing::warn!(
@@ -614,6 +610,9 @@ impl Dispatcher {
             tracing::debug!(backend = %backend_id, ?loss, "stale ConnectionLost; ignoring");
             return;
         }
+        let backend = &mut self.backends[backend_id.0];
+        backend.state = BackendState::Disconnected;
+        backend.conn = None;
         self.replace_connection(backend_id, loss);
         // For a retry that was waiting for this backend.
         self.try_dispatch();
@@ -636,10 +635,7 @@ impl Dispatcher {
             }
             ConnectionLoss::Closed(reason) => {
                 tracing::debug!(backend = %backend_id, reason = %reason, "warm slot closed");
-                let backend = &mut self.backends[backend_id.0];
-                backend.state = BackendState::Disconnected;
-                backend.conn = None;
-                self.metrics.set_backend_state(backend);
+                self.metrics.set_backend_state(&self.backends[backend_id.0]);
                 self.spawn_reconnect_if_circuit_allows(backend_id);
             }
         }
@@ -649,8 +645,6 @@ impl Dispatcher {
     /// outage has outlasted that and opened the circuit, after its cooldown.
     fn handle_connection_failed(&mut self, backend_id: BackendId, error: String) {
         let backend = &mut self.backends[backend_id.0];
-        backend.state = BackendState::Disconnected;
-        backend.conn = None;
         backend.reconnect_attempt = backend.reconnect_attempt.saturating_add(1);
         let failures = backend.reconnect_attempt;
         let outlasted_backoff = failures >= connect::FAILED_CONNECTS_TO_OPEN;
@@ -674,34 +668,35 @@ impl Dispatcher {
     /// that is `FAILED_CONNECTS_TO_OPEN` in a row opens it as well.
     fn handle_backend_recovered(&mut self, backend_id: BackendId) {
         let backend = &mut self.backends[backend_id.0];
-        let waiting = matches!(backend.state, BackendState::Disconnected);
+        // It may still be drained after the failure that opened the circuit.
+        let waiting = matches!(
+            backend.state,
+            BackendState::Disconnected | BackendState::Draining
+        );
         if !waiting || !backend.circuit.end_cooldown() {
             tracing::debug!(backend = %backend_id, "stale BackendRecovered; ignoring");
             return;
         }
         backend.reconnect_attempt = 0;
+        self.metrics.set_backend_state(backend);
         tracing::debug!(backend = %backend_id, "cooldown over; probing");
         self.spawn_reconnect_if_circuit_allows(backend_id);
     }
 
-    /// Reflect the forward task's entry into the post-terminal drain window in
-    /// `BackendConn.state`. Defensive: only flip Busy → Draining. Per-sender
-    /// FIFO on the mpsc means DrainStarted always precedes its matching
-    /// StreamCompleted, so in steady state the backend is Busy here, or already
-    /// Draining if the attempt was being discarded.
-    fn handle_drain_started(&mut self, backend_id: BackendId) {
+    /// The backend has closed the connection of its last attempt, or had its time
+    /// for that. Only now it may take a new one.
+    fn handle_drain_ended(&mut self, backend_id: BackendId, epoch: u64) {
         let backend = &mut self.backends[backend_id.0];
-        if matches!(backend.state, BackendState::Busy) {
-            backend.state = BackendState::Draining;
-            self.metrics.set_backend_state(backend);
-            tracing::trace!(backend = %backend_id, "entered drain window");
-        } else {
-            tracing::debug!(
-                backend = %backend_id,
-                state = %backend.state,
-                "DrainStarted for backend not in Busy; ignoring"
-            );
+        if epoch != backend.epoch || !matches!(backend.state, BackendState::Draining) {
+            tracing::debug!(backend = %backend_id, "stale DrainEnded; ignoring");
+            return;
         }
+        backend.state = BackendState::Disconnected;
+        self.metrics.set_backend_state(backend);
+        self.spawn_reconnect_if_circuit_allows(backend_id);
+        // For a retry that was waiting for this backend.
+        self.try_dispatch();
+        self.maybe_signal_drain_complete();
     }
 
     /// Enter shutdown mode: flush pending queue with error frames and
@@ -796,7 +791,9 @@ impl Dispatcher {
             return;
         }
         let _ = in_flight.cancel_tx.send(Some(tokio::time::Instant::now()));
-        self.handle_drain_started(in_flight.backend_id);
+        let backend = &mut self.backends[in_flight.backend_id.0];
+        backend.state = BackendState::Draining;
+        self.metrics.set_backend_state(backend);
         self.discarding.insert(request_id, in_flight);
     }
 
@@ -995,8 +992,12 @@ impl Dispatcher {
     /// Transition backend to Connecting and spawn connect_task, but only if
     /// the circuit is closed/half-open. If circuit is open, leave the backend
     /// Disconnected — the cooldown timer will revive it via BackendRecovered.
+    /// A backend that is Draining gets here again when that has ended.
     fn spawn_reconnect_if_circuit_allows(&mut self, backend_id: BackendId) {
         let backend = &mut self.backends[backend_id.0];
+        if matches!(backend.state, BackendState::Draining) {
+            return;
+        }
         if !backend.circuit.can_attempt() {
             tracing::debug!(backend = %backend_id, "circuit open; not reconnecting");
             return;
@@ -1108,47 +1109,6 @@ mod drain_tests {
     }
 
     #[tokio::test]
-    async fn drain_started_transitions_busy_to_draining_and_sets_metric() {
-        let config = test_config();
-        let metrics = Arc::new(Metrics::new().unwrap());
-        let mut dispatcher = Dispatcher::new(config, metrics.clone());
-
-        // Force backend 0 into Busy as if a forward task were running.
-        dispatcher.backends[0].state = BackendState::Busy;
-
-        dispatcher.handle_drain_started(BackendId(0));
-
-        assert_eq!(dispatcher.backends[0].state, BackendState::Draining);
-        let addr = dispatcher.backends[0].addr.to_string();
-        let g = metrics
-            .backend_state
-            .get_metric_with_label_values(&[&addr, "draining"])
-            .unwrap();
-        assert_eq!(g.get(), 1, "draining gauge should be 1");
-        let g_busy = metrics
-            .backend_state
-            .get_metric_with_label_values(&[&addr, "busy"])
-            .unwrap();
-        assert_eq!(g_busy.get(), 0, "busy gauge should be 0 after transition");
-    }
-
-    #[tokio::test]
-    async fn drain_started_is_noop_when_not_busy() {
-        let config = test_config();
-        let metrics = Arc::new(Metrics::new().unwrap());
-        let mut dispatcher = Dispatcher::new(config, metrics);
-
-        // Initial state is Disconnected (set in BackendConn::new).
-        let initial = dispatcher.backends[0].state;
-        assert_eq!(initial, BackendState::Disconnected);
-
-        dispatcher.handle_drain_started(BackendId(0));
-
-        // State unchanged: defensive guard ignored the event.
-        assert_eq!(dispatcher.backends[0].state, BackendState::Disconnected);
-    }
-
-    #[tokio::test]
     async fn begin_shutdown_drains_queue_with_error_frames() {
         let config = test_config();
         let metrics = Arc::new(Metrics::new().unwrap());
@@ -1202,49 +1162,6 @@ mod drain_tests {
 
         // done_tx fired immediately because no in-flight streams.
         assert!(done_rx.try_recv().is_ok());
-    }
-
-    #[tokio::test]
-    async fn stream_completed_after_draining_returns_to_disconnected() {
-        // Smoke test: drain → completion path that the integration-time loop
-        // takes. Synthetic, no real backend; verifies the transition chain
-        // Busy → Draining → Disconnected works through the public handlers.
-        let config = test_config();
-        let metrics = Arc::new(Metrics::new().unwrap());
-        let mut dispatcher = Dispatcher::new(config.clone(), metrics);
-
-        dispatcher.backends[0].state = BackendState::Busy;
-        dispatcher.active_streams = 1;
-        dispatcher.handle_drain_started(BackendId(0));
-        assert_eq!(dispatcher.backends[0].state, BackendState::Draining);
-
-        // Synthesise a Cancelled outcome so we don't penalise the (fake) backend
-        // and don't go through the retry path.
-        use crate::client::router::{BinaryRouter, ClientChannel};
-        use crate::forward::{ForwardOutcome, ForwardResult};
-
-        let router = BinaryRouter::new(1024);
-        let channel = ClientChannel::new(router, dispatcher.metrics.clone());
-        let result = ForwardResult {
-            backend_id: BackendId(0),
-            conn_id: ConnId(1),
-            request_id: RequestId(1),
-            stream_id: StreamId::from("s1"),
-            outcome: ForwardOutcome::Cancelled,
-            channel,
-            text: "hello".into(),
-            speaker_id: 0,
-            retries_remaining: 0,
-            created_at: std::time::Instant::now(),
-            tried_backends: Vec::new(),
-        };
-        dispatcher.handle_stream_completed(result);
-
-        // After completion, state is Disconnected (and reconnect would be
-        // spawned in a real run; in this isolated test the spawned task is
-        // harmless because no one will respond to it).
-        // The invariant we care about: not still Draining.
-        assert_ne!(dispatcher.backends[0].state, BackendState::Draining);
     }
 
     #[tokio::test]
@@ -1388,6 +1305,7 @@ mod drain_tests {
             request_id: RequestId(1),
             stream_id: StreamId::from("s1"),
             outcome: ForwardOutcome::Cancelled,
+            draining: false,
             channel,
             text: "hello".into(),
             speaker_id: 0,
@@ -1494,13 +1412,14 @@ mod identity_tests {
         /// The forward task of stream "s1" reports `outcome`.
         fn complete(&mut self, conn: u64, request: u64, outcome: ForwardOutcome, retries: u32) {
             let channel = self.channel(conn);
-            self.dispatcher.backends[0].state = BackendState::Draining;
+            self.dispatcher.backends[0].state = BackendState::Busy;
             self.dispatcher.handle_stream_completed(ForwardResult {
                 backend_id: BackendId(0),
                 conn_id: ConnId(conn),
                 request_id: RequestId(request),
                 stream_id: StreamId::from("s1"),
                 outcome,
+                draining: false,
                 channel,
                 text: "hi".into(),
                 speaker_id: 0,
@@ -1835,7 +1754,7 @@ mod identity_tests {
     }
 
     #[tokio::test]
-    async fn cancel_during_the_post_failure_drain_is_final() {
+    async fn cancel_just_before_the_end_of_the_attempt_is_final() {
         // Outcome, and whether it counts as a failure of the backend.
         for (outcome, failures) in [
             (ForwardOutcome::BackendCrashed, 1),
@@ -1846,7 +1765,6 @@ mod identity_tests {
         ] {
             let label = format!("{outcome:?}");
             let mut f = Fixture::new();
-            f.dispatcher.handle_drain_started(BackendId(0));
             f.dispatcher.handle_cancel(key(1));
             f.complete(1, 1, outcome, 1);
 
@@ -1920,7 +1838,7 @@ mod identity_tests {
         assert_eq!(f.dispatcher.queue.len(), 1);
         assert_eq!(f.dispatcher.live, HashMap::from([(key(2), RequestId(3))]));
 
-        // The attempt was already draining a failure: still no retry.
+        // Its failure was already on the way: still no retry.
         f.complete(1, 1, ForwardOutcome::BackendCrashed, 1);
         assert_eq!(f.dispatcher.queue.len(), 1);
         f.run_next();
@@ -2022,6 +1940,144 @@ mod warm_slot_tests {
     fn complete(d: &mut Dispatcher, backend: usize, job: SlotJob, outcome: ForwardOutcome) {
         let result = ForwardResult::new(BackendId(backend), job.request, outcome);
         d.handle_stream_completed(result);
+    }
+
+    /// The same, and the connection is still to be drained.
+    fn complete_draining(
+        d: &mut Dispatcher,
+        backend: usize,
+        job: SlotJob,
+        outcome: ForwardOutcome,
+    ) {
+        let mut result = ForwardResult::new(BackendId(backend), job.request, outcome);
+        result.draining = true;
+        d.handle_stream_completed(result);
+    }
+
+    #[tokio::test]
+    async fn backend_is_draining_from_the_result_until_the_end_of_the_drain() {
+        // Outcome, whether the request is retried, and the failed connects in a
+        // row after it.
+        for (outcome, retried, failed_connects) in [
+            (success(), false, 0),
+            (ForwardOutcome::BackendCrashed, true, 0),
+            (ForwardOutcome::MalformedResponse("x".into()), true, 0),
+            (ForwardOutcome::BackendError("x".into()), true, 0),
+            (ForwardOutcome::SlotLost(failed()), true, 1),
+        ] {
+            let label = format!("{outcome:?}");
+            let mut d = dispatcher(1);
+            let mut job_rx = announce(&mut d, 0);
+            d.handle_new_request(request_with_retries(3));
+            complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), outcome);
+            let queued = usize::from(retried);
+            assert_eq!((d.queue.len(), d.live.len()), (queued, queued), "{label}");
+            assert_eq!((d.in_flight.len(), d.active_streams), (0, 0), "{label}");
+
+            // Neither a request nor the end of another connection changes that.
+            d.handle_new_request(request_with_retries(3));
+            d.handle_drain_ended(BackendId(0), 0);
+            assert_eq!(d.queue.len(), queued + 1, "{label}");
+            assert_shown(&d, "closed", "draining");
+            assert_eq!(d.backends[0].epoch, 1, "{label}: reconnected");
+
+            d.handle_drain_ended(BackendId(0), 1);
+            assert_shown(&d, "closed", "connecting");
+            assert_eq!(d.backends[0].epoch, 2, "{label}");
+            assert_eq!(d.backends[0].reconnect_attempt, failed_connects, "{label}");
+        }
+    }
+
+    /// The same event again, in every state of the connection that came after; and
+    /// one for that connection when it is not being drained.
+    #[tokio::test]
+    async fn stale_end_of_a_drain_changes_nothing() {
+        type Setup = fn(&mut Dispatcher);
+        let setups: [(Setup, BackendState); 5] = [
+            (|_| {}, BackendState::Connecting),
+            (|d| std::mem::forget(announce(d, 0)), BackendState::Ready),
+            (
+                |d| d.handle_new_request(request_with_retries(3)),
+                BackendState::Busy,
+            ),
+            (
+                |d| {
+                    let key = d.live.keys().next().unwrap().clone();
+                    d.handle_cancel(key);
+                },
+                BackendState::Draining,
+            ),
+            (
+                |d| {
+                    let _ = d.backends[0].circuit.record_failed_connect(true);
+                    d.backends[0].state = BackendState::Disconnected;
+                },
+                BackendState::Disconnected,
+            ),
+        ];
+        let mut d = dispatcher(1);
+        let mut job_rx = announce(&mut d, 0);
+        d.handle_new_request(request_with_retries(3));
+        complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), success());
+        d.handle_drain_ended(BackendId(0), 1);
+        for (setup, state) in setups {
+            setup(&mut d);
+            let epoch = d.backends[0].epoch;
+            assert_eq!(d.backends[0].state, state);
+            d.handle_drain_ended(BackendId(0), 1);
+            assert_eq!((d.backends[0].state, d.backends[0].epoch), (state, epoch));
+            if state != BackendState::Draining {
+                d.handle_drain_ended(BackendId(0), epoch);
+                assert_eq!((d.backends[0].state, d.backends[0].epoch), (state, epoch));
+            }
+        }
+    }
+
+    /// Whichever ends first.
+    #[tokio::test]
+    async fn backend_is_probed_after_both_the_cooldown_and_the_drain() {
+        for drain_first in [true, false] {
+            let mut d = dispatcher(1);
+            d.backends[0].circuit = CircuitBreaker::new(1);
+            let mut job_rx = announce(&mut d, 0);
+            d.handle_new_request(request_with_retries(0));
+            let crashed = ForwardOutcome::BackendCrashed;
+            complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), crashed);
+            assert_shown(&d, "open", "circuit_open");
+            assert_eq!(d.snapshot().backends[0].state, "draining");
+            if drain_first {
+                d.handle_drain_ended(BackendId(0), 1);
+                assert_shown(&d, "open", "circuit_open");
+                assert_eq!(d.backends[0].state, BackendState::Disconnected);
+            } else {
+                d.handle_backend_recovered(BackendId(0));
+                assert_shown(&d, "half_open", "draining");
+            }
+            assert_eq!(d.backends[0].epoch, 1, "reconnected");
+            if drain_first {
+                d.handle_backend_recovered(BackendId(0));
+            } else {
+                d.handle_drain_ended(BackendId(0), 1);
+            }
+            assert_shown(&d, "half_open", "connecting");
+            assert_eq!(d.backends[0].epoch, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_the_end_of_the_drain() {
+        let mut d = dispatcher(1);
+        let mut job_rx = announce(&mut d, 0);
+        d.handle_new_request(request_with_retries(0));
+        let (done_tx, mut done_rx) = oneshot::channel();
+        d.handle_begin_shutdown(done_tx);
+        // Its final error is no reason to end either.
+        let crashed = ForwardOutcome::BackendCrashed;
+        complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), crashed);
+        assert!(d.live.is_empty());
+        assert!(done_rx.try_recv().is_err(), "a backend is draining");
+        d.handle_drain_ended(BackendId(0), 1);
+        assert!(done_rx.try_recv().is_ok());
     }
 
     #[tokio::test]
@@ -2287,10 +2343,10 @@ mod warm_slot_tests {
         complete(&mut d, 0, job, success());
 
         let mut tried = announce(&mut d, 0);
-        d.handle_drain_started(BackendId(1));
-        d.try_dispatch();
+        complete_draining(&mut d, 1, occupying, success());
         assert!(tried.try_recv().is_err(), "did not wait for the drain");
-        complete(&mut d, 1, occupying, success());
+        let epoch = d.backends[1].epoch;
+        d.handle_drain_ended(BackendId(1), epoch);
         assert!(tried.try_recv().is_err(), "did not wait for the reconnect");
         let job = announce(&mut d, 1).try_recv().expect("not served");
         assert_eq!(job.request.request_id, retry);
@@ -2387,6 +2443,14 @@ mod warm_slot_tests {
             assert_eq!(job.request.request_id, retry, "{label}");
         }
 
+        // It failed, which the retry learns at the end of the drain at the latest.
+        let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
+        d.handle_cancel(occupying.request.key());
+        complete_draining(&mut d, 1, occupying, ForwardOutcome::BackendCrashed);
+        let epoch = d.backends[1].epoch;
+        d.handle_drain_ended(BackendId(1), epoch);
+        assert!(tried.try_recv().is_ok(), "waits for a failed backend");
+
         // It served the request, but cannot be reached any more.
         let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
         complete(&mut d, 1, occupying, success());
@@ -2406,10 +2470,10 @@ mod warm_slot_tests {
                 d.handle_backend_recovered(BackendId(1));
                 assert_eq!(d.backends[1].state, BackendState::Connecting);
             }),
-            // Cannot happen: an open circuit has no connection.
             ("circuit open, draining", FAILED_CONNECTS_TO_OPEN, |d| {
                 d.backends[1].state = BackendState::Draining;
             }),
+            // Cannot happen: an open circuit takes no request.
             ("circuit open, busy", FAILED_CONNECTS_TO_OPEN, |d| {
                 d.backends[1].state = BackendState::Busy;
             }),
@@ -2742,6 +2806,101 @@ mod warm_slot_tests {
             request_succeeds_first_time(&mux).await;
             assert_eq!(mux.backends[0].seen.lock().unwrap().starts, n);
         }
+    }
+
+    /// Longer than a test waits for anything: nothing it waits for may depend on
+    /// the end of the drain time.
+    const LONG_DRAIN: Duration = Duration::from_secs(60);
+
+    /// The first connection stays open after the `done`, until the backend closes
+    /// it or the drain time is over.
+    #[tokio::test]
+    async fn done_is_sent_before_the_drain_and_the_backend_is_used_again_after_it() {
+        for (drain_timeout, closes) in [(LONG_DRAIN, true), (500 * MS, false)] {
+            let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+            let mux = Mux::over_with(vec![backend], |c| c.drain_timeout = drain_timeout).await;
+            mux.all_ready().await;
+            let mut client = TestClient::connect(mux.addr).await;
+            let sent = Instant::now();
+            client.start("s1", "one done until:closed").await;
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+            assert_eq!(s1.words, ["one"]);
+
+            client.start("s2", "two").await;
+            client.expect_text("queued").await;
+            if closes {
+                tokio::time::sleep(50 * MS).await;
+                let health = mux.health().await;
+                assert_eq!(health.backends[0].state, "draining");
+                assert_eq!((health.active_streams, health.queue_depth), (0, 1));
+                let seen = mux.backends[0].seen.lock().unwrap();
+                assert_eq!((seen.accepted.len(), seen.starts), (1, 1));
+                drop(seen);
+                mux.release("closed");
+            }
+            let s2 = client.finish(1).await.remove("s2").unwrap();
+            assert_eq!(s2.terminal["type"], "done", "{:?}", s2.terminal);
+            if !closes {
+                let reconnected = mux.backends[0].seen.lock().unwrap().accepted[1];
+                assert!(reconnected - sent >= drain_timeout, "did not drain");
+            }
+            assert_eq!(totals(&mux).await, (2, 2));
+            assert_no_penalty(&mux).await;
+        }
+    }
+
+    /// Both backends send a `done` without audio, and keep the connection open.
+    #[tokio::test]
+    async fn retry_and_final_error_do_not_wait_for_the_drain() {
+        let mut backends = Vec::new();
+        for _ in 0..2 {
+            backends.push(spawn_scripted_backend(|_| OnAccept::Serve).await);
+        }
+        let mux = Mux::over_with(backends, |c| {
+            c.drain_timeout = LONG_DRAIN;
+            c.max_retries = 1;
+        })
+        .await;
+        mux.all_ready().await;
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("s1", "done until:closed").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "error", "{:?}", s1.terminal);
+        for backend in &mux.backends {
+            let seen = backend.seen.lock().unwrap();
+            assert_eq!((seen.accepted.len(), seen.starts), (1, 1));
+        }
+        for backend in mux.health().await.backends {
+            assert_eq!((&*backend.state, backend.total_requests), ("draining", 1));
+        }
+    }
+
+    /// The client may use one backend at a time.
+    #[tokio::test]
+    async fn given_up_attempt_makes_room_for_the_next_before_the_drain() {
+        let mux = crate::test_support::spawn_mux_with(2, |c| {
+            c.drain_timeout = LONG_DRAIN;
+            c.max_streams_per_conn = 1;
+        })
+        .await;
+        mux.all_ready().await;
+        let mut client = TestClient::connect(mux.addr).await;
+        let given_up = "a until:go done until:closed";
+        client.start("s1", given_up).await;
+        client.expect_text("queued").await;
+        mux.started(given_up).await;
+        client.cancel("s1").await;
+        client.start("s2", "two").await;
+        client.expect_text("queued").await;
+        assert_eq!(mux.health().await.queue_depth, 1);
+
+        mux.release("go");
+        let s2 = client.finish(1).await.remove("s2").unwrap();
+        assert_eq!(s2.terminal["type"], "done", "{:?}", s2.terminal);
+        let backends = mux.health().await.backends;
+        assert!(backends.iter().any(|b| b.state == "draining"));
+        assert_no_penalty(&mux).await;
     }
 
     /// More pings than an idle connection may send in a second, but not faster.
@@ -3277,11 +3436,11 @@ mod warm_slot_tests {
     async fn recovery_nobody_waits_for_changes_nothing() {
         type Setup = fn(&mut Dispatcher);
         let setups: [(&str, Setup); 6] = [
-            // Cannot happen: an open circuit has no connection.
+            // Cannot happen: an open circuit takes no request.
             ("open, not disconnected", |d| {
                 half_open(d);
                 lose(d, failed());
-                d.backends[0].state = BackendState::Draining;
+                d.backends[0].state = BackendState::Busy;
             }),
             ("closed, connecting", |_| {}),
             ("closed, dead slot not reported yet", |d| {

@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::backend::{BackendWs, ConnectionLoss, clip};
 use crate::client::router::ClientChannel;
-use crate::dispatch::{DispatchEvent, PendingRequest};
+use crate::dispatch::PendingRequest;
 use crate::metrics::Metrics;
 use crate::protocol::backend::BackendMessage;
 use crate::protocol::frame::encode_binary_frame;
@@ -46,6 +46,8 @@ pub struct ForwardResult {
     pub request_id: RequestId,
     pub stream_id: StreamId,
     pub outcome: ForwardOutcome,
+    /// The connection is still to be drained. A `DrainEnded` follows.
+    pub draining: bool,
     pub channel: ClientChannel,
     pub text: String,
     pub speaker_id: u32,
@@ -62,6 +64,7 @@ impl ForwardResult {
             request_id: request.request_id,
             stream_id: request.stream_id,
             outcome,
+            draining: false,
             channel: request.channel,
             text: request.text,
             speaker_id: request.speaker_id,
@@ -96,21 +99,20 @@ impl ForwardResult {
 /// `Cancelled` and drops the connection. The dispatcher holds the sender until the
 /// attempt completes. If it drops it before that, or is gone itself, the attempt
 /// ends like that at once.
-/// `drain_timeout` bounds the post-terminal read-to-EOF window.
-/// `dispatch_tx` is used to fire `DispatchEvent::DrainStarted` immediately
-/// before each drain so the dispatcher can flip backend state Busy → Draining.
-#[allow(clippy::too_many_arguments)]
+///
+/// Returns as soon as the end is known. The connection comes back if the caller is
+/// to drain it, after it has reported the result. It does not if there is nothing
+/// to drain: the backend hangs, the attempt was stopped, or it was over before all
+/// of `start` was written.
 pub async fn run_forwarding(
     backend_id: BackendId,
     mut ws: BackendWs,
     request: PendingRequest,
     hang_timeout: Duration,
-    drain_timeout: Duration,
     cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
     metrics: Arc<Metrics>,
-    dispatch_tx: mpsc::Sender<DispatchEvent>,
-) -> ForwardResult {
-    let outcome = do_forward(
+) -> (ForwardResult, Option<BackendWs>) {
+    let (outcome, draining) = do_forward(
         &mut ws,
         &request.stream_id,
         request.request_id,
@@ -118,22 +120,16 @@ pub async fn run_forwarding(
         request.speaker_id,
         &request.channel,
         hang_timeout,
-        drain_timeout,
         cancel_rx,
         &metrics,
-        backend_id,
-        &dispatch_tx,
     )
     .await;
-
-    // ws is dropped here — by this point either drain_close has consumed the
-    // peer's FIN (passive-close path) or the peer never sent FIN (hung, or the
-    // attempt was stopped). Either way, the slot is consumed.
-    drop(ws);
-
-    ForwardResult::new(backend_id, request, outcome)
+    let mut result = ForwardResult::new(backend_id, request, outcome);
+    result.draining = draining;
+    (result, draining.then_some(ws))
 }
 
+/// Returns the outcome, and whether the connection is to be drained.
 #[allow(clippy::too_many_arguments)]
 async fn do_forward(
     ws: &mut BackendWs,
@@ -143,12 +139,9 @@ async fn do_forward(
     speaker_id: u32,
     channel: &ClientChannel,
     hang_timeout: Duration,
-    drain_timeout: Duration,
     cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
     metrics: &Arc<Metrics>,
-    backend_id: BackendId,
-    dispatch_tx: &mpsc::Sender<DispatchEvent>,
-) -> ForwardOutcome {
+) -> (ForwardOutcome, bool) {
     let start_json = serde_json::json!({
         "type": "start",
         "text": text,
@@ -159,17 +152,18 @@ async fn do_forward(
     // However much of it is out: no backend begins an incomplete message.
     let sent = tokio::select! {
         biased;
-        _ = &mut stopped => return ForwardOutcome::Cancelled,
+        _ = &mut stopped => return (ForwardOutcome::Cancelled, false),
         sent = tokio::time::timeout(hang_timeout, ws.send(start)) => sent,
     };
     match sent {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            return ForwardOutcome::SlotLost(ConnectionLoss::Closed(format!("send start: {e}")));
+            let loss = ConnectionLoss::Closed(format!("send start: {e}"));
+            return (ForwardOutcome::SlotLost(loss), false);
         }
         Err(_) => {
             let error = format!("send start: not taken in {hang_timeout:?}");
-            return ForwardOutcome::SlotLost(ConnectionLoss::Failed(error));
+            return (ForwardOutcome::SlotLost(ConnectionLoss::Failed(error)), false);
         }
     }
 
@@ -180,16 +174,16 @@ async fn do_forward(
     // Only audio moves it: a stuck worker's connection may still send Pings.
     let mut hung_at = tokio::time::Instant::now() + hang_timeout;
 
-    loop {
+    let outcome = loop {
         tokio::select! {
             biased;
             cut_off = &mut stopped => {
                 // Both times may be up by now. The first one counts, and the hang
                 // if the attempt was given up right after the last audio.
                 if cut_off.is_some_and(|cut_off| hung_at <= cut_off) {
-                    return ForwardOutcome::BackendHung;
+                    return (ForwardOutcome::BackendHung, false);
                 }
-                return ForwardOutcome::Cancelled;
+                return (ForwardOutcome::Cancelled, false);
             }
             // Before the timer, so that audio that is already here still counts.
             // The condition keeps other frames from putting the timer off.
@@ -197,16 +191,11 @@ async fn do_forward(
                 match read {
                     None => {
                         tracing::warn!(stream = %stream_id, "connection closed without done");
-                        // Peer already closed; drain is a no-op but cheap.
-                        notify_drain_started(dispatch_tx, backend_id).await;
-                        drain_close(ws, drain_timeout).await;
-                        return ForwardOutcome::BackendCrashed;
+                        break ForwardOutcome::BackendCrashed;
                     }
                     Some(Err(e)) => {
                         tracing::warn!(stream = %stream_id, "ws error: {e}");
-                        notify_drain_started(dispatch_tx, backend_id).await;
-                        drain_close(ws, drain_timeout).await;
-                        return ForwardOutcome::BackendCrashed;
+                        break ForwardOutcome::BackendCrashed;
                     }
                     Some(Ok(msg)) => match msg {
                         Message::Binary(data) => {
@@ -214,14 +203,12 @@ async fn do_forward(
                                 continue;
                             }
                             if !queued || data.len() % SAMPLE_BYTES != 0 {
-                                notify_drain_started(dispatch_tx, backend_id).await;
-                                drain_close(ws, drain_timeout).await;
                                 let reason = if queued {
                                     format!("{} bytes are not whole samples", data.len())
                                 } else {
                                     "binary frame before queued".into()
                                 };
-                                return ForwardOutcome::MalformedResponse(reason);
+                                break ForwardOutcome::MalformedResponse(reason);
                             }
                             hung_at = tokio::time::Instant::now() + hang_timeout;
                             first_chunk_time.get_or_insert_with(Instant::now);
@@ -245,39 +232,31 @@ async fn do_forward(
                             match backend_msg {
                                 BackendMessage::Queued => queued = true,
                                 BackendMessage::Done { audio_duration } => {
-                                    notify_drain_started(dispatch_tx, backend_id).await;
-                                    drain_close(ws, drain_timeout).await;
                                     let Some(first_chunk_time) = first_chunk_time else {
                                         let reason = "done without audio".into();
-                                        return ForwardOutcome::MalformedResponse(reason);
+                                        break ForwardOutcome::MalformedResponse(reason);
                                     };
                                     let samples = (audio_bytes / SAMPLE_BYTES) as f64;
-                                    return ForwardOutcome::Success {
+                                    break ForwardOutcome::Success {
                                         ttfc: first_chunk_time.duration_since(request_start),
                                         audio_duration: audio_duration
                                             .unwrap_or(samples / SAMPLE_RATE),
                                     };
                                 }
                                 BackendMessage::Error { message } => {
-                                    notify_drain_started(dispatch_tx, backend_id).await;
-                                    drain_close(ws, drain_timeout).await;
                                     let message = clip(&message).into();
                                     if queued {
-                                        return ForwardOutcome::BackendError(message);
+                                        break ForwardOutcome::BackendError(message);
                                     }
-                                    return ForwardOutcome::SlotLost(ConnectionLoss::Failed(message));
+                                    break ForwardOutcome::SlotLost(ConnectionLoss::Failed(message));
                                 }
                                 BackendMessage::Unknown(raw) => {
-                                    notify_drain_started(dispatch_tx, backend_id).await;
-                                    drain_close(ws, drain_timeout).await;
-                                    return ForwardOutcome::MalformedResponse(raw);
+                                    break ForwardOutcome::MalformedResponse(raw);
                                 }
                             }
                         }
                         Message::Close(_) => {
-                            notify_drain_started(dispatch_tx, backend_id).await;
-                            drain_close(ws, drain_timeout).await;
-                            return ForwardOutcome::BackendCrashed;
+                            break ForwardOutcome::BackendCrashed;
                         }
                         _ => {}
                     },
@@ -285,13 +264,12 @@ async fn do_forward(
             }
             _ = tokio::time::sleep_until(hung_at) => {
                 tracing::warn!(stream = %stream_id, "hung — no audio in {hang_timeout:?}");
-                // No drain — server is sleeping and won't FIN. Skip
-                // notify_drain_started: there is nothing to drain, so
-                // the slot transitions Busy → Disconnected directly.
-                return ForwardOutcome::BackendHung;
+                // No drain — server is sleeping and won't FIN.
+                return (ForwardOutcome::BackendHung, false);
             }
         }
-    }
+    };
+    (outcome, true)
 }
 
 /// Wait until the attempt has to end: `limit` after the dispatcher gave it up,
@@ -322,23 +300,6 @@ pub async fn drain_close(ws: &mut BackendWs, deadline: Duration) {
         while ws.next().await.is_some() {}
     })
     .await;
-}
-
-/// Notify the dispatcher we're entering the post-terminal drain window so it
-/// can flip backend state Busy → Draining. Use `send().await` (not `try_send`)
-/// — back-pressuring the forward task briefly is preferable to letting the
-/// gauge lie. The dispatcher channel is capped at 256; this send is at most
-/// one per terminal outcome.
-///
-/// Call once per terminal path BEFORE `drain_close`. Not embedded there: a
-/// connection without a request is drained as well.
-async fn notify_drain_started(
-    dispatch_tx: &mpsc::Sender<DispatchEvent>,
-    backend_id: BackendId,
-) {
-    let _ = dispatch_tx
-        .send(DispatchEvent::DrainStarted { backend_id })
-        .await;
 }
 
 #[cfg(test)]
@@ -382,24 +343,29 @@ mod tests {
         backend.get_ref().set_zero_linger().unwrap();
     }
 
+    /// Run an attempt and the drain after it.
+    async fn run_and_drain(
+        ws: BackendWs,
+        request: PendingRequest,
+        hang_timeout: Duration,
+        cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
+        metrics: Arc<Metrics>,
+    ) -> ForwardResult {
+        let attempt = run_forwarding(BackendId(0), ws, request, hang_timeout, cancel_rx, metrics);
+        let (result, ws) = attempt.await;
+        if let Some(mut ws) = ws {
+            drain_close(&mut ws, Duration::from_millis(1)).await;
+        }
+        result
+    }
+
     async fn attempt(ws: BackendWs, text: &str) -> ForwardOutcome {
         let mut request = request();
         request.text = text.into();
         let (_cancel_tx, cancel_rx) = watch::channel(None);
-        let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let metrics = Arc::new(Metrics::new().unwrap());
-        let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
-        let id = BackendId(0);
-        let run = run_forwarding(
-            id,
-            ws,
-            request,
-            hang,
-            drain,
-            cancel_rx,
-            metrics,
-            dispatch_tx,
-        );
+        let hang = Duration::from_secs(60);
+        let run = run_and_drain(ws, request, hang, cancel_rx, metrics);
         let result = tokio::time::timeout(WAIT, run).await;
         result.expect("attempt stuck").outcome
     }
@@ -434,20 +400,8 @@ mod tests {
                 metrics: metrics.clone(),
             };
             let attempt = async move {
-                let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
-                let drain = Duration::from_millis(1);
-                let id = BackendId(0);
                 let started = tokio::time::Instant::now();
-                let mut run = pin!(run_forwarding(
-                    id,
-                    ws,
-                    request,
-                    HANG,
-                    drain,
-                    cancel_rx,
-                    metrics,
-                    dispatch_tx,
-                ));
+                let mut run = pin!(run_and_drain(ws, request, HANG, cancel_rx, metrics));
                 let mut result = None;
                 busy_until(async || {
                     result = poll_immediate(&mut run).await;
@@ -1015,18 +969,9 @@ mod tests {
 
         let metrics = Arc::new(Metrics::new().unwrap());
         let (cancel_tx, cancel_rx) = watch::channel(None);
-        let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
-        let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
-        let mut attempt = Box::pin(run_forwarding(
-            BackendId(0),
-            ws,
-            request(),
-            hang,
-            drain,
-            cancel_rx,
-            metrics.clone(),
-            dispatch_tx,
-        ));
+        let hang = Duration::from_secs(60);
+        let attempt = run_and_drain(ws, request(), hang, cancel_rx, metrics.clone());
+        let mut attempt = Box::pin(attempt);
         assert!(poll_immediate(&mut attempt).await.is_none());
         begin(&mut backend, &mut attempt).await;
 
@@ -1052,20 +997,9 @@ mod tests {
         let (ws, mut backend) = connection().await;
         let (request, router) = routed_request();
         let (_cancel_tx, cancel_rx) = watch::channel(discarded.then(tokio::time::Instant::now));
-        let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let metrics = Arc::new(Metrics::new().unwrap());
-        let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
-        let id = BackendId(0);
-        let run = run_forwarding(
-            id,
-            ws,
-            request,
-            hang,
-            drain,
-            cancel_rx,
-            metrics,
-            dispatch_tx,
-        );
+        let hang = Duration::from_secs(60);
+        let run = run_and_drain(ws, request, hang, cancel_rx, metrics);
         let (result, ()) = tokio::join!(tokio::time::timeout(WAIT, run), async {
             backend.next().await.unwrap().unwrap();
             for frame in frames {

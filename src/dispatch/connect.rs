@@ -93,7 +93,8 @@ async fn open(addr: SocketAddr) -> Result<BackendWs, WsError> {
 /// Own one connection to a backend for its whole life: connect, announce the
 /// warm slot, keep the idle connection alive, then run the one request it gets.
 /// Reports exactly one of `ConnectionLost` (it never got a request) and
-/// `StreamCompleted` (it did), unless the dispatcher dropped the slot.
+/// `StreamCompleted` (it did), unless the dispatcher dropped the slot. If the
+/// connection is drained after the request, a `DrainEnded` follows.
 ///
 /// `attempt` controls the backoff delay (0 = immediate, higher = exponential).
 /// `epoch` is echoed in every report about the connection.
@@ -194,20 +195,20 @@ async fn run_slot(
         }
     };
 
-    let result = forward::run_forwarding(
-        backend_id,
-        ws,
-        request,
-        config.hang_timeout,
-        config.drain_timeout,
-        cancel_rx,
-        metrics,
-        dispatch_tx.clone(),
-    )
-    .await;
+    let hang_timeout = config.hang_timeout;
+    let attempt =
+        forward::run_forwarding(backend_id, ws, request, hang_timeout, cancel_rx, metrics);
+    let (result, ws) = attempt.await;
+    // First, so that nobody waits for the drain but the next connect.
     let _ = dispatch_tx
         .send(DispatchEvent::StreamCompleted(result))
         .await;
+    if let Some(mut ws) = ws {
+        forward::drain_close(&mut ws, config.drain_timeout).await;
+        drop(ws);
+        let ended = DispatchEvent::DrainEnded { backend_id, epoch };
+        let _ = dispatch_tx.send(ended).await;
+    }
 }
 
 /// Read a connection that has no request yet until it is lost. Reading is also
@@ -292,7 +293,7 @@ mod tests {
     }
 
     /// Run the slot, with `request` already handed to it if there is one, and
-    /// return its only report.
+    /// return its only report. The end of a drain must follow if that says so.
     async fn report(ws: BackendWs, request: Option<PendingRequest>) -> DispatchEvent {
         let (slot, job_rx) = oneshot::channel::<SlotJob>();
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
@@ -308,9 +309,10 @@ mod tests {
         tokio::time::timeout(WAIT, run).await.expect("slot stuck");
         // A request that comes too late must bounce, not vanish.
         assert!(slot.is_none_or(|slot| slot.is_closed()));
-        let mut report = rx.recv().await.expect("no report");
-        if matches!(report, DispatchEvent::DrainStarted { .. }) {
-            report = rx.recv().await.expect("no report");
+        let report = rx.recv().await.expect("no report");
+        if matches!(&report, DispatchEvent::StreamCompleted(result) if result.draining) {
+            let ended = rx.recv().await.expect("drain did not end");
+            assert!(matches!(ended, DispatchEvent::DrainEnded { epoch: 7, .. }));
         }
         assert!(rx.recv().await.is_none(), "more than one report");
         report

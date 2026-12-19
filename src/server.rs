@@ -265,21 +265,14 @@ mod tests {
         }
     }
 
-    /// The old attempt has read its `done` and only waits for the backend to
-    /// close, so it completes as a success after the cancel.
+    /// The old attempt gets its `done`, and completes as a success, after the
+    /// cancel.
     #[tokio::test]
     async fn id_reused_after_cancel_survives_the_old_completion() {
-        let mut mux = spawn_mux(2).await;
-        let mut config = config(mux.backends.iter().map(|b| b.addr).collect());
-        Arc::get_mut(&mut config).unwrap().drain_timeout = Duration::from_secs(60);
-        let backends = mux.backends;
-        mux = Mux::spawn_with(config).await;
-        mux.backends = backends;
-
+        let mux = spawn_mux(2).await;
         let mut c = TestClient::connect(mux.addr).await;
-        c.start("s1", "old done until:reused").await;
-        mux.wait_for(|h| h.backends.iter().any(|b| b.state == "draining"))
-            .await;
+        c.start("s1", "old until:reused").await;
+        mux.started("old until:reused").await;
         c.cancel("s1").await;
         c.start("s1", "new until:completed new").await;
         mux.started("new until:completed new").await;

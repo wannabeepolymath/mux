@@ -12,14 +12,14 @@ pub enum BackendState {
     Ready,
     /// Forwarding task is using the connection.
     Busy,
-    /// Forwarding task is draining the close handshake (passive-close window).
+    /// Forwarding task is draining the close handshake (passive-close window),
+    /// or discarding the output of an attempt that was given up.
     ///
-    /// Set when the forward task fires `DispatchEvent::DrainStarted` immediately
-    /// before `drain_close` / `active_close`. Cleared (→ `Disconnected`) when
-    /// the matching `StreamCompleted` arrives. The drain itself runs inside the
-    /// spawned forward task — see `forward::drain_close`. The hang path
-    /// (`BackendHung`) and a connection lost before `start` (`SlotLost`) skip
-    /// this state, transitioning Busy → Disconnected directly.
+    /// The first is set by the attempt's `StreamCompleted`, if that says that a
+    /// drain follows. Cleared (→ `Disconnected`) when the matching `DrainEnded`
+    /// arrives. The drain itself runs inside the task that owns the connection —
+    /// see `forward::drain_close`. An attempt without one (hung, stopped, or its
+    /// connection lost before the end of `start`) goes to `Disconnected` directly.
     Draining,
     /// No connection, no in-flight connect. Transient — should immediately
     /// be followed by spawning a connect task (unless circuit is open). After a
