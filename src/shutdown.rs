@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
+use futures_util::future::select_all;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::dispatch::DispatchEvent;
 
@@ -77,6 +79,27 @@ pub async fn run_shutdown(
     // Grace window so client_writer drains the just-pushed error frames.
     tokio::time::sleep(FLUSH_TIME).await;
     Err(format!("the drain was cut short by {cut_short_by}"))
+}
+
+/// Run until the first `signal`, and then the `shutdown`. No task ends before the
+/// signal unless something is wrong: the process is of no use without it then,
+/// and the error says which one it was and why.
+pub async fn supervise<const N: usize>(
+    tasks: [(&'static str, JoinHandle<()>); N],
+    signal: impl Future<Output = ()>,
+    shutdown: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let ends = tasks.map(|(name, task)| Box::pin(async move { (name, task.await) }));
+    tokio::select! {
+        ((name, end), ..) = select_all(ends) => Err(match end {
+            Ok(()) => format!("the {name} ended while the service was running"),
+            Err(e) => format!("the {name} failed: {e}"),
+        }),
+        _ = signal => {
+            tracing::info!("shutdown signal received; starting graceful drain");
+            shutdown.await
+        }
+    }
 }
 
 /// Log how the process ends, as its last line, and return its exit status.
@@ -189,5 +212,33 @@ mod tests {
         let shutdown = run_shutdown(phase_tx, dispatch_tx, DEADLINE, ready(()));
         let end = tokio::time::timeout(WAIT, shutdown).await;
         assert_eq!(exit_status(&end.expect("still waits")), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_that_ends_before_the_shutdown_is_a_failure() {
+        let panics = tokio::spawn(async { panic!("boom") });
+        let returns = tokio::spawn(async {});
+        for (task, reason) in [(panics, "boom"), (returns, "ended")] {
+            let tasks = [("first", tokio::spawn(pending())), ("second", task)];
+            let end = supervise(tasks, pending(), ready(Ok(())));
+            let end = tokio::time::timeout(WAIT, end).await.expect("goes on");
+            assert_eq!(exit_status(&end), 1);
+            let why = end.unwrap_err();
+            assert!(why.contains("second") && why.contains(reason), "{why}");
+        }
+    }
+
+    /// The accept loop ends when the shutdown begins, as it should.
+    #[tokio::test(start_paused = true)]
+    async fn task_that_ends_during_the_shutdown_is_no_failure() {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let accept_loop = tokio::spawn(async { stop_rx.await.unwrap() });
+        let shutdown = async {
+            stop_tx.send(()).unwrap();
+            tokio::time::sleep(DEADLINE).await;
+            Ok(())
+        };
+        let end = supervise([("accept loop", accept_loop)], ready(()), shutdown).await;
+        assert_eq!(end, Ok(()));
     }
 }

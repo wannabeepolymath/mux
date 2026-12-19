@@ -18,9 +18,20 @@ use clap::Parser;
 use config::{CliArgs, Config};
 use dispatch::Dispatcher;
 use metrics::Metrics;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use shutdown::{ShutdownPhase, exit_status, run_shutdown, wait_for_signal};
+use shutdown::{ShutdownPhase, exit_status, run_shutdown, supervise, wait_for_signal};
+
+/// Listen for clients and for `/health` and `/metrics`.
+async fn bind_listeners(config: &Config) -> Result<(TcpListener, TcpListener), String> {
+    let (clients, http) = (config.listen_addr, config.metrics_addr);
+    let failed = |addr, e| format!("failed to bind {addr}: {e}");
+    Ok((
+        server::bind(clients).map_err(|e| failed(clients, e))?,
+        (TcpListener::bind(http).await).map_err(|e| failed(http, e))?,
+    ))
+}
 
 #[tokio::main]
 async fn main() {
@@ -70,10 +81,10 @@ async fn main() {
         }
     };
 
-    let listener = match server::bind(config.listen_addr) {
-        Ok(l) => l,
+    let (listener, http_listener) = match bind_listeners(&config).await {
+        Ok(listeners) => listeners,
         Err(e) => {
-            tracing::error!("failed to bind {}: {e}", config.listen_addr);
+            tracing::error!("{e}");
             std::process::exit(1);
         }
     };
@@ -86,7 +97,7 @@ async fn main() {
     let dispatcher_handle = tokio::spawn(dispatcher.run());
 
     let health_handle = tokio::spawn(health::run_http_server(
-        config.metrics_addr,
+        http_listener,
         dispatch_tx.clone(),
         metrics.clone(),
         phase_rx.clone(),
@@ -100,27 +111,45 @@ async fn main() {
         phase_rx.clone(),
     ));
 
-    wait_for_signal().await;
-    tracing::info!("shutdown signal received; starting graceful drain");
-
-    let end = run_shutdown(
+    let tasks = [
+        ("dispatcher", dispatcher_handle),
+        ("accept loop", server_handle),
+        ("HTTP server", health_handle),
+    ];
+    let shutdown = run_shutdown(
         phase_tx,
         dispatch_tx,
         config.shutdown_timeout,
-        // This one waits for the second signal.
+        // Awaited only after the first signal, so this waits for the second.
         wait_for_signal(),
-    )
-    .await;
-
-    // The Dispatcher holds a sender to itself, so its loop does not end when ours
-    // are dropped. There is no useful work left that any of the tasks can do.
-    dispatcher_handle.abort();
-    server_handle.abort();
-    health_handle.abort();
+    );
+    let end = supervise(tasks, wait_for_signal(), shutdown).await;
 
     let status = exit_status(&end);
     if status != 0 {
         // Returning would wait for tasks, and one that hangs may be the reason.
         std::process::exit(status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn port_that_is_taken_is_a_startup_error() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken = (taken.local_addr().unwrap(), taken);
+        let free = test_support::config(Vec::new());
+        assert!(bind_listeners(&free).await.is_ok());
+
+        let mut no_http = Config::clone(&free);
+        no_http.metrics_addr = taken.0;
+        let mut no_clients = Config::clone(&free);
+        no_clients.listen_addr = taken.0;
+        for config in [no_http, no_clients] {
+            let error = bind_listeners(&config).await.unwrap_err();
+            assert!(error.contains(&taken.0.to_string()), "{error}");
+        }
     }
 }

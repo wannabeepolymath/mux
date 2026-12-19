@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,7 +48,7 @@ struct AppState {
 
 /// Run the HTTP server for /health and /metrics.
 pub async fn run_http_server(
-    addr: SocketAddr,
+    listener: TcpListener,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     metrics: Arc<Metrics>,
     phase_rx: watch::Receiver<ShutdownPhase>,
@@ -65,14 +64,9 @@ pub async fn run_http_server(
         .route("/metrics", get(metrics_handler))
         .with_state(state);
 
-    let listener = match TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("failed to bind metrics endpoint at {addr}: {e}");
-            return;
-        }
-    };
-    tracing::info!("HTTP server listening on {addr} (/health, /metrics)");
+    if let Ok(addr) = listener.local_addr() {
+        tracing::info!("HTTP server listening on {addr} (/health, /metrics)");
+    }
 
     if let Err(e) = axum::serve(listener, app).await {
         tracing::error!("axum server error: {e}");
