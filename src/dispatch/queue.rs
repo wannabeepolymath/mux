@@ -7,8 +7,8 @@ use tokio::time::Instant;
 /// how long each one has been in it.
 #[derive(Debug)]
 pub struct BoundedQueue<T> {
-    /// Each item with the time it entered. Retries enter at the front, so
-    /// these are not in order.
+    /// Each item with the time it entered. One that comes back gets a new
+    /// time but its old place, so the times are not in order.
     inner: VecDeque<(Instant, T)>,
     max_depth: usize,
 }
@@ -38,11 +38,14 @@ impl<T> BoundedQueue<T> {
         Ok(())
     }
 
-    /// Add an already admitted request to the front (for priority retries).
-    /// May exceed `max_depth`: each one gave up a backend to get here, so the
-    /// excess is at most the number of backends.
-    pub fn push_front(&mut self, item: T) {
-        self.inner.push_front((Instant::now(), item));
+    /// Put an already admitted request back, ahead of the first item that is
+    /// `later` than it, or at the back if none is. May exceed `max_depth`: each
+    /// one gave up a backend to get here, so the excess is at most the number of
+    /// backends.
+    pub fn put_back(&mut self, item: T, mut later: impl FnMut(&T) -> bool) {
+        let pos = self.inner.iter().position(|(_, other)| later(other));
+        let pos = pos.unwrap_or(self.inner.len());
+        self.inner.insert(pos, (Instant::now(), item));
     }
 
     /// Peek at an item by index without removing.
@@ -100,14 +103,20 @@ mod tests {
     }
 
     #[test]
-    fn push_front_for_retry() {
-        let mut q = BoundedQueue::new(2);
-        q.push_back(2).unwrap();
-        q.push_back(3).unwrap();
-        q.push_front(1);
-        assert_eq!(q.len(), 3, "a retry is admitted past the limit");
-        assert_eq!(q.peek_at(0).copied(), Some(1));
-        assert_eq!(q.push_back(4), Err(4));
+    fn put_back_goes_ahead_of_all_later_items() {
+        for (queued, item, expected) in [
+            (vec![], 2, vec![2]),
+            (vec![2, 3], 1, vec![1, 2, 3]),
+            (vec![1, 3], 2, vec![1, 2, 3]),
+            (vec![1, 2], 3, vec![1, 2, 3]),
+        ] {
+            let mut q = BoundedQueue::new(queued.len());
+            queued.into_iter().for_each(|n| q.push_back(n).unwrap());
+            q.put_back(item, |other| *other > item);
+            assert_eq!(q.push_back(4), Err(4), "only a retry may exceed the limit");
+            let items: Vec<_> = std::iter::from_fn(|| q.remove_at(0)).collect();
+            assert_eq!(items, expected);
+        }
     }
 
     #[test]

@@ -563,10 +563,15 @@ impl Dispatcher {
         }
     }
 
-    /// Put a request back at the head of the queue for another attempt.
+    /// Put a request back in the queue for another attempt, ahead of all that
+    /// arrived after it. Not at the head: newer retries would keep overtaking one
+    /// that waits for a backend it has not tried.
     fn requeue(&mut self, retry: PendingRequest) {
-        self.live.insert(retry.key(), retry.request_id);
-        self.queue.push_front(retry);
+        let id = retry.request_id;
+        self.live.insert(retry.key(), id);
+        // Ids are given out in the order of arrival.
+        self.queue
+            .put_back(retry, |other| other.request_id.0 > id.0);
         self.metrics.queue_depth.set(self.queue.len() as i64);
     }
 
@@ -2287,6 +2292,79 @@ mod warm_slot_tests {
         let job = announce(&mut d, 1).try_recv().expect("not served");
         assert_eq!(job.request.request_id, retry);
         assert_eq!(d.queue.len(), 0);
+    }
+
+    /// A new request that backend 0 takes, and fails.
+    fn fail_on_backend_0(d: &mut Dispatcher) -> RequestId {
+        let request = request_with_retries(2);
+        let id = request.request_id;
+        let mut job_rx = announce(d, 0);
+        d.handle_new_request(request);
+        let job = job_rx.try_recv().unwrap();
+        assert_eq!(job.request.request_id, id);
+        complete(d, 0, job, ForwardOutcome::BackendCrashed);
+        id
+    }
+
+    /// Two retries wait for backend 1, and two requests that came after them. The
+    /// newer retry failed last, shortly before that backend is free.
+    #[tokio::test]
+    async fn waiting_requests_are_served_in_the_order_of_their_arrival() {
+        let mut d = dispatcher(2);
+        let mut job_rx = announce(&mut d, 1);
+        d.handle_new_request(request_with_retries(2));
+        let long = job_rx.try_recv().unwrap();
+        let older = fail_on_backend_0(&mut d);
+        let newer = fail_on_backend_0(&mut d);
+        let last = [request_with_retries(2), request_with_retries(2)];
+        let expected = [older, newer, last[0].request_id, last[1].request_id];
+        last.into_iter().for_each(|r| d.handle_new_request(r));
+
+        complete(&mut d, 1, long, success());
+        let served = expected.map(|_| {
+            let job = announce(&mut d, 1).try_recv().unwrap();
+            let id = job.request.request_id;
+            complete(&mut d, 1, job, success());
+            id
+        });
+        assert_eq!(served, expected);
+    }
+
+    /// Uncharged or charged, and whichever of the two comes back first.
+    #[tokio::test]
+    async fn returned_requests_go_between_those_before_and_after_them() {
+        for older_first in [true, false] {
+            let mut d = dispatcher(3);
+            // Skipped, so it is still queued when the others come back.
+            let blocked = request_with_retries(3);
+            occupy_all_it_may(&mut d, &blocked);
+            let mut expected = vec![blocked.request_id];
+            d.handle_new_request(blocked);
+            let mut returns = Vec::new();
+            let outcomes = [
+                ForwardOutcome::SlotLost(closed()),
+                ForwardOutcome::BackendCrashed,
+            ];
+            for (backend, outcome) in outcomes.into_iter().enumerate() {
+                let mut job_rx = announce(&mut d, backend);
+                d.handle_new_request(request_with_retries(3));
+                let job = job_rx.try_recv().unwrap();
+                expected.push(job.request.request_id);
+                returns.push((backend, job, outcome));
+            }
+            let last = request_with_retries(3);
+            expected.push(last.request_id);
+            d.handle_new_request(last);
+
+            if !older_first {
+                returns.reverse();
+            }
+            for (backend, job, outcome) in returns {
+                complete(&mut d, backend, job, outcome);
+            }
+            let queued = (0..d.queue.len()).map(|i| d.queue.peek_at(i).unwrap().request_id);
+            assert_eq!(queued.collect::<Vec<_>>(), expected, "{older_first}");
+        }
     }
 
     #[tokio::test]
