@@ -125,13 +125,14 @@ pub async fn run_server(
                     let _slot = slot;
                     let handshake = accept_async_with_config(tcp_stream, Some(websocket_config()));
                     match timeout_at(handshake_end, handshake).await {
-                        Ok(Ok(ws)) => {
+                        // It polls the handshake first, even when the time is over.
+                        Ok(Ok(ws)) if Instant::now() < handshake_end => {
                             client::handle_client(ws, dispatch_tx, config, metrics, addr).await;
                         }
                         Ok(Err(e)) => {
                             tracing::debug!(client = %addr, "ws handshake failed: {e}");
                         }
-                        Err(_) => {
+                        _ => {
                             tracing::debug!(client = %addr, "no ws handshake in {HANDSHAKE_TIMEOUT:?}");
                         }
                     }
@@ -1001,17 +1002,25 @@ mod tests {
         assert!(is_closed(&tcp));
     }
 
-    /// The whole limit goes by before the task for the handshake first runs.
-    #[tokio::test(start_paused = true)]
-    async fn handshake_limit_runs_from_the_accept() {
-        hold_clock();
+    /// Accept a client that has sent these bytes, and let time go by before the
+    /// task for its handshake first runs. Returns its end, and how many clients
+    /// are connected then.
+    async fn first_run_after(delay: Duration, sent: &[u8]) -> (TcpStream, i64) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(sent).await.unwrap();
+        settle().await;
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
-        let server = run_server(listener, dispatch_tx, config(Vec::new()), metrics, phase_rx);
+        let server = run_server(
+            listener,
+            dispatch_tx,
+            config(Vec::new()),
+            metrics.clone(),
+            phase_rx,
+        );
         tokio::pin!(server);
         let runtime = tokio::runtime::Handle::current().metrics();
         let before = runtime.num_alive_tasks();
@@ -1019,9 +1028,30 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(futures_util::poll!(&mut server).is_pending());
         }
-        tokio::time::advance(HANDSHAKE_TIMEOUT).await;
+        tokio::time::advance(delay).await;
         settle().await;
+        (tcp, metrics.active_connections.get())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_limit_runs_from_the_accept() {
+        hold_clock();
+        let (tcp, _) = first_run_after(HANDSHAKE_TIMEOUT, b"").await;
         assert!(is_closed(&tcp));
+    }
+
+    /// It could be completed at once, but the time for it may be over.
+    #[tokio::test(start_paused = true)]
+    async fn handshake_that_waits_in_the_socket_is_held_to_the_limit() {
+        hold_clock();
+        let request = "GET /v1/ws/speech HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let second = Duration::from_secs(1);
+        for (delay, connected) in [(HANDSHAKE_TIMEOUT - second, 1), (HANDSHAKE_TIMEOUT, 0)] {
+            let (_tcp, clients) = first_run_after(delay, request.as_bytes()).await;
+            assert_eq!(clients, connected, "after {delay:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
