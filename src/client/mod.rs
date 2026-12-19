@@ -32,6 +32,10 @@ use router::{BinaryRouter, ClientChannel, WriteWork};
 /// speed of playback.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long reading from a client may be paused because it does not take its
+/// replies. A `cancel` or `close` that it sent stays unread meanwhile.
+const PAUSE_LIMIT: Duration = Duration::from_secs(30);
+
 /// How often a client is pinged. Its Pong shows that it is still there.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -67,7 +71,9 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
     loop {
         let read = async {
-            router.room().await;
+            if timeout(PAUSE_LIMIT, router.room()).await.is_err() {
+                return Err(format!("replies not taken in {PAUSE_LIMIT:?}"));
+            }
             let mut alive = tokio::time::Instant::now();
             loop {
                 match timeout_at(alive + IDLE_TIMEOUT, ws_stream.next()).await {
@@ -82,6 +88,9 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Ok(msg_result) => msg_result,
                 Err(reason) => {
                     tracing::debug!(client = %client_addr, "client given up: {reason}");
+                    // It may be in the middle of a write, for `WRITE_TIMEOUT`.
+                    writer_handle.abort();
+                    router.abandon();
                     break;
                 }
             },
@@ -518,6 +527,58 @@ mod tests {
         }
         conn.start(&mut flood.await.unwrap()).await;
         conn.assert_open();
+    }
+
+    /// Queue replies that the client has not read, and let the multiplexer
+    /// notice that there are too many to read on.
+    async fn pause_reading(client: &mut Client, req: &PendingRequest, replies: usize) {
+        for n in 0..replies {
+            let reply = format!("{n} {}", "x".repeat(10_000));
+            req.channel.push_text(reply);
+        }
+        // The one message that it was already waiting for.
+        client.send(Message::Pong(Bytes::new())).await.unwrap();
+        settle().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_sent_while_reading_is_paused_is_acted_on_after_the_backlog() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        pause_reading(&mut client, &req, 100).await;
+        let cancel = r#"{"type":"cancel","stream_id":"s1"}"#;
+        client.send(Message::text(cancel)).await.unwrap();
+        pass(PAUSE_LIMIT.as_secs() - 1).await;
+        conn.assert_open();
+
+        let mut replies = 0;
+        while replies < 100 {
+            let msg = timeout(WAIT, client.next()).await.unwrap();
+            if let Message::Text(reply) = msg.unwrap().unwrap()
+                && reply != "ack"
+            {
+                assert!(reply.starts_with(&format!("{replies} ")), "{reply:.9}");
+                replies += 1;
+            }
+        }
+        settle().await;
+        let event = conn.dispatch_rx.try_recv();
+        assert!(matches!(event, Ok(DispatchEvent::CancelStream { .. })));
+        conn.assert_open();
+    }
+
+    /// It takes a frame each second, so no write ever takes long.
+    #[tokio::test(start_paused = true)]
+    async fn client_that_keeps_reading_paused_is_given_up() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        pause_reading(&mut client, &req, 200).await;
+        for _ in 1..PAUSE_LIMIT.as_secs() {
+            pass(1).await;
+            timeout(WAIT, client.next()).await.unwrap();
+        }
+        conn.assert_open();
+        assert!(conn.given_up().await <= Duration::from_secs(2));
     }
 
     /// Reading is what makes the client answer a Ping.
