@@ -268,7 +268,7 @@ async fn do_forward(
                                 BackendMessage::Unknown(raw) => {
                                     notify_drain_started(dispatch_tx, backend_id).await;
                                     drain_close(ws, drain_timeout).await;
-                                    return ForwardOutcome::MalformedResponse(clip(&raw).into());
+                                    return ForwardOutcome::MalformedResponse(raw);
                                 }
                             }
                         }

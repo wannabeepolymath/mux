@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::backend::clip;
+
 /// Parsed text-frame messages received from a backend worker.
 ///
 /// Binary frames (audio data) are forwarded directly without going through
@@ -14,6 +16,7 @@ pub enum BackendMessage {
     Error {
         message: String,
     },
+    /// Anything else: the start of the text, see `clip`.
     Unknown(String),
 }
 
@@ -38,7 +41,7 @@ impl BackendMessage {
     pub fn from_text(text: &str) -> Self {
         let raw: RawBackendText = match serde_json::from_str(text) {
             Ok(r) => r,
-            Err(_) => return Self::Unknown(text.to_owned()),
+            Err(_) => return Self::Unknown(clip(text).to_owned()),
         };
 
         match raw.msg_type.as_str() {
@@ -54,9 +57,9 @@ impl BackendMessage {
                 Ok(RawError { message }) => Self::Error {
                     message: message.unwrap_or_else(|| "unknown backend error".into()),
                 },
-                Err(_) => Self::Unknown(text.to_owned()),
+                Err(_) => Self::Unknown(clip(text).to_owned()),
             },
-            _ => Self::Unknown(text.to_owned()),
+            _ => Self::Unknown(clip(text).to_owned()),
         }
     }
 }
@@ -64,6 +67,7 @@ impl BackendMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::connection::MAX_DETAIL_BYTES;
 
     #[test]
     fn parse_queued() {
@@ -102,5 +106,21 @@ mod tests {
     fn parse_unknown_type() {
         let msg = BackendMessage::from_text(r#"{"type":"unexpected_galaxy","data":42}"#);
         assert!(matches!(msg, BackendMessage::Unknown(_)));
+    }
+
+    #[test]
+    fn unknown_text_is_kept_only_up_to_the_limit() {
+        // An odd offset, so that the limit falls inside a character.
+        let huge = format!("x{}", "é".repeat(1 << 20));
+        let unexpected = format!(r#"{{"type":"{huge}"}}"#);
+        let bad_error = format!(r#"{{"type":"error","message":["{huge}"]}}"#);
+        for text in [&huge, &unexpected, &bad_error, "{invalid json [[[]"] {
+            let BackendMessage::Unknown(kept) = BackendMessage::from_text(text) else {
+                panic!("understood");
+            };
+            assert!(text.starts_with(&kept));
+            let longest = text.len().min(MAX_DETAIL_BYTES);
+            assert!(kept.len() <= longest && kept.len() + 1 >= longest);
+        }
     }
 }
