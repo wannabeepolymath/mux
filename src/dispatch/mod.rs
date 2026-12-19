@@ -2,9 +2,11 @@ pub mod connect;
 pub mod queue;
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::backend::circuit::CircuitState;
@@ -58,6 +60,9 @@ pub enum DispatchEvent {
         loss: ConnectionLoss,
         draining: bool,
     },
+    /// The connect task panicked. No other report of it follows, and the
+    /// connection is gone, with the request if there was one on it.
+    ConnectTaskPanicked { backend_id: BackendId, epoch: u64 },
     /// Begin graceful shutdown: drain queue with error frames, set
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
     /// no backend is in Busy/Draining.
@@ -241,6 +246,9 @@ impl Dispatcher {
                     draining,
                 } => {
                     self.handle_connection_lost(backend_id, epoch, loss, draining);
+                }
+                DispatchEvent::ConnectTaskPanicked { backend_id, epoch } => {
+                    self.handle_connect_task_panicked(backend_id, epoch);
                 }
                 DispatchEvent::BeginShutdown { done_tx } => {
                     self.handle_begin_shutdown(done_tx);
@@ -509,7 +517,7 @@ impl Dispatcher {
         } else {
             let retries = self.config.max_retries;
             let message = format!("backend unavailable after {retries} retries");
-            self.fail_request(request, message);
+            self.fail_request(request.key(), &request.channel, message);
         }
 
         if circuit_just_opened {
@@ -519,19 +527,17 @@ impl Dispatcher {
 
     /// End an accepted request that is neither queued nor in flight any more
     /// with an error.
-    fn fail_request(&mut self, request: PendingRequest, message: String) {
-        self.live.remove(&request.key());
+    fn fail_request(&mut self, key: StreamKey, channel: &ClientChannel, message: String) {
+        self.live.remove(&key);
         self.metrics
             .requests_total
             .with_label_values(&["error"])
             .inc();
         let err = ServerMessage::Error {
-            stream_id: request.stream_id.0.clone(),
+            stream_id: key.1.0.clone(),
             message,
         };
-        request
-            .channel
-            .push_terminal(&request.stream_id, err.to_json());
+        channel.push_terminal(&key.1, err.to_json());
     }
 
     /// End the requests that were not dispatched within the queue timeout.
@@ -541,7 +547,7 @@ impl Dispatcher {
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::warn!(stream = %request.stream_id, ?limit, "queued for too long");
             let message = format!("not dispatched within {limit:?}");
-            self.fail_request(request, message);
+            self.fail_request(request.key(), &request.channel, message);
         }
     }
 
@@ -627,6 +633,33 @@ impl Dispatcher {
         backend.conn = None;
         self.replace_connection(backend_id, loss);
         // For a retry that was waiting for this backend.
+        self.try_dispatch();
+    }
+
+    /// A failed connect, whatever the task was doing. The request it ran, if
+    /// any, went with it, so there is nothing left to retry.
+    fn handle_connect_task_panicked(&mut self, backend_id: BackendId, epoch: u64) {
+        let backend = &mut self.backends[backend_id.0];
+        if epoch != backend.epoch {
+            tracing::debug!(backend = %backend_id, "stale ConnectTaskPanicked; ignoring");
+            return;
+        }
+        let was_busy = matches!(backend.state, BackendState::Busy);
+        backend.state = BackendState::Disconnected;
+        backend.conn = None;
+
+        let on_it = |_: &RequestId, attempt: &mut InFlight| attempt.backend_id == backend_id;
+        let discarded = self.discarding.extract_if(on_it).count() > 0;
+        if was_busy || discarded {
+            self.active_streams = self.active_streams.saturating_sub(1);
+            self.metrics.active_streams.set(self.active_streams as i64);
+        }
+        let lost = self.in_flight.extract_if(on_it).next();
+        if let Some((_, InFlight { key, channel, .. })) = lost {
+            let message = "internal error: the request was lost and cannot be retried";
+            self.fail_request(key, &channel, message.into());
+        }
+        self.handle_connection_failed(backend_id, "connect task panicked".into());
         self.try_dispatch();
     }
 
@@ -991,15 +1024,24 @@ impl Dispatcher {
         let backend = &mut self.backends[backend_id.0];
         backend.epoch += 1;
         backend.ready_since = None;
-        tokio::spawn(crate::dispatch::connect::connect_task(
+        let epoch = backend.epoch;
+        let dispatch_tx = self.dispatch_tx.clone();
+        let task = connect::connect_task(
             backend.addr,
             backend_id,
-            backend.epoch,
+            epoch,
             backend.reconnect_attempt,
             self.config.clone(),
             self.metrics.clone(),
-            self.dispatch_tx.clone(),
-        ));
+            dispatch_tx.clone(),
+        );
+        tokio::spawn(async move {
+            // Nothing the task leaves behind is used again but the channels.
+            if AssertUnwindSafe(task).catch_unwind().await.is_err() {
+                let panicked = DispatchEvent::ConnectTaskPanicked { backend_id, epoch };
+                let _ = dispatch_tx.send(panicked).await;
+            }
+        });
     }
 
     /// Transition backend to Connecting and spawn connect_task, but only if
@@ -1969,7 +2011,7 @@ mod warm_slot_tests {
     use crate::backend::circuit::CircuitBreaker;
     use crate::test_support::{
         FakeBackend, Mux, OnAccept, Seen, TestClient, WAIT, hold_clock, settle,
-        spawn_lingering_backend, spawn_scripted_backend,
+        spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
     };
     use std::net::SocketAddr;
     use std::sync::Mutex;
@@ -3042,6 +3084,103 @@ mod warm_slot_tests {
         request_succeeds_first_time(&mux).await;
     }
 
+    /// Whatever the task was doing. A request is lost with it only if it ran.
+    #[tokio::test]
+    async fn panicked_task_is_a_failed_connect_and_a_stale_report_of_it_is_nothing() {
+        type Setup = fn(&mut Dispatcher, PendingRequest) -> Option<oneshot::Receiver<SlotJob>>;
+        let setups: [(&str, Setup, usize, usize); 7] = [
+            // The errors its client is sent, and the requests left in the queue.
+            ("connecting", |_, _| None, 0, 0),
+            ("idle", |d, _| Some(announce(d, 0)), 0, 0),
+            (
+                "gone at the hand-off",
+                |d, request| {
+                    drop(announce(d, 0));
+                    d.handle_new_request(request);
+                    None
+                },
+                0,
+                1,
+            ),
+            (
+                "busy",
+                |d, request| {
+                    let job_rx = announce(d, 0);
+                    d.handle_new_request(request);
+                    Some(job_rx)
+                },
+                1,
+                0,
+            ),
+            (
+                "discarding",
+                |d, request| {
+                    let (key, job_rx) = (request.key(), announce(d, 0));
+                    d.handle_new_request(request);
+                    d.handle_cancel(key);
+                    Some(job_rx)
+                },
+                0,
+                0,
+            ),
+            (
+                "draining after an idle loss",
+                |d, _| {
+                    let job_rx = announce(d, 0);
+                    d.handle_connection_lost(BackendId(0), 1, closed(), true);
+                    Some(job_rx)
+                },
+                0,
+                0,
+            ),
+            (
+                "draining after a retried request",
+                |d, request| {
+                    let mut job_rx = announce(d, 0);
+                    d.handle_new_request(request);
+                    let job = job_rx.try_recv().unwrap();
+                    complete_draining(d, 0, job, ForwardOutcome::SlotLost(closed()));
+                    None
+                },
+                0,
+                1,
+            ),
+        ];
+        for (label, setup, errors, queued) in setups {
+            let mut d = dispatcher(1);
+            let (mut request, client) = crate::test_support::routed_request();
+            request.retries_remaining = 3;
+            let _job_rx = setup(&mut d, request);
+            let now = |d: &Dispatcher| {
+                let b = &d.backends[0];
+                b.assert_invariants();
+                let requests = (d.queue.len(), d.live.len(), d.active_streams);
+                (b.state, b.epoch, b.reconnect_attempt, requests)
+            };
+            let before = now(&d);
+            d.handle_connect_task_panicked(BackendId(0), 0);
+            assert_eq!(now(&d), before, "{label}: stale");
+
+            d.handle_connect_task_panicked(BackendId(0), 1);
+            let after = (BackendState::Connecting, 2, 1, (queued, queued, 0));
+            assert_eq!(now(&d), after, "{label}");
+            assert!(d.in_flight.is_empty() && d.discarding.is_empty(), "{label}");
+            assert_eq!(d.backends[0].circuit.consecutive_failures(), 0, "{label}");
+            assert_eq!(waiting_errors(&client).len(), errors, "{label}");
+            let counted = d.metrics.requests_total.with_label_values(&["error"]);
+            assert_eq!(counted.get(), errors as u64, "{label}");
+
+            // The same report again, and then as many as open the circuit.
+            d.handle_connect_task_panicked(BackendId(0), 1);
+            assert_eq!(now(&d), after, "{label}: again");
+            for epoch in 2..=u64::from(FAILED_CONNECTS_TO_OPEN) {
+                assert_eq!(d.backends[0].circuit.state(), CircuitState::Closed);
+                d.handle_connect_task_panicked(BackendId(0), epoch);
+            }
+            assert_shown(&d, "open", "circuit_open");
+        }
+    }
+
     /// Only the moment of the reconnect depends on the drain.
     #[tokio::test]
     async fn idle_loss_is_judged_at_once_and_the_backend_reconnects_after_the_drain() {
@@ -3128,6 +3267,35 @@ mod warm_slot_tests {
         }
         advance(20 * MS).await;
         wait_for_state(&mux, "ready").await;
+        assert_eq!(mux.health().await.backends[0].circuit, "closed");
+        assert_no_penalty(&mux).await;
+    }
+
+    /// The longest hang timeout overflows the clock once the `start` is sent, so
+    /// the task panics with the request.
+    #[tokio::test]
+    async fn panic_during_a_request_ends_that_with_one_error_and_the_backend_reconnects() {
+        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let mux = Mux::over_with(vec![backend], |c| {
+            c.hang_timeout = Duration::MAX;
+            c.max_streams_per_conn = 1;
+        })
+        .await;
+        let mut client = TestClient::connect(mux.addr).await;
+        // The second one needs the id, the only stream and the backend again.
+        for n in 1..=2 {
+            client.start("s1", "one two").await;
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], "error", "{:?}", s1.terminal);
+            let message = s1.terminal["message"].as_str().unwrap();
+            assert!(message.contains("cannot be retried"), "{message}");
+            client.sync().await;
+            let health = mux.health().await;
+            assert_eq!((health.active_streams, health.queue_depth), (0, 0));
+            let errors = mux.metrics.requests_total.with_label_values(&["error"]);
+            assert_eq!(errors.get(), n);
+        }
+        assert_backs_off(&mux.backends[0]).await;
         assert_eq!(mux.health().await.backends[0].circuit, "closed");
         assert_no_penalty(&mux).await;
     }
