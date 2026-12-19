@@ -30,8 +30,8 @@ pub enum DispatchEvent {
     /// server is asleep and won't FIN), a stopped attempt, and a connection lost
     /// before the end of `start`.
     StreamCompleted(ForwardResult),
-    /// The drain that a `StreamCompleted` announced is over, and the connection
-    /// closed: the backend can reconnect.
+    /// The drain that a `StreamCompleted` or `ConnectionLost` announced is over,
+    /// and the connection closed: the backend can reconnect.
     DrainEnded { backend_id: BackendId, epoch: u64 },
     /// A backend's circuit cooldown is over: time to probe it with a connect.
     BackendRecovered(BackendId),
@@ -50,11 +50,13 @@ pub enum DispatchEvent {
         epoch: u64,
         slot: WarmSlot,
     },
-    /// Connect task failed, or its warm connection was lost while idle.
+    /// Connect task failed, or its warm connection was lost while idle. That one
+    /// is still to be drained, and the backend is Draining until the `DrainEnded`.
     ConnectionLost {
         backend_id: BackendId,
         epoch: u64,
         loss: ConnectionLoss,
+        draining: bool,
     },
     /// Begin graceful shutdown: drain queue with error frames, set
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
@@ -236,8 +238,9 @@ impl Dispatcher {
                     backend_id,
                     epoch,
                     loss,
+                    draining,
                 } => {
-                    self.handle_connection_lost(backend_id, epoch, loss);
+                    self.handle_connection_lost(backend_id, epoch, loss, draining);
                 }
                 DispatchEvent::BeginShutdown { done_tx } => {
                     self.handle_begin_shutdown(done_tx);
@@ -601,7 +604,13 @@ impl Dispatcher {
         self.try_dispatch();
     }
 
-    fn handle_connection_lost(&mut self, backend_id: BackendId, epoch: u64, loss: ConnectionLoss) {
+    fn handle_connection_lost(
+        &mut self,
+        backend_id: BackendId,
+        epoch: u64,
+        loss: ConnectionLoss,
+        draining: bool,
+    ) {
         let backend = &self.backends[backend_id.0];
         // Once a request is on the connection, only its StreamCompleted counts.
         let taken = matches!(backend.state, BackendState::Busy | BackendState::Draining);
@@ -610,7 +619,11 @@ impl Dispatcher {
             return;
         }
         let backend = &mut self.backends[backend_id.0];
-        backend.state = BackendState::Disconnected;
+        // As in `handle_stream_completed`.
+        backend.state = match draining {
+            true => BackendState::Draining,
+            false => BackendState::Disconnected,
+        };
         backend.conn = None;
         self.replace_connection(backend_id, loss);
         // For a retry that was waiting for this backend.
@@ -682,8 +695,8 @@ impl Dispatcher {
         self.spawn_reconnect_if_circuit_allows(backend_id);
     }
 
-    /// The backend has closed the connection of its last attempt, or had its time
-    /// for that. Only now it may take a new one.
+    /// The backend has closed its last connection, or had its time for that. Only
+    /// now it may take a new one.
     fn handle_drain_ended(&mut self, backend_id: BackendId, epoch: u64) {
         let backend = &mut self.backends[backend_id.0];
         if epoch != backend.epoch || !matches!(backend.state, BackendState::Draining) {
@@ -1955,11 +1968,13 @@ mod warm_slot_tests {
     use super::*;
     use crate::backend::circuit::CircuitBreaker;
     use crate::test_support::{
-        FakeBackend, Mux, OnAccept, Seen, TestClient, spawn_scripted_backend,
+        FakeBackend, Mux, OnAccept, Seen, TestClient, WAIT, hold_clock, settle,
+        spawn_lingering_backend, spawn_scripted_backend,
     };
     use std::net::SocketAddr;
     use std::sync::Mutex;
     use std::time::Duration;
+    use tokio::time::advance;
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -2181,11 +2196,11 @@ mod warm_slot_tests {
         assert_eq!(d.backends[0].state, BackendState::Disconnected);
 
         // The dead slot's own report crossed with the dispatch.
-        d.handle_connection_lost(BackendId(0), 1, closed());
+        d.handle_connection_lost(BackendId(0), 1, closed(), false);
         assert_eq!(d.backends[0].state, BackendState::Connecting);
         assert_eq!(d.backends[0].epoch, 2, "not reconnected");
         assert_clean(&d, 0);
-        d.handle_connection_lost(BackendId(0), 1, closed());
+        d.handle_connection_lost(BackendId(0), 1, closed(), false);
         assert_eq!(d.backends[0].epoch, 2, "reconnected twice");
     }
 
@@ -2200,7 +2215,7 @@ mod warm_slot_tests {
         d.handle_new_request(request_with_retries(3));
 
         let lost_at = Instant::now();
-        d.handle_connection_lost(BackendId(0), 1, failed());
+        d.handle_connection_lost(BackendId(0), 1, failed(), false);
         assert_eq!(d.backends[0].state, BackendState::Connecting);
         assert_eq!(d.backends[0].reconnect_attempt, 1);
         assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
@@ -2234,7 +2249,7 @@ mod warm_slot_tests {
             let (dead, _) = oneshot::channel();
             d.handle_connection_established(BackendId(0), epoch, dead);
             d.backends[0].ready_since = Instant::now().checked_sub(MIN_READY_TIME);
-            d.handle_connection_lost(BackendId(0), epoch, closed());
+            d.handle_connection_lost(BackendId(0), epoch, closed(), false);
         }
     }
 
@@ -2542,7 +2557,7 @@ mod warm_slot_tests {
         complete(&mut d, 1, occupying, success());
         assert!(tried.try_recv().is_err(), "did not wait");
         let epoch = d.backends[1].epoch;
-        d.handle_connection_lost(BackendId(1), epoch, failed());
+        d.handle_connection_lost(BackendId(1), epoch, failed(), false);
         assert!(tried.try_recv().is_ok(), "waits for a failed connect");
     }
 
@@ -2573,7 +2588,7 @@ mod warm_slot_tests {
             complete(&mut d, 1, job, success());
             for _ in 0..failed_connects {
                 let epoch = d.backends[1].epoch;
-                d.handle_connection_lost(BackendId(1), epoch, failed());
+                d.handle_connection_lost(BackendId(1), epoch, failed(), false);
             }
             setup(&mut d);
             let mut tried = announce(&mut d, 0);
@@ -2768,11 +2783,11 @@ mod warm_slot_tests {
     async fn stale_reports_change_nothing() {
         let mut d = dispatcher(1);
         let _first = announce(&mut d, 0);
-        d.handle_connection_lost(BackendId(0), 1, closed());
+        d.handle_connection_lost(BackendId(0), 1, closed(), false);
         assert_eq!(d.backends[0].epoch, 2);
 
         // The first connection again, while its replacement is connecting.
-        d.handle_connection_lost(BackendId(0), 1, failed());
+        d.handle_connection_lost(BackendId(0), 1, failed(), false);
         let (old_slot, mut old_rx) = oneshot::channel();
         d.handle_connection_established(BackendId(0), 1, old_slot);
         let dropped = oneshot::error::TryRecvError::Closed;
@@ -2781,14 +2796,14 @@ mod warm_slot_tests {
 
         // While the replacement is ready.
         let mut second = announce(&mut d, 0);
-        d.handle_connection_lost(BackendId(0), 1, failed());
+        d.handle_connection_lost(BackendId(0), 1, failed(), false);
         assert_eq!(d.backends[0].state, BackendState::Ready);
 
         // While it is busy, for the old connection and for its own.
         d.handle_new_request(request_with_retries(3));
         assert!(second.try_recv().is_ok());
         for epoch in [1, 2] {
-            d.handle_connection_lost(BackendId(0), epoch, failed());
+            d.handle_connection_lost(BackendId(0), epoch, failed(), false);
             assert_eq!(d.backends[0].state, BackendState::Busy);
         }
         assert_eq!((d.backends[0].epoch, d.in_flight.len()), (2, 1));
@@ -2804,7 +2819,7 @@ mod warm_slot_tests {
             for attempt in 1..=FAILED_CONNECTS_TO_OPEN {
                 let _job_rx = announce_now(&mut d, 0);
                 let epoch = d.backends[0].epoch;
-                d.handle_connection_lost(BackendId(0), epoch, loss());
+                d.handle_connection_lost(BackendId(0), epoch, loss(), false);
                 assert_eq!(d.backends[0].reconnect_attempt, attempt, "{:?}", loss());
                 let (circuit, state) = match attempt {
                     FAILED_CONNECTS_TO_OPEN => (CircuitState::Open, BackendState::Disconnected),
@@ -2826,7 +2841,7 @@ mod warm_slot_tests {
             let mut d = dispatcher(1);
             d.backends[0].reconnect_attempt = 3;
             let _job_rx = announce(&mut d, 0);
-            d.handle_connection_lost(BackendId(0), 1, loss);
+            d.handle_connection_lost(BackendId(0), 1, loss, false);
             assert_eq!(d.backends[0].reconnect_attempt, attempt);
             assert_eq!(d.backends[0].state, BackendState::Connecting);
         }
@@ -3016,7 +3031,7 @@ mod warm_slot_tests {
     async fn slot_closed_after_a_while_is_replaced_without_backoff_or_penalty() {
         let limit = MIN_READY_TIME + 100 * MS;
         let backend = spawn_scripted_backend(move |_| OnAccept::CloseIdleAfter(limit)).await;
-        let mux = Mux::over(vec![backend]).await;
+        let mux = Mux::over_with(vec![backend], |c| c.drain_timeout = LONG_DRAIN).await;
         let at_once = |(closed, next): (&Instant, &Instant)| *next - *closed < BACKOFFS[0];
         mux.backends[0]
             .wait_for(|seen| {
@@ -3025,6 +3040,96 @@ mod warm_slot_tests {
             })
             .await;
         request_succeeds_first_time(&mux).await;
+    }
+
+    /// Only the moment of the reconnect depends on the drain.
+    #[tokio::test]
+    async fn idle_loss_is_judged_at_once_and_the_backend_reconnects_after_the_drain() {
+        const LAST: u32 = FAILED_CONNECTS_TO_OPEN - 1;
+        // The loss, whether the connection had been ready for a while, and the
+        // failed connects in a row before and after it.
+        for (loss, lasted, before, after) in [
+            (closed(), true, 3, 0),
+            (closed(), false, 3, 4),
+            (failed(), true, 3, 1),
+            (failed(), false, 3, 4),
+            (failed(), false, LAST, FAILED_CONNECTS_TO_OPEN),
+        ] {
+            let label = format!("{loss:?}, {lasted}, {before}");
+            let mut d = dispatcher(1);
+            d.backends[0].reconnect_attempt = before;
+            let _job_rx = match lasted {
+                true => announce(&mut d, 0),
+                false => announce_now(&mut d, 0),
+            };
+            d.handle_connection_lost(BackendId(0), 1, loss, true);
+            let judged = |d: &Dispatcher| {
+                let b = &d.backends[0];
+                b.assert_invariants();
+                assert_eq!(b.reconnect_attempt, after, "{label}");
+                let opened = b.circuit.state() == CircuitState::Open;
+                assert_eq!(opened, after == FAILED_CONNECTS_TO_OPEN, "{label}");
+                assert_eq!(b.circuit.consecutive_failures(), 0, "{label}");
+                assert_eq!(b.scoring.total_requests, 0, "{label}");
+                (b.state, b.epoch)
+            };
+            assert_eq!(judged(&d), (BackendState::Draining, 1), "{label}");
+            d.handle_drain_ended(BackendId(0), 0);
+            assert_eq!(judged(&d), (BackendState::Draining, 1), "{label}");
+            d.handle_drain_ended(BackendId(0), 1);
+            let end = match after {
+                FAILED_CONNECTS_TO_OPEN => (BackendState::Disconnected, 1),
+                _ => (BackendState::Connecting, 2),
+            };
+            assert_eq!(judged(&d), end, "{label}");
+        }
+    }
+
+    /// On a clock held by `hold_clock`.
+    async fn wait_for_state(mux: &Mux, state: &str) {
+        let since = Instant::now();
+        while mux.health().await.backends[0].state != state {
+            assert!(since.elapsed() < WAIT, "not {state} in time");
+            settle().await;
+        }
+    }
+
+    /// The backoff counts from the end of the drain, not from the loss.
+    #[tokio::test(start_paused = true)]
+    async fn idle_connection_that_the_backend_keeps_open_is_replaced_after_its_drain() {
+        const DRAIN: Duration = Duration::from_secs(5);
+        hold_clock();
+        let backend = spawn_lingering_backend().await;
+        let mux = Mux::over_with(vec![backend], |c| c.drain_timeout = DRAIN).await;
+        let accepted = || mux.backends[0].seen.lock().unwrap().accepted.len();
+        settle().await;
+        advance(20 * MS).await;
+        wait_for_state(&mux, "ready").await;
+
+        mux.release("lose");
+        advance(MS).await;
+        wait_for_state(&mux, "draining").await;
+        advance(DRAIN - 2 * MS).await;
+        settle().await;
+        assert_eq!(mux.health().await.backends[0].state, "draining");
+        assert_eq!(accepted(), 1, "connected before the end of the drain");
+
+        advance(4 * MS).await;
+        wait_for_state(&mux, "connecting").await;
+        advance(BACKOFFS[0] - 5 * MS).await;
+        settle().await;
+        assert_eq!(accepted(), 1, "no backoff after the drain");
+        // The rest of the longest first backoff.
+        advance(60 * MS).await;
+        let since = Instant::now();
+        while accepted() < 2 {
+            assert!(since.elapsed() < WAIT, "not reconnected in time");
+            settle().await;
+        }
+        advance(20 * MS).await;
+        wait_for_state(&mux, "ready").await;
+        assert_eq!(mux.health().await.backends[0].circuit, "closed");
+        assert_no_penalty(&mux).await;
     }
 
     #[tokio::test]
@@ -3127,7 +3232,7 @@ mod warm_slot_tests {
     /// The connect that is running, or the idle connection, is lost.
     fn lose(d: &mut Dispatcher, loss: ConnectionLoss) {
         let epoch = d.backends[0].epoch;
-        d.handle_connection_lost(BackendId(0), epoch, loss);
+        d.handle_connection_lost(BackendId(0), epoch, loss, false);
     }
 
     /// Run a request on a connection that is announced now.

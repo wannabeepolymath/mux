@@ -726,3 +726,39 @@ impl TestClient {
         results
     }
 }
+
+/// Backend whose first connection, once the test has released the gate "lose",
+/// gets an `error` nobody asked for, and then stays open until the multiplexer
+/// closes it. The others are served.
+pub async fn spawn_lingering_backend() -> FakeBackend {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let backend = FakeBackend {
+        addr,
+        seen: seen.clone(),
+    };
+    let accept = async move || {
+        let (tcp, _) = listener.accept().await.ok()?;
+        seen.lock().unwrap().accepted.push(Instant::now());
+        Some((tcp, seen.clone()))
+    };
+    tokio::spawn(async move {
+        let (tcp, seen) = accept().await?;
+        tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.ok()?;
+            gate_opened(&seen, "lose").await;
+            let error = json!({"type": "error", "message": "CUDA out of memory"});
+            ws.send(Message::text(error.to_string())).await.ok()?;
+            closed_by_peer(&mut ws).await;
+            Some(())
+        });
+        loop {
+            let (tcp, seen) = accept().await?;
+            tokio::spawn(serve_one_request(tcp, OnAccept::Serve, seen));
+        }
+        #[allow(unreachable_code)]
+        Some(())
+    });
+    backend
+}

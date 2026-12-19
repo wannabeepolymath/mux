@@ -93,8 +93,8 @@ async fn open(addr: SocketAddr) -> Result<BackendWs, WsError> {
 /// Own one connection to a backend for its whole life: connect, announce the
 /// warm slot, keep the idle connection alive, then run the one request it gets.
 /// Reports exactly one of `ConnectionLost` (it never got a request) and
-/// `StreamCompleted` (it did), unless the dispatcher dropped the slot. If the
-/// connection is drained after the request, a `DrainEnded` follows.
+/// `StreamCompleted` (it did), unless the dispatcher dropped the slot. If that
+/// says that the connection is still to be drained, a `DrainEnded` follows.
 ///
 /// `attempt` controls the backoff delay (0 = immediate, higher = exponential).
 /// `epoch` is echoed in every report about the connection.
@@ -139,6 +139,7 @@ pub async fn connect_task(
         backend_id,
         epoch,
         loss: ConnectionLoss::Failed(error),
+        draining: false,
     };
     let _ = dispatch_tx.send(lost).await;
 }
@@ -173,36 +174,35 @@ async fn run_slot(
             (job_rx.try_recv().ok(), Some(loss))
         }
     };
-    let SlotJob { request, cancel_rx } = match (job, loss) {
-        (Some(job), None) => job,
+    let (report, ws) = match (job, loss) {
+        (Some(SlotJob { request, cancel_rx }), None) => {
+            let hang_timeout = config.hang_timeout;
+            let attempt =
+                forward::run_forwarding(backend_id, ws, request, hang_timeout, cancel_rx, metrics);
+            let (result, ws) = attempt.await;
+            (DispatchEvent::StreamCompleted(result), ws)
+        }
         (job, loss) => {
             let loss = loss.expect("a slot without a job was lost");
             let report = match job {
-                Some(job) => DispatchEvent::StreamCompleted(ForwardResult::new(
-                    backend_id,
-                    job.request,
-                    ForwardOutcome::SlotLost(loss),
-                )),
+                Some(job) => {
+                    let outcome = ForwardOutcome::SlotLost(loss);
+                    let mut result = ForwardResult::new(backend_id, job.request, outcome);
+                    result.draining = true;
+                    DispatchEvent::StreamCompleted(result)
+                }
                 None => DispatchEvent::ConnectionLost {
                     backend_id,
                     epoch,
                     loss,
+                    draining: true,
                 },
             };
-            let _ = dispatch_tx.send(report).await;
-            forward::drain_close(&mut ws, config.drain_timeout).await;
-            return;
+            (report, Some(ws))
         }
     };
-
-    let hang_timeout = config.hang_timeout;
-    let attempt =
-        forward::run_forwarding(backend_id, ws, request, hang_timeout, cancel_rx, metrics);
-    let (result, ws) = attempt.await;
     // First, so that nobody waits for the drain but the next connect.
-    let _ = dispatch_tx
-        .send(DispatchEvent::StreamCompleted(result))
-        .await;
+    let _ = dispatch_tx.send(report).await;
     if let Some(mut ws) = ws {
         forward::drain_close(&mut ws, config.drain_timeout).await;
         drop(ws);
@@ -260,8 +260,10 @@ fn loss_before_start(frame: Option<Result<Message, WsError>>) -> Option<Connecti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::circuit::CircuitState;
     use crate::backend::connection::MAX_DETAIL_BYTES;
-    use crate::dispatch::PendingRequest;
+    use crate::backend::state::BackendState;
+    use crate::dispatch::{Dispatcher, PendingRequest};
     use crate::test_support::{WAIT, config, request, routed_request, waiting_audio};
     use futures_util::SinkExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -310,7 +312,12 @@ mod tests {
         // A request that comes too late must bounce, not vanish.
         assert!(slot.is_none_or(|slot| slot.is_closed()));
         let report = rx.recv().await.expect("no report");
-        if matches!(&report, DispatchEvent::StreamCompleted(result) if result.draining) {
+        let draining = match &report {
+            DispatchEvent::StreamCompleted(result) => result.draining,
+            DispatchEvent::ConnectionLost { draining, .. } => *draining,
+            _ => false,
+        };
+        if draining {
             let ended = rx.recv().await.expect("drain did not end");
             assert!(matches!(ended, DispatchEvent::DrainEnded { epoch: 7, .. }));
         }
@@ -376,6 +383,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The backend refused and keeps the connection open, which the task finds
+    /// out only when it is given a request.
+    #[tokio::test]
+    async fn request_handed_to_a_lost_connection_does_not_wait_for_its_drain() {
+        let (ws, mut backend) = connection().await;
+        let error = r#"{"type":"error","message":"Worker busy"}"#;
+        backend.send(Message::text(error)).await.unwrap();
+        arrived(&ws, 1).await;
+        let config = config(vec!["127.0.0.1:1".parse().unwrap(); 2]);
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mut d = Dispatcher::new(config.clone(), metrics.clone());
+        let [job_rx, mut other] = [0, 1].map(|backend| {
+            d.backends[backend].state = BackendState::Connecting;
+            d.backends[backend].epoch = 1;
+            let (slot, job_rx) = oneshot::channel();
+            d.handle_connection_established(BackendId(backend), 1, slot);
+            job_rx
+        });
+        d.handle_new_request(request());
+        let tx = d.sender();
+        tokio::spawn(async move {
+            run_slot(ws, job_rx, BackendId(0), 1, &config, metrics, tx).await;
+        });
+        let shown = |d: &Dispatcher| {
+            let b = &d.backends[0];
+            assert_eq!(b.circuit.state(), CircuitState::Closed);
+            assert_eq!(b.circuit.consecutive_failures(), 0);
+            assert_eq!(b.scoring.total_requests, 0);
+            (b.state, b.epoch, b.reconnect_attempt)
+        };
+
+        let Some(DispatchEvent::StreamCompleted(result)) = d.dispatch_rx.recv().await else {
+            panic!("request not returned");
+        };
+        let loss = &result.outcome;
+        let refused = matches!(loss, ForwardOutcome::SlotLost(ConnectionLoss::Failed(_)));
+        assert!(refused, "{loss:?}");
+        d.handle_stream_completed(result);
+        let job = other.try_recv().expect("not given to the other backend");
+        assert!(job.request.tried_backends.is_empty());
+        assert_eq!(shown(&d), (BackendState::Draining, 1, 1));
+
+        let Some(DispatchEvent::DrainEnded { backend_id, epoch }) = d.dispatch_rx.recv().await
+        else {
+            panic!("drain did not end");
+        };
+        let end = tokio::time::timeout(WAIT, backend.next()).await;
+        assert!(!matches!(end.expect("still open"), Some(Ok(_))));
+        d.handle_drain_ended(backend_id, epoch);
+        assert_eq!(shown(&d), (BackendState::Connecting, 2, 1));
     }
 
     #[tokio::test]
