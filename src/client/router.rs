@@ -9,6 +9,11 @@ use crate::types::{RequestId, StreamId};
 
 use super::buffer::{StreamBuffer, StreamEvent};
 
+/// Most connection-level frames that may wait for one client. They are errors
+/// about its messages; a client that lets this many wait does not read them.
+/// From half of it on, no more of its messages are read, see `text_room`.
+const MAX_PENDING_TEXT: usize = 512;
+
 #[derive(Debug, Default)]
 pub(crate) struct RouterState {
     /// Frames that name no stream, sent ahead of any stream's. A frame that
@@ -34,6 +39,8 @@ impl RouterState {
 pub struct BinaryRouter {
     state: Mutex<RouterState>,
     notify: Notify,
+    /// Signalled for each connection-level frame that the writer takes.
+    text_taken: Notify,
     cap_bytes: usize,
 }
 
@@ -55,6 +62,7 @@ impl BinaryRouter {
         Arc::new(Self {
             state: Mutex::default(),
             notify: Notify::new(),
+            text_taken: Notify::new(),
             cap_bytes,
         })
     }
@@ -69,6 +77,7 @@ impl BinaryRouter {
             {
                 let mut s = self.state.lock().expect("router mutex poisoned");
                 if let Some(t) = s.text.pop_front() {
+                    self.text_taken.notify_one();
                     return Some(WriteWork::Text(t));
                 }
                 if let Some(sid) = s.drain_order.pop_front() {
@@ -112,6 +121,24 @@ impl BinaryRouter {
     pub fn abandon(&self) {
         self.state.lock().expect("router mutex poisoned").abandon();
         self.notify.notify_one();
+    }
+
+    /// Wait until the client may cause more errors. Its messages are handled
+    /// faster than their errors are written, so a burst of bad ones would fill
+    /// the queue of a client that does read. The other half of the queue is for
+    /// the messages that the dispatcher still has to judge.
+    pub async fn text_room(&self) {
+        loop {
+            let taken = self.text_taken.notified();
+            let waiting = {
+                let s = self.state.lock().expect("router mutex poisoned");
+                s.text.len()
+            };
+            if waiting < MAX_PENDING_TEXT / 2 {
+                return;
+            }
+            taken.await;
+        }
     }
 }
 
@@ -223,7 +250,12 @@ impl ClientChannel {
             if s.closed {
                 return;
             }
-            s.text.push_back(json);
+            if s.text.len() < MAX_PENDING_TEXT {
+                s.text.push_back(json);
+            } else {
+                tracing::warn!("client does not read its errors: closing the connection");
+                s.abandon();
+            }
         }
         self.router.notify.notify_one();
     }
@@ -338,6 +370,42 @@ mod tests {
         r.close();
         assert!(matches!(r.next_work().await, Some(WriteWork::Text(_))));
         assert!(r.next_work().await.is_none());
+    }
+
+    /// The last one that fits is still sent. One more, and the client is not
+    /// reading: nothing is kept for it any longer.
+    #[tokio::test]
+    async fn text_frames_are_bounded() {
+        let (r, c) = mk();
+        let sid = open(&r, &c, "s1").await;
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"a"));
+        for n in 0..MAX_PENDING_TEXT {
+            c.push_text(n.to_string());
+        }
+        assert!(matches!(r.next_work().await, Some(WriteWork::Text(t)) if t == "0"));
+        c.push_text("last".into());
+        assert_eq!(r.state.lock().unwrap().text.len(), MAX_PENDING_TEXT);
+        assert!(!r.state.lock().unwrap().closed);
+
+        c.push_text("one too many".into());
+        assert!(drain(&r).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_room_waits_while_half_of_the_text_queue_is_taken() {
+        let (r, c) = mk();
+        for _ in 1..MAX_PENDING_TEXT / 2 {
+            c.push_text("t".into());
+        }
+        let soon = Duration::from_millis(50);
+        timeout(soon, r.text_room()).await.expect("there is room");
+
+        c.push_text("t".into());
+        let room = r.text_room();
+        tokio::pin!(room);
+        assert!(timeout(soon, &mut room).await.is_err());
+        r.next_work().await;
+        timeout(soon, room).await.expect("there is room again");
     }
 
     /// The frames waiting for the writer, in the order it would send them.

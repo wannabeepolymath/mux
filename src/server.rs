@@ -614,4 +614,21 @@ mod tests {
         assert_done(&c.finish(1).await["s1"], "one", 2);
         drained.await.unwrap();
     }
+
+    /// Each one gets its error, however fast they come: this client does read.
+    #[tokio::test]
+    async fn burst_of_duplicate_starts_does_not_end_the_connection() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        c.start("s1", "a until:rejected a").await;
+        c.expect_text("queued").await;
+        for _ in 0..1000 {
+            c.start("s1", "dup").await;
+        }
+        for _ in 0..1000 {
+            assert_eq!(c.expect_text("error").await["stream_id"], "");
+        }
+        mux.release("rejected");
+        assert_done(&c.finish(1).await["s1"], "a", 2);
+    }
 }

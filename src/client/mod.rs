@@ -45,8 +45,12 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     tracing::debug!(client = %client_addr, "client connected");
 
     loop {
+        let read = async {
+            router.text_room().await;
+            ws_stream.next().await
+        };
         let msg_result = tokio::select! {
-            msg_result = ws_stream.next() => msg_result,
+            msg_result = read => msg_result,
             // Until the router is closed below, the writer ends only if the
             // client was given up.
             _ = &mut writer_handle => break,
@@ -182,9 +186,12 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use futures_util::Sink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::DuplexStream;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
+    use tokio_tungstenite::tungstenite::Error;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use crate::test_support::{WAIT, hold_clock, pass, settle};
@@ -264,7 +271,10 @@ mod tests {
 
         /// Take the request for a stream that the client starts, and
         /// acknowledge it.
-        async fn start(&mut self, client: &mut Client) -> PendingRequest {
+        async fn start(
+            &mut self,
+            client: &mut (impl Sink<Message, Error = Error> + Unpin),
+        ) -> PendingRequest {
             let start = r#"{"type":"start","stream_id":"s1","text":"hi"}"#;
             client.send(Message::text(start)).await.unwrap();
             let Some(DispatchEvent::NewRequest(req)) = self.dispatch_rx.recv().await else {
@@ -347,6 +357,50 @@ mod tests {
         }
         assert_eq!(received, Vec::from_iter(0..CHUNKS));
         assert_eq!(conn.metrics.backpressure_drops_total.get(), 0);
+        conn.assert_open();
+    }
+
+    const INVALID: usize = 20_000;
+
+    #[tokio::test(start_paused = true)]
+    async fn client_that_does_not_read_its_errors_is_given_up() {
+        let (mut conn, client) = Handled::connect().await;
+        let (mut sink, _unread) = client.split();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = sent.clone();
+        let flood = tokio::spawn(async move {
+            for _ in 0..INVALID {
+                sink.send("x".into()).await.unwrap();
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_took(conn.given_up().await, WRITE_TIMEOUT);
+        let sent = sent.load(Ordering::Relaxed);
+        assert!(sent < INVALID, "answered all of them, into memory");
+        flood.abort();
+    }
+
+    /// As many, and sent as fast.
+    #[tokio::test(start_paused = true)]
+    async fn client_that_reads_its_errors_gets_all_of_them() {
+        let (mut conn, client) = Handled::connect().await;
+        let (mut sink, mut stream) = client.split();
+        let flood = async {
+            for _ in 0..INVALID {
+                sink.feed("x".into()).await.unwrap();
+            }
+            sink.flush().await.unwrap();
+        };
+        tokio::join!(flood, async {
+            for n in 0..INVALID {
+                let error = timeout(WAIT, stream.next()).await.unwrap();
+                let Some(Ok(Message::Text(error))) = error else {
+                    panic!("{error:?} after {n} errors");
+                };
+                assert!(error.contains("invalid message"), "{error}");
+            }
+        });
+        conn.start(&mut sink).await;
         conn.assert_open();
     }
 }
