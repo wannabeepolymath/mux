@@ -198,7 +198,9 @@ mod tests {
     use std::future::{pending, ready};
 
     use super::*;
-    use crate::test_support::{TwoInFlight, WAIT, routed_request, success, waiting_errors};
+    use crate::test_support::{
+        Mux, TwoInFlight, WAIT, routed_request, spawn_lingering_backend, success, waiting_errors,
+    };
 
     const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -284,6 +286,18 @@ mod tests {
             let forced = mux.metrics.shutdown_force_cancelled_total.get();
             assert_eq!(forced, cancelled, "{ending}");
         }
+    }
+
+    /// The backend keeps the connection it lost open until long after the deadline.
+    #[tokio::test]
+    async fn drain_of_a_lost_idle_connection_does_not_hold_the_shutdown_up() {
+        let backends = vec![spawn_lingering_backend().await];
+        let mux = Mux::over_with(backends, |c| c.drain_timeout = 6 * WAIT).await;
+        mux.all_ready().await;
+        mux.release("lose");
+        mux.wait_for(|h| h.backends[0].state == "draining").await;
+        let end = mux.shut_down(pending()).await.unwrap();
+        assert_eq!(exit_status(&end), 0, "{end:?}");
     }
 
     /// The second one is there before anybody waits for it.

@@ -65,7 +65,7 @@ pub enum DispatchEvent {
     ConnectTaskPanicked { backend_id: BackendId, epoch: u64 },
     /// Begin graceful shutdown: drain queue with error frames, set
     /// shutting_down=true, and signal `done_tx` once the queue is empty AND
-    /// no backend is in Busy/Draining.
+    /// no backend is Busy.
     BeginShutdown { done_tx: oneshot::Sender<()> },
     /// End every request that is still queued or in flight with a "deadline
     /// exceeded" error, and dispatch nothing after that. Sent when the shutdown
@@ -778,9 +778,9 @@ impl Dispatcher {
     }
 
     /// Fire `drain_done_tx` if (a) we are shutting down, (b) the queue is
-    /// empty, and (c) no backend is in Busy or Draining. Idle Ready/Connecting/
-    /// Disconnected backends do NOT block — they will be dropped when main
-    /// drops the dispatcher sender.
+    /// empty, and (c) no backend is Busy, as each one with a request in flight
+    /// is. The others do NOT block. No client waits for one that is Draining: the
+    /// result was reported before that, or the attempt was given up.
     fn maybe_signal_drain_complete(&mut self) {
         if !self.shutting_down {
             return;
@@ -788,10 +788,8 @@ impl Dispatcher {
         if self.queue.len() != 0 {
             return;
         }
-        let any_in_use = self.backends.iter().any(|b| {
-            matches!(b.state, BackendState::Busy | BackendState::Draining)
-        });
-        if any_in_use {
+        let mut backends = self.backends.iter();
+        if backends.any(|b| matches!(b.state, BackendState::Busy)) {
             return;
         }
         if let Some(tx) = self.drain_done_tx.take() {
@@ -1382,7 +1380,7 @@ mod drain_tests {
         };
         dispatcher.handle_stream_completed(result);
 
-        // Backend is no longer Busy/Draining, queue empty, shutting_down=true:
+        // Backend is no longer Busy, queue empty, shutting_down=true:
         // maybe_signal_drain_complete should have fired.
         assert!(
             dispatcher.drained(&mut done_rx),
@@ -2207,20 +2205,29 @@ mod warm_slot_tests {
         }
     }
 
+    /// The retry is one more request to wait for, the drains are not.
     #[tokio::test]
-    async fn shutdown_waits_for_the_end_of_the_drain() {
-        let mut d = dispatcher(1);
-        let mut job_rx = announce(&mut d, 0);
-        d.handle_new_request(request_with_retries(0));
-        let (done_tx, mut done_rx) = oneshot::channel();
-        d.handle_begin_shutdown(done_tx);
-        // Its final error is no reason to end either.
-        let crashed = ForwardOutcome::BackendCrashed;
-        complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), crashed);
-        assert!(d.live.is_empty());
-        assert!(!d.drained(&mut done_rx), "a backend is draining");
-        d.handle_drain_ended(BackendId(0), 1);
-        assert!(d.drained(&mut done_rx));
+    async fn shutdown_waits_for_the_last_result_but_not_for_the_drain_after_it() {
+        for outcome in [success(), ForwardOutcome::BackendCrashed] {
+            let label = format!("{outcome:?}");
+            let mut d = dispatcher(1);
+            let mut job_rx = announce(&mut d, 0);
+            d.handle_new_request(request_with_retries(1));
+            let (done_tx, mut done_rx) = oneshot::channel();
+            d.handle_begin_shutdown(done_tx);
+            assert!(!d.drained(&mut done_rx), "{label}: in flight");
+            let crashed = ForwardOutcome::BackendCrashed;
+            complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), crashed);
+            assert!(!d.drained(&mut done_rx), "{label}: a retry is queued");
+            d.handle_drain_ended(BackendId(0), 1);
+            let mut job_rx = announce(&mut d, 0);
+            assert!(!d.drained(&mut done_rx), "{label}: the retry is in flight");
+
+            complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), outcome);
+            assert!(d.live.is_empty(), "{label}");
+            assert_eq!(d.backends[0].state, BackendState::Draining, "{label}");
+            assert!(d.drained(&mut done_rx), "{label}: waits for the drain");
+        }
     }
 
     #[tokio::test]
