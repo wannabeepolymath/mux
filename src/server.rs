@@ -789,6 +789,41 @@ mod tests {
         assert_done(&c.finish(1).await["s1"], "a", 2);
     }
 
+    /// The arrays hold the fields in their order, which serde would accept.
+    #[tokio::test]
+    async fn only_an_object_is_a_message() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        for refused in [
+            r#"["start","s1","hello",0]"#,
+            r#"["cancel","s1"]"#,
+            r#"["close"]"#,
+            r#""close""#,
+            "null",
+        ] {
+            c.send(refused).await;
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], "", "{refused}: {err}");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains("invalid message"), "{message}");
+        }
+        for start in [
+            r#"{"type":"start","stream_id":"s1","text":"hello","speaker_id":0}"#,
+            r#" {"type":"start","stream_id":"s1","text":"hello","speaker_id":0,"priority":10}"#,
+        ] {
+            c.send(start).await;
+            assert_done(&c.finish(1).await["s1"], "hello", 1);
+        }
+        c.start("s1", "until:never").await;
+        c.expect_text("queued").await;
+        mux.started("until:never").await;
+        c.send(r#"{"type":"cancel","stream_id":"s1"}"#).await;
+        c.sync().await;
+        mux.wait_for(|h| h.backends[0].state == "draining").await;
+        c.send(r#"{"type":"close"}"#).await;
+        assert!(c.is_closed_soon().await);
+    }
+
     /// The client stops reading and pings on, with a frame of the largest size
     /// already waiting to be written.
     #[tokio::test]

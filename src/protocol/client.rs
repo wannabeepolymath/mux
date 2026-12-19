@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::backend::connection::clip;
 
@@ -24,7 +25,13 @@ impl ClientMessage {
     /// Parse a text frame. The error is for the client and the log: it
     /// quotes only a little of what the client sent.
     pub fn parse(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| format!("invalid message: {}", clip(&e.to_string())))
+        let invalid = |e: serde_json::Error| format!("invalid message: {}", clip(&e.to_string()));
+        let value: Value = serde_json::from_str(text).map_err(invalid)?;
+        // From an array serde would take the fields in their order.
+        if !value.is_object() {
+            return Err("invalid message: not a JSON object".into());
+        }
+        Self::deserialize(&value).map_err(invalid)
     }
 }
 
