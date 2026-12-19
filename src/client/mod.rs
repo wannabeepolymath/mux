@@ -4,10 +4,11 @@ pub mod router;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{MissedTickBehavior, interval_at, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -24,6 +25,13 @@ use router::{BinaryRouter, ClientChannel, WriteWork};
 /// longer is gone or stuck: a usual chunk, 1.6 s of audio, needs 3.2 s at half
 /// the speed of playback.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a client is pinged. Its Pong shows that it is still there.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A client that sent nothing for this long, not even a Pong, is gone. Two
+/// Pings and some time to answer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Handle a single client WebSocket connection.
 pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -47,10 +55,16 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     loop {
         let read = async {
             router.text_room().await;
-            ws_stream.next().await
+            timeout(IDLE_TIMEOUT, ws_stream.next()).await
         };
         let msg_result = tokio::select! {
-            msg_result = read => msg_result,
+            read = read => match read {
+                Ok(msg_result) => msg_result,
+                Err(_) => {
+                    tracing::debug!(client = %client_addr, "nothing received in {IDLE_TIMEOUT:?}");
+                    break;
+                }
+            },
             // Until the router is closed below, the writer ends only if the
             // client was given up.
             _ = &mut writer_handle => break,
@@ -159,16 +173,25 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     tracing::debug!(client = %client_addr, "client handler finished");
 }
 
-/// Dedicated writer task: drains the BinaryRouter and writes frames to the WS.
-/// Ends early if the client is gone.
+/// Dedicated writer task: drains the BinaryRouter and writes frames to the WS,
+/// with a Ping between them now and then. Ends early if the client is gone.
 async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
     mut sink: futures_util::stream::SplitSink<WebSocketStream<S>, Message>,
     router: Arc<BinaryRouter>,
 ) {
-    while let Some(work) = router.next_work().await {
-        let msg = match work {
-            WriteWork::Text(t) | WriteWork::Terminal(t) => Message::Text(t.into()),
-            WriteWork::Chunk(b) => Message::Binary(b),
+    let mut ping = interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        let msg = tokio::select! {
+            // A due Ping first: behind the frames of a busy stream its Pong
+            // could come too late.
+            biased;
+            _ = ping.tick() => Message::Ping(Bytes::new()),
+            work = router.next_work() => match work {
+                Some(WriteWork::Text(t) | WriteWork::Terminal(t)) => Message::Text(t.into()),
+                Some(WriteWork::Chunk(b)) => Message::Binary(b),
+                None => break,
+            },
         };
 
         let error = match timeout(WRITE_TIMEOUT, sink.send(msg)).await {
@@ -185,7 +208,6 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use futures_util::Sink;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::DuplexStream;
@@ -290,7 +312,7 @@ mod tests {
         async fn given_up(&mut self) -> Duration {
             let since = tokio::time::Instant::now();
             while self.dispatch_rx.try_recv().is_err() {
-                assert!(since.elapsed() < 10 * WRITE_TIMEOUT, "never given up");
+                assert!(since.elapsed() < 2 * IDLE_TIMEOUT, "never given up");
                 pass(1).await;
             }
             let took = since.elapsed();
@@ -328,7 +350,8 @@ mod tests {
         drop(req);
     }
 
-    /// Almost too slow, for much longer than the timeout.
+    /// Almost too slow, for longer than either timeout. The Pings that come in
+    /// between change nothing about the order.
     #[tokio::test(start_paused = true)]
     async fn slow_but_steady_client_receives_everything_in_order() {
         const CHUNKS: u8 = 15;
@@ -341,12 +364,13 @@ mod tests {
         };
         let mut chunks = 0..CHUNKS;
         chunks.by_ref().take(5).for_each(push);
-        let mut received = Vec::new();
+        let (mut received, mut pings) = (Vec::new(), 0);
         for _ in 0..CHUNKS {
             pass(WRITE_TIMEOUT.as_secs() - 1).await;
             let chunk = loop {
                 match timeout(WAIT, client.next()).await.unwrap() {
                     Some(Ok(Message::Binary(chunk))) => break chunk,
+                    Some(Ok(Message::Ping(_))) => pings += 1,
                     Some(Ok(Message::Text(_))) if received.is_empty() => {}
                     other => panic!("{other:?} after {received:?}"),
                 }
@@ -356,6 +380,7 @@ mod tests {
             chunks.next().into_iter().for_each(push);
         }
         assert_eq!(received, Vec::from_iter(0..CHUNKS));
+        assert!(pings >= 2, "{pings}");
         assert_eq!(conn.metrics.backpressure_drops_total.get(), 0);
         conn.assert_open();
     }
@@ -402,5 +427,29 @@ mod tests {
         });
         conn.start(&mut sink).await;
         conn.assert_open();
+    }
+
+    /// Reading is what makes the client answer a Ping.
+    #[tokio::test(start_paused = true)]
+    async fn idle_client_that_answers_pings_stays_connected() {
+        let (mut conn, client) = Handled::connect().await;
+        let (mut sink, mut stream) = client.split();
+        let pings = Arc::new(AtomicUsize::new(0));
+        let count = pings.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                count.fetch_add(usize::from(msg.is_ping()), Ordering::Relaxed);
+            }
+        });
+        pass(4 * IDLE_TIMEOUT.as_secs()).await;
+        assert_eq!(pings.load(Ordering::Relaxed), 10);
+        conn.start(&mut sink).await;
+        conn.assert_open();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_client_is_given_up() {
+        let (mut conn, _client) = Handled::connect().await;
+        assert_took(conn.given_up().await, IDLE_TIMEOUT);
     }
 }
