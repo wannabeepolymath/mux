@@ -3201,12 +3201,17 @@ mod warm_slot_tests {
     #[tokio::test]
     async fn half_open_backend_gets_no_request_that_failed_on_it_if_another_can() {
         let (mut d, mut jobs) = half_open_next_to_a_better_one();
-        d.handle_new_request(retry_after_backend_0());
+        let requests = [retry_after_backend_0(), retry_after_backend_0()];
+        let [first, second] = requests.each_ref().map(|r| r.request_id);
+        requests.into_iter().for_each(|r| d.handle_new_request(r));
         let job = jobs[1].try_recv().unwrap();
-        d.handle_new_request(retry_after_backend_0());
-        assert!(jobs[0].try_recv().is_err());
+        assert_eq!(job.request.request_id, first);
+        assert!(jobs[0].try_recv().is_err(), "the second did not wait");
+        // Now no other can: the first has failed on both.
         complete(&mut d, 1, job, ForwardOutcome::BackendCrashed);
-        assert!(jobs[0].try_recv().is_ok());
+        let job = jobs[0].try_recv().unwrap();
+        assert_eq!(job.request.request_id, first);
+        assert_eq!(d.queue.peek_at(0).unwrap().request_id, second);
     }
 
     #[tokio::test]
