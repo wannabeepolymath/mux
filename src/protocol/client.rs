@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::backend::connection::clip;
+
 /// Messages sent from Client -> Multiplexer.
 ///
 /// Additional fields in the wire JSON (e.g. `priority`) are ignored.
@@ -16,6 +18,14 @@ pub enum ClientMessage {
         stream_id: String,
     },
     Close,
+}
+
+impl ClientMessage {
+    /// Parse a text frame. The error is for the client and the log: it
+    /// quotes only a little of what the client sent.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("invalid message: {}", clip(&e.to_string())))
+    }
 }
 
 /// Messages sent from Multiplexer -> Client (text frames)
@@ -50,7 +60,8 @@ mod tests {
 
     #[test]
     fn parse_start_message_with_priority_ignored() {
-        let json = r#"{"type":"start","stream_id":"s1","text":"Hello","speaker_id":0,"priority":10}"#;
+        let json =
+            r#"{"type":"start","stream_id":"s1","text":"Hello","speaker_id":0,"priority":10}"#;
         let msg: ClientMessage = serde_json::from_str(json).unwrap();
         match msg {
             ClientMessage::Start {

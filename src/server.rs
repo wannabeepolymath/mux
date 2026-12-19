@@ -157,6 +157,7 @@ mod tests {
     use std::time::Instant;
 
     use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio_tungstenite::WebSocketStream;
@@ -760,6 +761,32 @@ mod tests {
             mux.wait_for(|h| h.active_connections == 0).await;
             assert_eq!(mux.backends[0].seen.lock().unwrap().starts, 0, "{label}");
         }
+    }
+
+    /// What the client sent is quoted in the reply and in the log.
+    #[tokio::test]
+    async fn unusable_message_is_quoted_in_bounded_size() {
+        let (logs, _guard) = Logs::capture();
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        let long = "é".repeat(MAX_MESSAGE / 2 - 100);
+        for message in [
+            json!({"type": long}),
+            json!({"type": "start", "stream_id": "s1", "text": "a", "speaker_id": long}),
+        ] {
+            c.send(message.to_string()).await;
+            let err = c.expect_text("error").await;
+            assert_eq!(err["stream_id"], "");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains("éééé"), "{message:.300}");
+            assert!(message.len() < 400, "{} bytes", message.len());
+        }
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let lines = Vec::from_iter(logs.lines().filter(|line| line.contains("WARN")));
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.len() < 600));
+        c.start("s1", "a a").await;
+        assert_done(&c.finish(1).await["s1"], "a", 2);
     }
 
     /// The client stops reading and pings on, with a frame of the largest size

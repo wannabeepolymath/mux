@@ -597,6 +597,10 @@ impl TestClient {
         tokio::time::timeout(WAIT, end).await.is_ok()
     }
 
+    pub async fn send(&mut self, msg: impl Into<Message>) {
+        self.ws.send(msg.into()).await.unwrap();
+    }
+
     pub async fn start(&mut self, stream_id: &str, text: &str) {
         let msg = json!({"type": "start", "stream_id": stream_id, "text": text, "speaker_id": 0});
         self.ws.send(Message::text(msg.to_string())).await.unwrap();

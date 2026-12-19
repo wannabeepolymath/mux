@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::config::Config;
 use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
-use crate::protocol::client::ClientMessage;
+use crate::protocol::client::{ClientMessage, ServerMessage};
 use crate::protocol::frame::MAX_STREAM_ID_BYTES;
 use crate::types::{ConnId, RequestId, StreamId};
 
@@ -107,86 +107,74 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         };
 
-        match msg {
-            Message::Text(text) => {
-                let parsed: ClientMessage = match serde_json::from_str(&text) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::warn!(client = %client_addr, "invalid message: {e}");
-                        let err_json = serde_json::json!({
-                            "type": "error",
-                            "stream_id": "",
-                            "message": format!("invalid message: {e}"),
-                        });
-                        channel.push_text(err_json.to_string());
-                        continue;
-                    }
-                };
-
-                match parsed {
-                    // The id is not echoed: "" and over-long ids cannot tag a frame.
-                    ClientMessage::Start { stream_id, .. }
-                    | ClientMessage::Cancel { stream_id }
-                        if !(1..=MAX_STREAM_ID_BYTES).contains(&stream_id.len()) =>
-                    {
-                        let err_json = serde_json::json!({
-                            "type": "error",
-                            "stream_id": "",
-                            "message": format!(
-                                "invalid stream_id: must be 1 to {MAX_STREAM_ID_BYTES} bytes of UTF-8, got {}",
-                                stream_id.len()
-                            ),
-                        });
-                        channel.push_text(err_json.to_string());
-                    }
-                    ClientMessage::Start {
-                        stream_id,
-                        text,
-                        speaker_id,
-                    } => {
-                        let req = PendingRequest {
-                            conn_id,
-                            request_id: RequestId::next(),
-                            stream_id: StreamId(stream_id),
-                            text,
-                            speaker_id,
-                            channel: channel.clone(),
-                            retries_remaining: config.max_retries,
-                            created_at: Instant::now(),
-                            tried_backends: Vec::new(),
-                        };
-
-                        if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req)) {
-                            if dispatch_tx.send(e.into_inner()).await.is_err() {
-                                tracing::error!("dispatcher channel closed");
-                                break;
-                            }
-                        }
-                    }
-                    ClientMessage::Cancel { stream_id } => {
-                        if dispatch_tx
-                            .send(DispatchEvent::CancelStream {
-                                conn_id,
-                                stream_id: StreamId(stream_id),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    ClientMessage::Close => {
-                        tracing::debug!(client = %client_addr, "client sent close");
-                        break;
-                    }
-                }
-            }
+        let parsed = match msg {
+            Message::Text(text) => ClientMessage::parse(&text),
             Message::Close(_) => {
                 tracing::debug!(client = %client_addr, "client closed connection");
                 break;
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        let error = match parsed {
+            // The id is not echoed: "" and over-long ids cannot tag a frame.
+            Ok(ClientMessage::Start { stream_id, .. } | ClientMessage::Cancel { stream_id })
+                if !(1..=MAX_STREAM_ID_BYTES).contains(&stream_id.len()) =>
+            {
+                format!(
+                    "invalid stream_id: must be 1 to {MAX_STREAM_ID_BYTES} bytes of UTF-8, got {}",
+                    stream_id.len()
+                )
+            }
+            Ok(ClientMessage::Start {
+                stream_id,
+                text,
+                speaker_id,
+            }) => {
+                let req = PendingRequest {
+                    conn_id,
+                    request_id: RequestId::next(),
+                    stream_id: StreamId(stream_id),
+                    text,
+                    speaker_id,
+                    channel: channel.clone(),
+                    retries_remaining: config.max_retries,
+                    created_at: Instant::now(),
+                    tried_backends: Vec::new(),
+                };
+
+                if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req)) {
+                    if dispatch_tx.send(e.into_inner()).await.is_err() {
+                        tracing::error!("dispatcher channel closed");
+                        break;
+                    }
+                }
+                continue;
+            }
+            Ok(ClientMessage::Cancel { stream_id }) => {
+                let cancel = DispatchEvent::CancelStream {
+                    conn_id,
+                    stream_id: StreamId(stream_id),
+                };
+                if dispatch_tx.send(cancel).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(ClientMessage::Close) => {
+                tracing::debug!(client = %client_addr, "client sent close");
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(client = %client_addr, "{e}");
+                e
+            }
+        };
+        // An error that carried the id would end the stream, if it is live.
+        let error = ServerMessage::Error {
+            stream_id: String::new(),
+            message: error,
+        };
+        channel.push_text(error.to_json());
     }
 
     router.close();
