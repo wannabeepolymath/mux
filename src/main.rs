@@ -21,7 +21,7 @@ use metrics::Metrics;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use shutdown::{ShutdownPhase, exit_status, run_shutdown, supervise, wait_for_signal};
+use shutdown::{ShutdownPhase, exit_status, run_shutdown, signals, supervise};
 
 /// Listen for clients and for `/health` and `/metrics`.
 async fn bind_listeners(config: &Config) -> Result<(TcpListener, TcpListener), String> {
@@ -89,6 +89,7 @@ async fn main() {
         }
     };
 
+    let signals = signals();
     let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
     let (finish_tx, finish_rx) = watch::channel(());
 
@@ -118,15 +119,11 @@ async fn main() {
         ("accept loop", server_handle),
         ("HTTP server", health_handle),
     ];
-    let shutdown = run_shutdown(
-        phase_tx,
-        finish_tx,
-        dispatch_tx,
-        config.shutdown_timeout,
-        // Awaited only after the first signal, so this waits for the second.
-        wait_for_signal(),
-    );
-    let end = supervise(tasks, wait_for_signal(), shutdown).await;
+    let end = supervise(tasks, signals, |second_signal| {
+        let timeout = config.shutdown_timeout;
+        run_shutdown(phase_tx, finish_tx, dispatch_tx, timeout, second_signal)
+    })
+    .await;
 
     let status = exit_status(&end);
     if status != 0 {

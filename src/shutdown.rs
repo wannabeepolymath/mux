@@ -5,7 +5,8 @@
 use std::pin::pin;
 use std::time::Duration;
 
-use futures_util::future::{FusedFuture, FutureExt, select_all};
+use futures_util::future::{BoxFuture, FusedFuture, FutureExt, select_all};
+use futures_util::stream::{self, Stream, StreamExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -18,29 +19,38 @@ pub enum ShutdownPhase {
     Draining,
 }
 
-/// Wait for SIGINT (Ctrl-C) or SIGTERM, whichever arrives first.
+/// The SIGINT (Ctrl-C) and SIGTERM that arrive from now on. Listened for once
+/// only: what arrives while nobody waits is delivered to the next who does.
 #[cfg(unix)]
-pub async fn wait_for_signal() {
+pub fn signals() -> impl Stream<Item = ()> + Send + Unpin + 'static {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(s) => s,
+    let listen = |kind, name| match signal(kind) {
+        Ok(mut signal) => stream::poll_fn(move |cx| signal.poll_recv(cx))
+            .inspect(move |()| tracing::info!("{name} received"))
+            .boxed(),
         Err(e) => {
-            tracing::warn!("failed to install SIGTERM handler: {e}; falling back to SIGINT only");
-            let _ = tokio::signal::ctrl_c().await;
-            return;
+            tracing::warn!("failed to install {name} handler: {e}; going on without");
+            stream::pending().boxed()
         }
     };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT received"),
-        _ = sigterm.recv() => tracing::info!("SIGTERM received"),
-    }
+    stream::select(
+        listen(SignalKind::interrupt(), "SIGINT"),
+        listen(SignalKind::terminate(), "SIGTERM"),
+    )
 }
 
-/// On non-Unix platforms (Windows), only Ctrl-C is supported.
-#[cfg(not(unix))]
-pub async fn wait_for_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("Ctrl-C received");
+/// On Windows, only Ctrl-C is supported.
+#[cfg(windows)]
+pub fn signals() -> impl Stream<Item = ()> + Send + Unpin + 'static {
+    match tokio::signal::windows::ctrl_c() {
+        Ok(mut signal) => stream::poll_fn(move |cx| signal.poll_recv(cx))
+            .inspect(|()| tracing::info!("Ctrl-C received"))
+            .boxed(),
+        Err(e) => {
+            tracing::warn!("failed to install Ctrl-C handler: {e}; going on without");
+            stream::pending().boxed()
+        }
+    }
 }
 
 /// How long clients have at least to take what waits for them. After a second
@@ -135,13 +145,14 @@ pub async fn run_shutdown(
     }
 }
 
-/// Run until the first `signal`, and then the `shutdown`. No task ends before the
-/// signal unless something is wrong: the process is of no use without it then,
-/// and the error says which one it was and why.
-pub async fn supervise<const N: usize>(
+/// Run until the first of the `signals`, and then the `shutdown`, which is given
+/// the second. No task ends before the signal unless something is wrong: the
+/// process is of no use without it then, and the error says which one it was and
+/// why.
+pub async fn supervise<const N: usize, F: Future<Output = Result<(), String>>>(
     tasks: [(&'static str, JoinHandle<()>); N],
-    signal: impl Future<Output = ()>,
-    shutdown: impl Future<Output = Result<(), String>>,
+    mut signals: impl Stream<Item = ()> + Send + Unpin + 'static,
+    shutdown: impl FnOnce(BoxFuture<'static, ()>) -> F,
 ) -> Result<(), String> {
     let mut ends = select_all(tasks.map(|(name, task)| {
         Box::pin(async move {
@@ -155,12 +166,13 @@ pub async fn supervise<const N: usize>(
         // The tasks first: a signal must not hide that one has ended.
         biased;
         (why, ..) = &mut ends => return Err(why),
-        _ = signal => {}
+        _ = signals.next() => {}
     }
     // One may have ended since. Once the shutdown has begun, they are free to.
     let ended = ends.now_or_never();
     tracing::info!("shutdown signal received; starting graceful drain");
-    match (ended, shutdown.await) {
+    let second_signal = signals.into_future().map(|_| ()).boxed();
+    match (ended, shutdown(second_signal).await) {
         (Some((why, ..)), Err(e)) => Err(format!("{why}; {e}")),
         (Some((why, ..)), Ok(())) => Err(why),
         (None, end) => end,
@@ -189,6 +201,11 @@ mod tests {
     use crate::test_support::{TwoInFlight, WAIT, routed_request, success, waiting_errors};
 
     const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// So many signals have arrived, and no more will.
+    fn signals(n: usize) -> impl Stream<Item = ()> + Send + Unpin + 'static {
+        stream::iter(vec![(); n]).chain(stream::pending())
+    }
 
     /// The dispatcher's channel is full, so that it learns of the shutdown late.
     #[tokio::test]
@@ -269,6 +286,32 @@ mod tests {
         }
     }
 
+    /// The second one is there before anybody waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn second_signal_that_comes_early_cuts_the_drain_short() {
+        let second = Duration::from_secs(2);
+        for (arrived, status, cancelled) in [(1, 0, 0), (2, 1, 2)] {
+            let mut mux = TwoInFlight::new(|_| {}).await;
+            let (phase_tx, _phase_rx) = watch::channel(ShutdownPhase::Running);
+            let (finish_tx, _) = watch::channel(());
+            let tx = mux.dispatch_tx.clone();
+            let end = tokio::spawn(supervise(
+                [("HTTP server", tokio::spawn(pending()))],
+                signals(arrived),
+                |second_signal| run_shutdown(phase_tx, finish_tx, tx, DEADLINE, second_signal),
+            ));
+            tokio::time::sleep(second).await;
+            assert_eq!(end.is_finished(), arrived == 2);
+            if arrived == 1 {
+                (0..2).for_each(|backend| mux.end(backend, success()));
+            }
+            let end = end.await.unwrap();
+            assert_eq!(exit_status(&end), status, "{end:?}");
+            let forced = mux.metrics.shutdown_force_cancelled_total.get();
+            assert_eq!(forced, cancelled);
+        }
+    }
+
     /// Not even the force-cancel gets through to a dispatcher that hangs.
     #[tokio::test(start_paused = true)]
     async fn second_signal_ends_the_wait_for_a_dispatcher_that_takes_no_events() {
@@ -290,7 +333,7 @@ mod tests {
         let returns = tokio::spawn(async {});
         for (task, reason) in [(panics, "boom"), (returns, "ended")] {
             let tasks = [("first", tokio::spawn(pending())), ("second", task)];
-            let end = supervise(tasks, pending(), ready(Ok(())));
+            let end = supervise(tasks, signals(0), |_| ready(Ok(())));
             let end = tokio::time::timeout(WAIT, end).await.expect("goes on");
             assert_eq!(exit_status(&end), 1);
             let why = end.unwrap_err();
@@ -306,7 +349,7 @@ mod tests {
             while !task.is_finished() {
                 tokio::task::yield_now().await;
             }
-            let end = supervise([("HTTP server", task)], ready(()), ready(Ok(()))).await;
+            let end = supervise([("HTTP server", task)], signals(1), |_| ready(Ok(()))).await;
             assert_eq!(exit_status(&end), 1);
             assert!(end.unwrap_err().contains("boom"));
         }
@@ -320,7 +363,7 @@ mod tests {
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             let task = tokio::spawn(async { stop_rx.await.unwrap() });
             let handle = task.abort_handle();
-            let signal = async {
+            let signal = async move {
                 stop_tx.send(()).unwrap();
                 // Without an await, so that `supervise` is not polled again.
                 while !handle.is_finished() {
@@ -328,11 +371,12 @@ mod tests {
                 }
             };
             let mut drained = false;
-            let shutdown = async {
+            let shutdown = |_| {
                 drained = true;
-                drain
+                ready(drain)
             };
-            let end = supervise([("HTTP server", task)], signal, shutdown).await;
+            let signals = stream::once(signal).boxed();
+            let end = supervise([("HTTP server", task)], signals, shutdown).await;
             assert_eq!(exit_status(&end), 1);
             assert!(end.unwrap_err().contains(reason));
             assert!(drained);
@@ -344,12 +388,12 @@ mod tests {
     async fn task_that_ends_during_the_shutdown_is_no_failure() {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let accept_loop = tokio::spawn(async { stop_rx.await.unwrap() });
-        let shutdown = async {
+        let shutdown = async |_| {
             stop_tx.send(()).unwrap();
             tokio::time::sleep(DEADLINE).await;
             Ok(())
         };
-        let end = supervise([("accept loop", accept_loop)], ready(()), shutdown).await;
+        let end = supervise([("accept loop", accept_loop)], signals(1), shutdown).await;
         assert_eq!(end, Ok(()));
     }
 }
