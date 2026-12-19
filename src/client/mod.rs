@@ -1,6 +1,7 @@
 mod buffer;
 pub mod router;
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,13 +59,15 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 /// was being written, and to close in turn.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Handle a single client WebSocket connection.
+/// Handle a single client WebSocket connection, until it ends or `finish` tells
+/// it to: what waits for the client is still written then.
 pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     ws: WebSocketStream<S>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     config: Arc<Config>,
     metrics: Arc<Metrics>,
     client_addr: std::net::SocketAddr,
+    mut finish: watch::Receiver<()>,
 ) {
     metrics.active_connections.inc();
     let conn_id = ConnId::next();
@@ -77,8 +80,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
     tracing::debug!(client = %client_addr, "client connected");
 
-    // Ends with the code for the Close frame, or without one if the dispatcher
-    // is gone: then the process is shutting down.
+    // Ends with the code for the Close frame.
     let reader = async {
         let mut alive = tokio::time::Instant::now();
         loop {
@@ -99,17 +101,17 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             };
             let msg = match read.await {
                 Ok(Some(Ok(m))) => m,
-                Ok(None) => break Some(CloseCode::Normal),
+                Ok(None) => break CloseCode::Normal,
                 Ok(Some(Err(e))) => {
                     tracing::debug!(client = %client_addr, "ws read error: {e}");
-                    break Some(match e {
+                    break match e {
                         Error::Capacity(_) => CloseCode::Size,
                         _ => CloseCode::Protocol,
-                    });
+                    };
                 }
                 Err(reason) => {
                     tracing::debug!(client = %client_addr, "client given up: {reason}");
-                    break Some(CloseCode::Policy);
+                    break CloseCode::Policy;
                 }
             };
 
@@ -120,7 +122,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
                 Message::Close(_) => {
                     tracing::debug!(client = %client_addr, "client closed connection");
-                    break Some(CloseCode::Normal);
+                    break CloseCode::Normal;
                 }
                 _ => continue,
             };
@@ -154,7 +156,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req)) {
                         if dispatch_tx.send(e.into_inner()).await.is_err() {
                             tracing::error!("dispatcher channel closed");
-                            break None;
+                            break CloseCode::Away;
                         }
                     }
                     continue;
@@ -165,13 +167,13 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         stream_id: StreamId(stream_id),
                     };
                     if dispatch_tx.send(cancel).await.is_err() {
-                        break None;
+                        break CloseCode::Away;
                     }
                     continue;
                 }
                 Ok(ClientMessage::Close) => {
                     tracing::debug!(client = %client_addr, "client sent close");
-                    break Some(CloseCode::Normal);
+                    break CloseCode::Normal;
                 }
                 Err(e) => {
                     tracing::warn!(client = %client_addr, "{e}");
@@ -186,19 +188,23 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             channel.push_text(error.to_json());
         }
     };
-    let code = tokio::select! {
-        code = reader => code,
-        // It ends only if the client was given up.
-        _ = client_writer(&mut ws_sink, &router, &written_tx) => Some(CloseCode::Policy),
+    let code = {
+        let mut writer = pin!(client_writer(&mut ws_sink, &router, &written_tx));
+        let code = tokio::select! {
+            code = reader => code,
+            // It ends only if the client was given up.
+            _ = &mut writer => CloseCode::Policy,
+            _ = finish.changed() => CloseCode::Away,
+        };
+        // The service ends, not this connection alone.
+        if code == CloseCode::Away {
+            router.close();
+            writer.await;
+        }
+        code
     };
-
-    if code.is_none() {
-        router.close();
-        client_writer(&mut ws_sink, &router, &written_tx).await;
-    }
     router.abandon();
     let close = async {
-        let Some(code) = code else { return };
         let reason = "".into();
         let frame = Message::Close(Some(CloseFrame { code, reason }));
         // Fails if the client sent a Close frame. The reply to that one is
@@ -275,13 +281,16 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use futures_util::{FutureExt, Sink};
+    use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, DuplexStream};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc::error::TryRecvError;
+    use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
+    use crate::shutdown::{ShutdownPhase, run_shutdown};
     use crate::test_support::{WAIT, hold_clock, pass, settle};
 
     /// The server's write side is shut down while the client stays connected
@@ -301,7 +310,8 @@ mod tests {
         let (dispatch_tx, mut dispatch_rx) = mpsc::channel(16);
         let config = crate::test_support::config(Vec::new());
         let metrics = Arc::new(Metrics::new().unwrap());
-        let handler = handle_client(ws, dispatch_tx, config, metrics, addr);
+        let (_finish_tx, finish) = watch::channel(());
+        let handler = handle_client(ws, dispatch_tx, config, metrics, addr, finish);
         let handler = tokio::spawn(handler);
 
         let start = r#"{"type":"start","stream_id":"s1","text":"hi"}"#;
@@ -328,7 +338,10 @@ mod tests {
     /// The multiplexer's end of a connection, on a clock that only the test
     /// moves.
     struct Handled {
+        /// Only for `shut_down`: the connection ends with the last real sender.
+        dispatch_tx: mpsc::WeakSender<DispatchEvent>,
         dispatch_rx: mpsc::Receiver<DispatchEvent>,
+        finish_tx: watch::Sender<()>,
         handler: JoinHandle<()>,
         metrics: Arc<Metrics>,
     }
@@ -351,9 +364,13 @@ mod tests {
             let (dispatch_tx, dispatch_rx) = mpsc::channel(16);
             let config = crate::test_support::config(Vec::new());
             let metrics = Arc::new(Metrics::new().unwrap());
-            let handler = handle_client(ws, dispatch_tx, config, metrics.clone(), addr);
+            let (finish_tx, finish) = watch::channel(());
+            let weak_tx = dispatch_tx.downgrade();
+            let handler = handle_client(ws, dispatch_tx, config, metrics.clone(), addr, finish);
             let conn = Self {
+                dispatch_tx: weak_tx,
                 dispatch_rx,
+                finish_tx,
                 handler: tokio::spawn(handler),
                 metrics,
             };
@@ -392,6 +409,39 @@ mod tests {
             took
         }
 
+        /// Begin the shutdown. The test plays the dispatcher, and gets what tells
+        /// the end of the drain. The other two are the second signal, and how the
+        /// shutdown ends and after which time.
+        async fn shut_down(
+            &mut self,
+        ) -> (
+            oneshot::Sender<()>,
+            oneshot::Sender<()>,
+            JoinHandle<(Result<(), String>, Duration)>,
+        ) {
+            let (phase_tx, _) = watch::channel(ShutdownPhase::Running);
+            let (signal_tx, signal_rx) = oneshot::channel();
+            let second_signal = async {
+                if signal_rx.await.is_err() {
+                    pending().await
+                }
+            };
+            let finish_tx = self.finish_tx.clone();
+            let dispatch_tx = self.dispatch_tx.upgrade().unwrap();
+            let since = tokio::time::Instant::now();
+            let shutdown = tokio::spawn(async move {
+                let end =
+                    run_shutdown(phase_tx, finish_tx, dispatch_tx, DEADLINE, second_signal).await;
+                (end, since.elapsed())
+            });
+            let event = self.dispatch_rx.recv().await;
+            let Some(DispatchEvent::BeginShutdown { done_tx }) = event else {
+                panic!("expected the shutdown");
+            };
+            settle().await;
+            (done_tx, signal_tx, shutdown)
+        }
+
         /// The dispatcher was told once, and nothing is held any longer.
         fn assert_ended(&mut self) {
             assert!(self.handler.is_finished(), "the connection is still open");
@@ -414,6 +464,12 @@ mod tests {
                 }
             }
             unreachable!()
+        }
+
+        fn assert_open_after_force_cancel(&mut self) {
+            let event = self.dispatch_rx.try_recv();
+            assert!(matches!(event, Ok(DispatchEvent::ForceCancelAll)));
+            assert!(!self.handler.is_finished());
         }
 
         fn assert_told(&mut self) {
@@ -757,11 +813,126 @@ mod tests {
         conn.dispatch_rx = gone;
         let cancel = r#"{"type":"cancel","stream_id":"s1"}"#;
         client.send(Message::text(cancel)).await.unwrap();
-        let mut frames = 0;
-        while let Some(Ok(_)) = timeout(WAIT, client.next()).await.unwrap() {
-            frames += 1;
+        let rest = conn.rest(&mut client).await;
+        assert_eq!(rest, (1 + 2 * 4, Some(CloseCode::Away)));
+    }
+
+    /// Shorter than any limit of a connection.
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    /// Audio and the `done` wait when the drain is complete. The client takes a
+    /// frame each second.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_until_a_slow_reader_has_everything() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        queue_frames(&req);
+        req.channel.push_terminal(&req.stream_id, "done".into());
+        let (drained, _signal, shutdown) = conn.shut_down().await;
+        conn.assert_open();
+        drained.send(()).unwrap();
+        for n in 0..1 + 2 * 4 {
+            pass(1).await;
+            assert!(!shutdown.is_finished(), "after {n} frames");
+            let msg = timeout(WAIT, client.next()).await.unwrap();
+            assert!(msg.unwrap().unwrap() != "done".into(), "after {n} frames");
         }
-        assert_eq!(frames, 1 + 2 * 4);
+        let done = timeout(WAIT, client.next()).await.unwrap();
+        assert_eq!(done.unwrap().unwrap(), "done".into());
+        assert!(!shutdown.is_finished());
+        assert_eq!(conn.rest(&mut client).await, (0, Some(CloseCode::Away)));
+        settle().await;
+        assert_eq!(shutdown.await.unwrap().0, Ok(()));
+        conn.assert_told();
+    }
+
+    /// It is not read from any more, but may answer the Close frame or not.
+    #[tokio::test(start_paused = true)]
+    async fn idle_client_is_told_of_the_shutdown_when_the_drain_is_complete() {
+        for (answers, limit) in [(true, Duration::ZERO), (false, CLOSE_TIMEOUT)] {
+            let (mut conn, mut client) = Handled::connect().await;
+            let (drained, _signal, shutdown) = conn.shut_down().await;
+            pass(5).await;
+            conn.assert_open();
+            drained.send(()).unwrap();
+            settle().await;
+            if answers {
+                assert_eq!(conn.rest(&mut client).await, (0, Some(CloseCode::Away)));
+                settle().await;
+            } else {
+                assert!(!shutdown.is_finished(), "did not wait for the answer");
+                pass(1).await;
+            }
+            assert!(shutdown.is_finished());
+            let (end, took) = shutdown.await.unwrap();
+            assert_eq!((end, took), (Ok(()), Duration::from_secs(5) + limit));
+            conn.assert_told();
+            conn.assert_ended();
+        }
+    }
+
+    /// The limit is what is left until the deadline, and half a second if that is
+    /// less or a second signal comes. All times are in ms.
+    #[tokio::test(start_paused = true)]
+    async fn client_that_takes_nothing_holds_the_shutdown_up_to_a_limit() {
+        for (label, drained_at, signal_at, end_at) in [
+            ("early drain", Some(1_000), None, 20_000),
+            ("late drain", Some(19_800), None, 20_300),
+            ("deadline", None, None, 20_500),
+            ("signal in the drain", None, Some(3_000), 3_500),
+            ("signal after the drain", Some(1_000), Some(3_000), 3_500),
+            (
+                "signal just before the end",
+                Some(1_000),
+                Some(19_800),
+                20_000,
+            ),
+        ] {
+            let (mut conn, mut client) = Handled::connect().await;
+            let req = conn.start(&mut client).await;
+            queue_frames(&req);
+            let (drained, signal, shutdown) = conn.shut_down().await;
+            let (mut drained, mut signal) = (Some(drained), Some(signal));
+            for now in (0..end_at).step_by(100) {
+                if drained_at == Some(now) {
+                    drained.take().unwrap().send(()).unwrap();
+                }
+                if signal_at == Some(now) {
+                    signal.take().unwrap().send(()).unwrap();
+                }
+                settle().await;
+                // The dispatcher handles the force-cancel, if there is one.
+                while conn.dispatch_rx.try_recv().is_ok() {}
+                settle().await;
+                assert!(!shutdown.is_finished(), "{label}: ended at {now}");
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+            settle().await;
+            assert!(shutdown.is_finished(), "{label}: goes on");
+            let (end, _) = shutdown.await.unwrap();
+            let why = end.unwrap_err();
+            assert!(why.contains("still open: 1"), "{label}: {why}");
+            assert_eq!(why.contains("cut short"), drained_at.is_none(), "{why}");
+            drop(client);
+        }
+    }
+
+    /// The dispatcher takes its time for the force-cancel.
+    #[tokio::test(start_paused = true)]
+    async fn errors_of_a_force_cancel_go_ahead_of_the_goodbye() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        let (_drained, signal, shutdown) = conn.shut_down().await;
+        signal.send(()).unwrap();
+        settle().await;
+        conn.assert_open_after_force_cancel();
+        req.channel.push_terminal(&req.stream_id, "error".into());
+        while conn.dispatch_rx.try_recv().is_ok() {}
+        // The acknowledgment and the error.
+        assert_eq!(conn.rest(&mut client).await, (2, Some(CloseCode::Away)));
+        settle().await;
+        let why = shutdown.await.unwrap().0.unwrap_err();
+        assert!(!why.contains("open"), "{why}");
     }
 
     /// Reading is what makes the client answer a Ping.

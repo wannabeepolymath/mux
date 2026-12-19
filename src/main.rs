@@ -90,6 +90,7 @@ async fn main() {
     };
 
     let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+    let (finish_tx, finish_rx) = watch::channel(());
 
     let dispatcher = Dispatcher::new(config.clone(), metrics.clone());
     let dispatch_tx = dispatcher.sender();
@@ -109,6 +110,7 @@ async fn main() {
         config.clone(),
         metrics.clone(),
         phase_rx.clone(),
+        finish_rx,
     ));
 
     let tasks = [
@@ -118,6 +120,7 @@ async fn main() {
     ];
     let shutdown = run_shutdown(
         phase_tx,
+        finish_tx,
         dispatch_tx,
         config.shutdown_timeout,
         // Awaited only after the first signal, so this waits for the second.

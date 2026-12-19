@@ -78,13 +78,15 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(128)
 }
 
-/// Accept client WebSocket connections and spawn a handler for each.
+/// Accept client WebSocket connections and spawn a handler for each. Every
+/// connection holds a clone of `finish_rx` until it has ended.
 pub async fn run_server(
     listener: TcpListener,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     config: Arc<Config>,
     metrics: Arc<Metrics>,
     mut phase_rx: watch::Receiver<ShutdownPhase>,
+    finish_rx: watch::Receiver<()>,
 ) {
     tracing::info!("WebSocket server listening on {}", config.listen_addr);
 
@@ -120,14 +122,20 @@ pub async fn run_server(
                 let dispatch_tx = dispatch_tx.clone();
                 let config = config.clone();
                 let metrics = metrics.clone();
+                let mut finish = finish_rx.clone();
 
                 tokio::spawn(async move {
                     let _slot = slot;
                     let handshake = accept_async_with_config(tcp_stream, Some(websocket_config()));
-                    match timeout_at(handshake_end, handshake).await {
+                    let handshake = tokio::select! {
+                        done = timeout_at(handshake_end, handshake) => done,
+                        _ = finish.changed() => return,
+                    };
+                    match handshake {
                         // It polls the handshake first, even when the time is over.
                         Ok(Ok(ws)) if Instant::now() < handshake_end => {
-                            client::handle_client(ws, dispatch_tx, config, metrics, addr).await;
+                            client::handle_client(ws, dispatch_tx, config, metrics, addr, finish)
+                                .await;
                         }
                         Ok(Err(e)) => {
                             tracing::debug!(client = %addr, "ws handshake failed: {e}");
@@ -707,6 +715,63 @@ mod tests {
         drained.await.unwrap();
     }
 
+    /// The whole shutdown, with a client that is served, one that is idle and one
+    /// that never got to its handshake.
+    #[tokio::test]
+    async fn shutdown_ends_when_every_client_has_been_told_goodbye() {
+        let mux = spawn_mux(1).await;
+        let mut busy = TestClient::connect(mux.addr).await;
+        let mut idle = TestClient::connect(mux.addr).await;
+        let mut silent = TcpStream::connect(mux.addr).await.unwrap();
+        busy.start("s1", "a until:drained a").await;
+        busy.expect_text("queued").await;
+        mux.started("a until:drained a").await;
+        mux.wait_for(|h| h.active_connections == 2).await;
+
+        let begun = Instant::now();
+        let shutdown = mux.shut_down(std::future::pending());
+        mux.wait_for_draining().await;
+        for client in [&mut idle, &mut busy] {
+            client.start("s2", "late").await;
+            let err = client.expect_text("error").await;
+            assert_eq!(err["stream_id"], "s2");
+            assert_eq!(err["message"], "server shutting down");
+        }
+        a_while().await;
+        assert!(!shutdown.is_finished(), "a stream is in flight");
+
+        mux.release("drained");
+        assert_done(&busy.finish(1).await["s1"], "a", 2);
+        for client in [&mut busy, &mut idle] {
+            assert_eq!(client.close_code().await, Some(1001));
+            assert!(client.is_closed_soon().await);
+        }
+        let read = tokio::time::timeout(WAIT, silent.read(&mut [0])).await;
+        assert_eq!(read.expect("still open").unwrap_or(0), 0);
+        assert_eq!(shutdown.await.unwrap(), Ok(()));
+        assert!(begun.elapsed() < Duration::from_secs(2), "waited for more");
+    }
+
+    #[tokio::test]
+    async fn client_of_a_stream_cut_short_gets_the_error_and_then_goodbye() {
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        c.start("s1", "a until:never").await;
+        c.expect_text("queued").await;
+        mux.started("a until:never").await;
+        let shutdown = mux.shut_down(std::future::ready(()));
+        let s1 = c.finish(1).await.remove("s1").unwrap();
+        let message = s1.terminal["message"].as_str().unwrap();
+        assert!(message.contains("shutting down"), "{message}");
+        assert_eq!(c.close_code().await, Some(1001));
+        assert!(c.is_closed_soon().await);
+        let why = shutdown.await.unwrap().unwrap_err();
+        assert!(
+            why.contains("second signal") && !why.contains("open"),
+            "{why}"
+        );
+    }
+
     /// A `start` for stream "s1" whose message has this many bytes. Its text is
     /// one word.
     fn start_of(bytes: usize) -> String {
@@ -1027,12 +1092,14 @@ mod tests {
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+        let (_finish_tx, finish_rx) = watch::channel(());
         let server = run_server(
             listener,
             dispatch_tx,
             config(Vec::new()),
             metrics.clone(),
             phase_rx,
+            finish_rx,
         );
         tokio::pin!(server);
         let runtime = tokio::runtime::Handle::current().metrics();
@@ -1178,7 +1245,9 @@ mod tests {
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
-        let server = run_server(broken, dispatch_tx, config(Vec::new()), metrics, phase_rx);
+        let (_finish_tx, finish_rx) = watch::channel(());
+        let config = config(Vec::new());
+        let server = run_server(broken, dispatch_tx, config, metrics, phase_rx, finish_rx);
         let server = tokio::spawn(server);
         settle().await;
         for _ in 0..350 {

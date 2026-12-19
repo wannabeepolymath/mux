@@ -2,11 +2,13 @@
 //! sequence main runs after a signal is received. See
 //! `docs/superpowers/specs/2026-05-19-graceful-shutdown-design.md`.
 
+use std::pin::pin;
 use std::time::Duration;
 
-use futures_util::future::select_all;
+use futures_util::future::{FusedFuture, FutureExt, select_all};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::dispatch::DispatchEvent;
 
@@ -41,44 +43,96 @@ pub async fn wait_for_signal() {
     tracing::info!("Ctrl-C received");
 }
 
-/// How long clients get to receive the errors of a force-cancel.
+/// How long clients have at least to take what waits for them. After a second
+/// signal they have no more than this.
 const FLUSH_TIME: Duration = Duration::from_millis(500);
 
+/// Tell the dispatcher of the shutdown, and then everybody else. Returns what
+/// receives the end of the drain, or nothing if the dispatcher is gone.
+pub async fn begin_drain(
+    phase_tx: &watch::Sender<ShutdownPhase>,
+    dispatch_tx: &mpsc::Sender<DispatchEvent>,
+) -> Option<oneshot::Receiver<()>> {
+    let (done_tx, done_rx) = oneshot::channel();
+    let begin = DispatchEvent::BeginShutdown { done_tx };
+    dispatch_tx.send(begin).await.ok()?;
+    // Only now: whoever sees it can rely on every later start being refused.
+    phase_tx.send_replace(ShutdownPhase::Draining);
+    Some(done_rx)
+}
+
+const DISPATCHER_GONE: &str = "the dispatcher was gone";
+
+/// Force-cancel the streams that are left. Returns when the last frames for
+/// their clients are queued, or after `FLUSH_TIME`: a dispatcher that hangs may
+/// have left its channel full. The result is why the drain was not completed.
+async fn cut_short(dispatch_tx: &mpsc::Sender<DispatchEvent>, by: String) -> String {
+    tracing::warn!("drain cut short by {by}; force-cancelling");
+    let handled = async {
+        dispatch_tx.send(DispatchEvent::ForceCancelAll).await?;
+        // It takes its events in order, so its answer shows that it is done.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let query = DispatchEvent::QueryHealth(reply_tx);
+        dispatch_tx.send(query).await?;
+        let _ = reply_rx.await;
+        Ok::<_, mpsc::error::SendError<_>>(())
+    };
+    match tokio::time::timeout(FLUSH_TIME, handled).await {
+        Ok(Err(_)) => DISPATCHER_GONE.to_owned(),
+        _ => format!("the drain was cut short by {by}"),
+    }
+}
+
 /// Run the full shutdown sequence after a signal has been observed.
-/// Sends BeginShutdown to the dispatcher, flips the phase to Draining and waits
-/// for the end of the drain. If the timeout or a second signal comes first,
-/// force-cancels what is left. Returns why the drain was not completed, if so.
+///
+/// First the streams: begins the drain and waits for its end. If the timeout or
+/// a second signal comes first, force-cancels what is left. Then the clients:
+/// `finish_tx` tells their connections to write out what waits and to end. Each
+/// holds a receiver of it until then. What is left of the timeout is for them.
+///
+/// Returns why the drain or a connection was not completed, if so.
 pub async fn run_shutdown(
     phase_tx: watch::Sender<ShutdownPhase>,
+    finish_tx: watch::Sender<()>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     timeout: Duration,
     second_signal: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    let gone = || "the dispatcher was gone".to_owned();
-    let (done_tx, done_rx) = oneshot::channel();
-    let drain = async {
-        let begin = DispatchEvent::BeginShutdown { done_tx };
-        dispatch_tx.send(begin).await.map_err(|_| gone())?;
-        // Only now: whoever sees it can rely on every later start being refused.
-        let _ = phase_tx.send(ShutdownPhase::Draining);
-        done_rx.await.map_err(|_| gone())
-    };
-    let cut_short_by = tokio::select! {
+    let begun = Instant::now();
+    // Fused, as it is polled again after it came.
+    let mut second_signal = pin!(second_signal.fuse());
+    let drain = async { begin_drain(&phase_tx, &dispatch_tx).await?.await.ok() };
+    let drained = tokio::select! {
         biased;
-        drained = drain => return drained,
-        _ = second_signal => "a second signal".to_owned(),
-        _ = tokio::time::sleep(timeout) => format!("the deadline of {timeout:?}"),
+        drained = drain => drained.ok_or(DISPATCHER_GONE.to_owned()),
+        _ = &mut second_signal => {
+            Err(cut_short(&dispatch_tx, "a second signal".to_owned()).await)
+        }
+        _ = tokio::time::sleep(timeout) => {
+            Err(cut_short(&dispatch_tx, format!("the deadline of {timeout:?}")).await)
+        }
     };
 
-    tracing::warn!("drain cut short by {cut_short_by}; force-cancelling");
-    let force_cancel = dispatch_tx.send(DispatchEvent::ForceCancelAll);
-    // With a limit, as a dispatcher that hangs may have left its channel full.
-    if let Ok(Err(_)) = tokio::time::timeout(FLUSH_TIME, force_cancel).await {
-        return Err(gone());
+    // Again, for the accept loop: a drain that was cut short may not have got to
+    // it. From here on no connection is added.
+    phase_tx.send_replace(ShutdownPhase::Draining);
+    finish_tx.send_replace(());
+    let left = match second_signal.is_terminated() {
+        true => FLUSH_TIME,
+        false => timeout.saturating_sub(begun.elapsed()).max(FLUSH_TIME),
+    };
+    tokio::select! {
+        _ = finish_tx.closed() => {}
+        _ = tokio::time::sleep(left) => {}
+        _ = async { second_signal.await; tokio::time::sleep(FLUSH_TIME).await } => {}
     }
-    // Grace window so client_writer drains the just-pushed error frames.
-    tokio::time::sleep(FLUSH_TIME).await;
-    Err(format!("the drain was cut short by {cut_short_by}"))
+    match finish_tx.receiver_count() {
+        0 => drained,
+        open => {
+            let why = drained.err().map_or_else(String::new, |why| why + "; ");
+            Err(format!("{why}client connections still open: {open}"))
+        }
+    }
 }
 
 /// Run until the first `signal`, and then the `shutdown`. No task ends before the
@@ -120,8 +174,6 @@ pub fn exit_status(end: &Result<(), String>) -> i32 {
 mod tests {
     use std::future::{pending, ready};
 
-    use tokio::time::Instant;
-
     use super::*;
     use crate::test_support::{TwoInFlight, WAIT, routed_request, success, waiting_errors};
 
@@ -134,8 +186,9 @@ mod tests {
         let query = || DispatchEvent::QueryHealth(oneshot::channel().0);
         while mux.dispatch_tx.try_send(query()).is_ok() {}
         let (phase_tx, mut phase_rx) = watch::channel(ShutdownPhase::Running);
+        let (finish_tx, _) = watch::channel(());
         let tx = mux.dispatch_tx.clone();
-        let mut shutdown = Box::pin(run_shutdown(phase_tx, tx, DEADLINE, pending()));
+        let mut shutdown = Box::pin(run_shutdown(phase_tx, finish_tx, tx, DEADLINE, pending()));
         assert!(futures_util::poll!(&mut shutdown).is_pending());
         assert_eq!(*phase_rx.borrow(), ShutdownPhase::Running);
 
@@ -161,14 +214,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_a_completed_drain_ends_with_status_0() {
         let second = Duration::from_secs(2);
-        let pause = Duration::from_millis(500);
-        // How it ends, when, with which status, and what the reason names.
-        for (ending, after, status, reason) in [
-            ("drained", second, 0, ""),
-            ("deadline", DEADLINE + pause, 1, "deadline"),
-            ("second signal", second + pause, 1, "second signal"),
-            ("dispatcher dies", second, 1, "dispatcher"),
-            ("dispatcher is dead", Duration::ZERO, 1, "dispatcher"),
+        // How it ends, when, with which status, what the reason names, and how
+        // many streams are cancelled. There are no clients to wait for.
+        for (ending, after, status, reason, cancelled) in [
+            ("drained", second, 0, "", 0),
+            ("deadline", DEADLINE, 1, "deadline", 2),
+            ("second signal", second, 1, "second signal", 2),
+            ("dispatcher dies", second, 1, "dispatcher", 0),
+            ("dispatcher is dead", Duration::ZERO, 1, "dispatcher", 0),
         ] {
             let mut mux = TwoInFlight::new(|_| {}).await;
             if ending == "dispatcher is dead" {
@@ -176,12 +229,13 @@ mod tests {
                 mux.dispatch_tx.closed().await;
             }
             let (phase_tx, _phase_rx) = watch::channel(ShutdownPhase::Running);
+            let (finish_tx, _) = watch::channel(());
             let (signal_tx, signal_rx) = oneshot::channel::<()>();
             let second_signal = async { signal_rx.await.unwrap() };
             let begin = Instant::now();
             let tx = mux.dispatch_tx.clone();
             let shutdown = tokio::spawn(async move {
-                let end = run_shutdown(phase_tx, tx, DEADLINE, second_signal).await;
+                let end = run_shutdown(phase_tx, finish_tx, tx, DEADLINE, second_signal).await;
                 (end, begin.elapsed())
             });
             tokio::time::sleep(second).await;
@@ -195,10 +249,12 @@ mod tests {
             assert_eq!(exit_status(&end), status, "{ending}: {end:?}");
             assert!(end.err().unwrap_or_default().contains(reason), "{ending}");
             let late = took.saturating_sub(after);
-            assert!(took >= after && late < pause, "{ending}: after {took:?}");
+            assert!(
+                took >= after && late < FLUSH_TIME,
+                "{ending}: after {took:?}"
+            );
             let forced = mux.metrics.shutdown_force_cancelled_total.get();
-            let expected = if after.subsec_millis() == 500 { 2 } else { 0 };
-            assert_eq!(forced, expected, "{ending}");
+            assert_eq!(forced, cancelled, "{ending}");
         }
     }
 
@@ -208,10 +264,13 @@ mod tests {
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
         let filler = DispatchEvent::ForceCancelAll;
         dispatch_tx.try_send(filler).ok().unwrap();
-        let (phase_tx, _phase_rx) = watch::channel(ShutdownPhase::Running);
-        let shutdown = run_shutdown(phase_tx, dispatch_tx, DEADLINE, ready(()));
+        let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+        let (finish_tx, _) = watch::channel(());
+        let shutdown = run_shutdown(phase_tx, finish_tx, dispatch_tx, DEADLINE, ready(()));
         let end = tokio::time::timeout(WAIT, shutdown).await;
         assert_eq!(exit_status(&end.expect("still waits")), 1);
+        // The accept loop has to end all the same.
+        assert_eq!(*phase_rx.borrow(), ShutdownPhase::Draining);
     }
 
     #[tokio::test(start_paused = true)]

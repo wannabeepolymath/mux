@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -23,7 +24,7 @@ use crate::dispatch::{DispatchEvent, Dispatcher, PendingRequest};
 use crate::forward::{ForwardOutcome, ForwardResult};
 use crate::health::HealthSnapshot;
 use crate::metrics::Metrics;
-use crate::shutdown::ShutdownPhase;
+use crate::shutdown::{ShutdownPhase, begin_drain, run_shutdown};
 use crate::types::{BackendId, ConnId, RequestId, StreamId};
 
 /// How long the helpers wait for something that must happen. Only a failing
@@ -438,6 +439,8 @@ pub struct Mux {
     pub backends: Vec<FakeBackend>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     phase_tx: watch::Sender<ShutdownPhase>,
+    finish_tx: watch::Sender<()>,
+    shutdown_timeout: Duration,
 }
 
 impl Mux {
@@ -462,17 +465,21 @@ impl Mux {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+        let (finish_tx, finish_rx) = watch::channel(());
         let mux = Self {
             addr: listener.local_addr().unwrap(),
             metrics: metrics.clone(),
             backends: Vec::new(),
             dispatch_tx: dispatch_tx.clone(),
             phase_tx: phase_tx.clone(),
+            finish_tx,
+            shutdown_timeout: config.shutdown_timeout,
         };
         tokio::spawn(async move {
             // Held for the server's lifetime: a closed phase channel would spin it.
             let _phase_tx = phase_tx;
-            crate::server::run_server(listener, dispatch_tx, config, metrics, phase_rx).await;
+            crate::server::run_server(listener, dispatch_tx, config, metrics, phase_rx, finish_rx)
+                .await;
         });
         mux
     }
@@ -526,11 +533,31 @@ impl Mux {
     /// Begin a shutdown as `run_shutdown` does. Whatever a client sends after
     /// this returns reaches the dispatcher after it.
     pub async fn begin_shutdown(&self) -> oneshot::Receiver<()> {
-        self.phase_tx.send(ShutdownPhase::Draining).unwrap();
-        let (done_tx, done_rx) = oneshot::channel();
-        let begin = DispatchEvent::BeginShutdown { done_tx };
-        self.dispatch_tx.send(begin).await.ok().unwrap();
-        done_rx
+        begin_drain(&self.phase_tx, &self.dispatch_tx)
+            .await
+            .unwrap()
+    }
+
+    /// Shut down as `main` does after the first signal.
+    pub fn shut_down(
+        &self,
+        second_signal: impl Future<Output = ()> + Send + 'static,
+    ) -> JoinHandle<Result<(), String>> {
+        tokio::spawn(run_shutdown(
+            self.phase_tx.clone(),
+            self.finish_tx.clone(),
+            self.dispatch_tx.clone(),
+            self.shutdown_timeout,
+            second_signal,
+        ))
+    }
+
+    /// Wait until the shutdown is published. The dispatcher knows of it then.
+    pub async fn wait_for_draining(&self) {
+        let mut phase_rx = self.phase_tx.subscribe();
+        let draining = phase_rx.wait_for(|phase| *phase == ShutdownPhase::Draining);
+        let in_time = tokio::time::timeout(WAIT, draining).await;
+        in_time.expect("no shutdown").unwrap();
     }
 
     /// The shutdown deadline is over.
