@@ -9,7 +9,7 @@ use crate::types::{RequestId, StreamId};
 
 use super::buffer::{StreamBuffer, StreamEvent};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct RouterState {
     /// Frames that name no stream, sent ahead of any stream's. A frame that
     /// names one goes through its buffer, or it would overtake earlier ones.
@@ -18,6 +18,16 @@ pub(crate) struct RouterState {
     pub streams: HashMap<StreamId, StreamBuffer>,
     pub drain_order: VecDeque<StreamId>,
     pub closed: bool,
+}
+
+impl RouterState {
+    /// Close, and drop every frame that waits: the client will not read them.
+    fn abandon(&mut self) {
+        *self = Self {
+            closed: true,
+            ..Self::default()
+        };
+    }
 }
 
 #[derive(Debug)]
@@ -43,12 +53,7 @@ pub enum WriteWork {
 impl BinaryRouter {
     pub fn new(cap_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(RouterState {
-                text: VecDeque::new(),
-                streams: HashMap::new(),
-                drain_order: VecDeque::new(),
-                closed: false,
-            }),
+            state: Mutex::default(),
             notify: Notify::new(),
             cap_bytes,
         })
@@ -100,6 +105,12 @@ impl BinaryRouter {
             let mut s = self.state.lock().expect("router mutex poisoned");
             s.closed = true;
         }
+        self.notify.notify_one();
+    }
+
+    /// Close without sending what still waits: the client is gone.
+    pub fn abandon(&self) {
+        self.state.lock().expect("router mutex poisoned").abandon();
         self.notify.notify_one();
     }
 }

@@ -2,11 +2,12 @@ mod buffer;
 pub mod router;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -19,9 +20,14 @@ use crate::types::{ConnId, RequestId, StreamId};
 
 use router::{BinaryRouter, ClientChannel, WriteWork};
 
+/// How long the write of one frame to a client may take. A client that takes
+/// longer is gone or stuck: a usual chunk, 1.6 s of audio, needs 3.2 s at half
+/// the speed of playback.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Handle a single client WebSocket connection.
-pub async fn handle_client(
-    ws: WebSocketStream<TcpStream>,
+pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    ws: WebSocketStream<S>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     config: Arc<Config>,
     metrics: Arc<Metrics>,
@@ -41,7 +47,8 @@ pub async fn handle_client(
     loop {
         let msg_result = tokio::select! {
             msg_result = ws_stream.next() => msg_result,
-            // Only a failed write ends the writer before the router is closed.
+            // Until the router is closed below, the writer ends only if the
+            // client was given up.
             _ = &mut writer_handle => break,
         };
         let msg = match msg_result {
@@ -149,31 +156,38 @@ pub async fn handle_client(
 }
 
 /// Dedicated writer task: drains the BinaryRouter and writes frames to the WS.
-async fn client_writer(
-    mut sink: futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>,
+/// Ends early if the client is gone.
+async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut sink: futures_util::stream::SplitSink<WebSocketStream<S>, Message>,
     router: Arc<BinaryRouter>,
 ) {
     while let Some(work) = router.next_work().await {
         let msg = match work {
-            WriteWork::Text(t) => Message::Text(t.into()),
+            WriteWork::Text(t) | WriteWork::Terminal(t) => Message::Text(t.into()),
             WriteWork::Chunk(b) => Message::Binary(b),
-            WriteWork::Terminal(t) => Message::Text(t.into()),
         };
 
-        if let Err(e) = sink.send(msg).await {
-            tracing::debug!("client write error: {e}");
-            router.close();
-            break;
-        }
+        let error = match timeout(WRITE_TIMEOUT, sink.send(msg)).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("frame not taken in {WRITE_TIMEOUT:?}"),
+        };
+        tracing::debug!("client write error: {error}");
+        router.abandon();
+        break;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::net::TcpListener;
-    use tokio::time::timeout;
+    use bytes::Bytes;
+    use tokio::io::DuplexStream;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use crate::test_support::{WAIT, hold_clock, pass, settle};
 
     /// The server's write side is shut down while the client stays connected
     /// and silent, so only the failed write can end the connection.
@@ -212,5 +226,127 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    type Client = WebSocketStream<DuplexStream>;
+
+    /// The multiplexer's end of a connection, on a clock that only the test
+    /// moves.
+    struct Handled {
+        dispatch_rx: mpsc::Receiver<DispatchEvent>,
+        handler: JoinHandle<()>,
+        metrics: Arc<Metrics>,
+    }
+
+    impl Handled {
+        /// Connected by a pipe that holds less than one chunk. The kernel would
+        /// need real time to deliver, and hold an amount of its own choice.
+        async fn connect() -> (Self, Client) {
+            hold_clock();
+            let (client, server) = tokio::io::duplex(1 << 14);
+            let (client, ws) = tokio::join!(
+                WebSocketStream::from_raw_socket(client, Role::Client, None),
+                WebSocketStream::from_raw_socket(server, Role::Server, None)
+            );
+            let addr = "127.0.0.1:1".parse().unwrap();
+            let (dispatch_tx, dispatch_rx) = mpsc::channel(16);
+            let config = crate::test_support::config(Vec::new());
+            let metrics = Arc::new(Metrics::new().unwrap());
+            let handler = handle_client(ws, dispatch_tx, config, metrics.clone(), addr);
+            let conn = Self {
+                dispatch_rx,
+                handler: tokio::spawn(handler),
+                metrics,
+            };
+            settle().await;
+            (conn, client)
+        }
+
+        /// Take the request for a stream that the client starts, and
+        /// acknowledge it.
+        async fn start(&mut self, client: &mut Client) -> PendingRequest {
+            let start = r#"{"type":"start","stream_id":"s1","text":"hi"}"#;
+            client.send(Message::text(start)).await.unwrap();
+            let Some(DispatchEvent::NewRequest(req)) = self.dispatch_rx.recv().await else {
+                panic!("expected the request");
+            };
+            req.channel
+                .open(&req.stream_id, req.request_id, "ack".into());
+            req
+        }
+
+        /// Let time pass until the dispatcher is told that the client is gone,
+        /// and check that the connection ends then. Returns how long it took.
+        async fn given_up(&mut self) -> Duration {
+            let since = tokio::time::Instant::now();
+            while self.dispatch_rx.try_recv().is_err() {
+                assert!(since.elapsed() < 10 * WRITE_TIMEOUT, "never given up");
+                pass(1).await;
+            }
+            let took = since.elapsed();
+            settle().await;
+            assert!(self.handler.is_finished(), "the connection is still open");
+            assert_eq!(self.metrics.active_connections.get(), 0);
+            took
+        }
+
+        fn assert_open(&mut self) {
+            assert!(self.dispatch_rx.try_recv().is_err(), "given up");
+            assert!(!self.handler.is_finished());
+        }
+    }
+
+    /// The clock moves in seconds, and one more may be over when it is noticed.
+    fn assert_took(took: Duration, limit: Duration) {
+        let late = limit + Duration::from_secs(1);
+        assert!((limit..=late).contains(&took), "{took:?}, not {limit:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_that_stops_reading_is_given_up() {
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        let chunk = Bytes::from(vec![0; 60_000]);
+        for _ in 0..4 {
+            req.channel
+                .push_chunk(&req.stream_id, req.request_id, chunk.clone());
+        }
+        settle().await;
+        assert_took(conn.given_up().await, WRITE_TIMEOUT);
+        // `req` still holds the channel, as an attempt that is discarded does.
+        assert!(chunk.is_unique(), "the unsent audio is still in memory");
+        drop(req);
+    }
+
+    /// Almost too slow, for much longer than the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn slow_but_steady_client_receives_everything_in_order() {
+        const CHUNKS: u8 = 15;
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        let push = |n| {
+            let chunk = vec![n; 40_000].into();
+            req.channel
+                .push_chunk(&req.stream_id, req.request_id, chunk);
+        };
+        let mut chunks = 0..CHUNKS;
+        chunks.by_ref().take(5).for_each(push);
+        let mut received = Vec::new();
+        for _ in 0..CHUNKS {
+            pass(WRITE_TIMEOUT.as_secs() - 1).await;
+            let chunk = loop {
+                match timeout(WAIT, client.next()).await.unwrap() {
+                    Some(Ok(Message::Binary(chunk))) => break chunk,
+                    Some(Ok(Message::Text(_))) if received.is_empty() => {}
+                    other => panic!("{other:?} after {received:?}"),
+                }
+            };
+            assert_eq!(chunk.len(), 40_000);
+            received.push(chunk[0]);
+            chunks.next().into_iter().for_each(push);
+        }
+        assert_eq!(received, Vec::from_iter(0..CHUNKS));
+        assert_eq!(conn.metrics.backpressure_drops_total.get(), 0);
+        conn.assert_open();
     }
 }

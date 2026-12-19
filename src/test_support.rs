@@ -47,6 +47,38 @@ pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
     })
 }
 
+/// Keep the runtime busy for the rest of the test. A paused clock then moves
+/// only when the test moves it, however long the kernel takes to deliver. A
+/// test that takes longer than `WAIT` in real time is stuck: the clock then runs
+/// by itself again, and the timeouts end the test.
+pub fn hold_clock() {
+    let since = Instant::now();
+    tokio::spawn(async move {
+        while since.elapsed() < WAIT {
+            tokio::task::yield_now().await;
+        }
+    });
+}
+
+/// Let time pass on a clock held by `hold_clock`. After each second everybody
+/// gets to react to it, over the network too.
+pub async fn pass(seconds: u64) {
+    for _ in 0..seconds {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+    }
+}
+
+/// Let everybody handle what has been sent and what is due.
+pub async fn settle() {
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_micros(250));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 /// A request for stream "s1" of a new connection, with no retries.
 pub fn request() -> PendingRequest {
     let metrics = Arc::new(Metrics::new().unwrap());
