@@ -20,8 +20,8 @@ use super::buffer::{StreamBuffer, StreamEvent};
 /// buffered alone.)
 const PAUSE_READING: usize = 64;
 
-/// Most frames that may wait for one client, not counting audio. One that lets
-/// this many wait does not read them, and is given up.
+/// With this many waiting frames, not counting audio, a client is given up: it
+/// does not read them.
 ///
 /// A client that reads cannot get here. Its last message is read when at most
 /// 63 frames wait. The dispatcher may have 257 earlier ones ahead of it: 256 in
@@ -172,19 +172,19 @@ impl ClientChannel {
     }
 
     /// Count a frame that is not audio, for the caller to add. `None` if there
-    /// is no client to send it to, or it is given up because too many wait.
+    /// is no client to send it to, or it is given up because of this frame.
     fn count_frame(&self) -> Option<MutexGuard<'_, RouterState>> {
         let mut s = self.router.state.lock().expect("router mutex poisoned");
         if s.closed {
             return None;
         }
+        s.waiting += 1;
         if s.waiting == MAX_WAITING {
             tracing::warn!("client does not read its replies: closing the connection");
             s.abandon();
             self.router.notify.notify_one();
             return None;
         }
-        s.waiting += 1;
         Some(s)
     }
 
@@ -429,21 +429,22 @@ mod tests {
         }
     }
 
-    /// The last one that fits is still kept. One more, of any kind, and the
-    /// client is not reading: nothing is kept for it any longer.
+    /// One below the bound, all are kept. With one more, of any kind, the client
+    /// is not reading: nothing is kept for it any longer.
     #[tokio::test]
     async fn waiting_frames_are_bounded() {
-        for one_too_many in 0..3 {
+        for last in 0..3 {
             let (r, c) = mk();
             let sid = open(&r, &c, "s1").await;
             c.push_chunk(&sid, REQ, Bytes::from_static(b"a"));
-            (0..MAX_WAITING).for_each(|n| push_nth(&c, n));
-            assert!(matches!(r.next_work().await, Some(WriteWork::Text(t)) if t == "0"));
-            push_nth(&c, MAX_WAITING);
-            assert_eq!(c.waiting(), MAX_WAITING);
+            (1..MAX_WAITING).for_each(|n| push_nth(&c, 3 * n));
+            assert!(matches!(r.next_work().await, Some(WriteWork::Text(t)) if t == "3"));
+            push_nth(&c, 1);
+            assert_eq!(c.waiting(), MAX_WAITING - 1);
             assert!(!r.state.lock().unwrap().closed);
 
-            push_nth(&c, 3000 + one_too_many);
+            push_nth(&c, 3000 + last);
+            assert!(r.state.lock().unwrap().closed);
             assert!(drain(&r).await.is_empty());
         }
     }
