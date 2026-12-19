@@ -143,16 +143,27 @@ pub async fn supervise<const N: usize>(
     signal: impl Future<Output = ()>,
     shutdown: impl Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
-    let ends = tasks.map(|(name, task)| Box::pin(async move { (name, task.await) }));
+    let mut ends = select_all(tasks.map(|(name, task)| {
+        Box::pin(async move {
+            match task.await {
+                Ok(()) => format!("the {name} ended while the service was running"),
+                Err(e) => format!("the {name} failed: {e}"),
+            }
+        })
+    }));
     tokio::select! {
-        ((name, end), ..) = select_all(ends) => Err(match end {
-            Ok(()) => format!("the {name} ended while the service was running"),
-            Err(e) => format!("the {name} failed: {e}"),
-        }),
-        _ = signal => {
-            tracing::info!("shutdown signal received; starting graceful drain");
-            shutdown.await
-        }
+        // The tasks first: a signal must not hide that one has ended.
+        biased;
+        (why, ..) = &mut ends => return Err(why),
+        _ = signal => {}
+    }
+    // One may have ended since. Once the shutdown has begun, they are free to.
+    let ended = ends.now_or_never();
+    tracing::info!("shutdown signal received; starting graceful drain");
+    match (ended, shutdown.await) {
+        (Some((why, ..)), Err(e)) => Err(format!("{why}; {e}")),
+        (Some((why, ..)), Ok(())) => Err(why),
+        (None, end) => end,
     }
 }
 
@@ -284,6 +295,47 @@ mod tests {
             assert_eq!(exit_status(&end), 1);
             let why = end.unwrap_err();
             assert!(why.contains("second") && why.contains(reason), "{why}");
+        }
+    }
+
+    /// Which of the two is seen first must not be left to chance.
+    #[tokio::test]
+    async fn task_that_ends_together_with_the_signal_is_a_failure() {
+        for _ in 0..32 {
+            let task = tokio::spawn(async { panic!("boom") });
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let end = supervise([("HTTP server", task)], ready(()), ready(Ok(()))).await;
+            assert_eq!(exit_status(&end), 1);
+            assert!(end.unwrap_err().contains("boom"));
+        }
+    }
+
+    /// It is still running when the tasks are looked at, and has ended when the
+    /// signal is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn task_that_ends_just_before_the_shutdown_is_a_failure() {
+        for (drain, reason) in [(Ok(()), "HTTP server"), (Err("late".to_owned()), "; late")] {
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(async { stop_rx.await.unwrap() });
+            let handle = task.abort_handle();
+            let signal = async {
+                stop_tx.send(()).unwrap();
+                // Without an await, so that `supervise` is not polled again.
+                while !handle.is_finished() {
+                    std::thread::yield_now();
+                }
+            };
+            let mut drained = false;
+            let shutdown = async {
+                drained = true;
+                drain
+            };
+            let end = supervise([("HTTP server", task)], signal, shutdown).await;
+            assert_eq!(exit_status(&end), 1);
+            assert!(end.unwrap_err().contains(reason));
+            assert!(drained);
         }
     }
 
