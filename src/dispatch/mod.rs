@@ -2135,23 +2135,23 @@ mod warm_slot_tests {
     /// one for that connection when it is not being drained.
     #[tokio::test]
     async fn stale_end_of_a_drain_changes_nothing() {
-        type Setup = fn(&mut Dispatcher);
+        type Setup = fn(&mut Dispatcher, &mut oneshot::Receiver<SlotJob>);
         let setups: [(Setup, BackendState); 5] = [
-            (|_| {}, BackendState::Connecting),
-            (|d| std::mem::forget(announce(d, 0)), BackendState::Ready),
+            (|_, _| {}, BackendState::Connecting),
+            (|d, job_rx| *job_rx = announce(d, 0), BackendState::Ready),
             (
-                |d| d.handle_new_request(request_with_retries(3)),
+                |d, _| d.handle_new_request(request_with_retries(3)),
                 BackendState::Busy,
             ),
             (
-                |d| {
+                |d, _| {
                     let key = d.live.keys().next().unwrap().clone();
                     d.handle_cancel(key);
                 },
                 BackendState::Draining,
             ),
             (
-                |d| {
+                |d, _| {
                     let _ = d.backends[0].circuit.record_failed_connect(true);
                     d.backends[0].state = BackendState::Disconnected;
                 },
@@ -2164,7 +2164,7 @@ mod warm_slot_tests {
         complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), success());
         d.handle_drain_ended(BackendId(0), 1);
         for (setup, state) in setups {
-            setup(&mut d);
+            setup(&mut d, &mut job_rx);
             let epoch = d.backends[0].epoch;
             assert_eq!(d.backends[0].state, state);
             d.handle_drain_ended(BackendId(0), 1);

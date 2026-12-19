@@ -97,7 +97,8 @@ async fn open(addr: SocketAddr) -> Result<BackendWs, WsError> {
 /// says that the connection is still to be drained, a `DrainEnded` follows.
 ///
 /// `attempt` controls the backoff delay (0 = immediate, higher = exponential).
-/// `epoch` is echoed in every report about the connection.
+/// `epoch` is echoed in every report about the connection but `StreamCompleted`,
+/// which needs none: the dispatcher does not replace a connection before that.
 pub async fn connect_task(
     addr: SocketAddr,
     backend_id: BackendId,
