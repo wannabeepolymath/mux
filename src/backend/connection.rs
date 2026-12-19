@@ -99,14 +99,13 @@ impl BackendConn {
     }
 
     /// Whether this backend can be expected to take a new request once it is done
-    /// with what it is doing. That includes the reconnect after a request it
-    /// served, as every request ends with one, but only until anything fails.
+    /// with what it is doing. That includes the drain and the reconnect after a
+    /// request it served, as every request ends with them, but only until
+    /// anything fails.
     pub fn is_in_rotation(&self) -> bool {
         match self.state {
-            BackendState::Ready | BackendState::Busy | BackendState::Draining => {
-                self.circuit.can_attempt()
-            }
-            BackendState::Connecting => {
+            BackendState::Ready | BackendState::Busy => self.circuit.can_attempt(),
+            BackendState::Draining | BackendState::Connecting => {
                 let served_last =
                     self.scoring.total_requests > 0 && self.circuit.consecutive_failures() == 0;
                 let closed = self.circuit.state() == CircuitState::Closed;

@@ -2421,6 +2421,29 @@ mod warm_slot_tests {
         assert_eq!([0, 1].map(|b| starts(&mux.backends[b])), [2, 1]);
     }
 
+    /// The other one keeps the connection it lost open for the whole test.
+    #[tokio::test]
+    async fn retry_is_served_by_the_tried_backend_while_the_other_drains_a_lost_connection() {
+        let failing_once = |n| match n {
+            0 => OnAccept::ErrorAfter(1, "GPU on fire"),
+            _ => OnAccept::Serve,
+        };
+        let backends = vec![
+            spawn_scripted_backend(failing_once).await,
+            spawn_lingering_backend().await,
+        ];
+        let mux = Mux::over_with(backends, |c| c.drain_timeout = 6 * WAIT).await;
+        mux.all_ready().await;
+        mux.release("lose");
+        mux.wait_for(|h| h.backends[1].state == "draining").await;
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("s1", "one two").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+        assert_eq!(mux.backends[0].seen.lock().unwrap().starts, 2);
+        assert_eq!(mux.health().await.backends[1].state, "draining");
+    }
+
     #[tokio::test]
     async fn retry_charged_for_lost_slots_does_not_wait_for_an_unreachable_backend() {
         let mut d = dispatcher(2);
@@ -2470,27 +2493,30 @@ mod warm_slot_tests {
         assert!(jobs[0].try_recv().is_err());
     }
 
-    /// Also while that backend reconnects after its request, and without
-    /// keeping the available one from the request behind.
+    /// Also while that backend drains and reconnects after its request, and
+    /// without keeping the available one from the requests behind.
     #[tokio::test]
     async fn retry_waits_for_an_occupied_untried_backend_and_lets_others_pass() {
         let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
-        assert!(tried.try_recv().is_err(), "went back to the tried backend");
         let retry = d.queue.peek_at(0).unwrap().request_id;
+        let mut another_passes = |d: &mut Dispatcher, state| {
+            assert_eq!(d.backends[1].state, state);
+            assert!(tried.try_recv().is_err(), "did not wait: {state}");
+            let other = request_with_retries(2);
+            let id = other.request_id;
+            d.handle_new_request(other);
+            let job = tried.try_recv().expect("held up by the retry");
+            assert_eq!(job.request.request_id, id);
+            complete(d, 0, job, success());
+            tried = announce(d, 0);
+        };
 
-        let other = request_with_retries(2);
-        let id = other.request_id;
-        d.handle_new_request(other);
-        let job = tried.try_recv().expect("held up by the retry");
-        assert_eq!(job.request.request_id, id);
-        complete(&mut d, 0, job, success());
-
-        let mut tried = announce(&mut d, 0);
+        another_passes(&mut d, BackendState::Busy);
         complete_draining(&mut d, 1, occupying, success());
-        assert!(tried.try_recv().is_err(), "did not wait for the drain");
+        another_passes(&mut d, BackendState::Draining);
         let epoch = d.backends[1].epoch;
         d.handle_drain_ended(BackendId(1), epoch);
-        assert!(tried.try_recv().is_err(), "did not wait for the reconnect");
+        another_passes(&mut d, BackendState::Connecting);
         let job = announce(&mut d, 1).try_recv().expect("not served");
         assert_eq!(job.request.request_id, retry);
         assert_eq!(d.queue.len(), 0);
@@ -2571,28 +2597,24 @@ mod warm_slot_tests {
 
     #[tokio::test]
     async fn waiting_retry_takes_the_tried_backend_once_the_other_is_not_coming() {
-        for outcome in [
-            ForwardOutcome::BackendCrashed,
-            ForwardOutcome::BackendHung,
-            ForwardOutcome::SlotLost(failed()),
+        // The last ones are still to be drained, which makes no difference.
+        type End = fn(&mut Dispatcher, usize, SlotJob, ForwardOutcome);
+        for (end, outcome) in [
+            (complete as End, ForwardOutcome::BackendCrashed),
+            (complete, ForwardOutcome::BackendHung),
+            (complete, ForwardOutcome::SlotLost(failed())),
+            (complete_draining, ForwardOutcome::BackendCrashed),
+            (complete_draining, ForwardOutcome::SlotLost(failed())),
         ] {
             let label = format!("{outcome:?}");
             let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
             assert!(tried.try_recv().is_err(), "did not wait");
             let retry = d.queue.peek_at(0).unwrap().request_id;
             d.handle_cancel(occupying.request.key());
-            complete(&mut d, 1, occupying, outcome);
+            end(&mut d, 1, occupying, outcome);
             let job = tried.try_recv().expect(&label);
             assert_eq!(job.request.request_id, retry, "{label}");
         }
-
-        // It failed, which the retry learns at the end of the drain at the latest.
-        let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
-        d.handle_cancel(occupying.request.key());
-        complete_draining(&mut d, 1, occupying, ForwardOutcome::BackendCrashed);
-        let epoch = d.backends[1].epoch;
-        d.handle_drain_ended(BackendId(1), epoch);
-        assert!(tried.try_recv().is_ok(), "waits for a failed backend");
 
         // It served the request, but cannot be reached any more.
         let (mut d, mut tried, occupying) = retry_next_to_a_busy_backend();
@@ -2606,7 +2628,13 @@ mod warm_slot_tests {
     #[tokio::test]
     async fn retry_does_not_wait_for_a_backend_out_of_rotation() {
         type Setup = fn(&mut Dispatcher);
-        let setups: [(&str, u32, Setup); 5] = [
+        let setups: [(&str, u32, Setup); 6] = [
+            ("draining a lost idle connection", 0, |d| {
+                let _job_rx = announce(d, 1);
+                let epoch = d.backends[1].epoch;
+                d.handle_connection_lost(BackendId(1), epoch, failed(), true);
+                assert_eq!(d.backends[1].state, BackendState::Draining);
+            }),
             ("backing off", 1, |_| {}),
             ("circuit open", FAILED_CONNECTS_TO_OPEN, |_| {}),
             ("probe running", FAILED_CONNECTS_TO_OPEN, |d| {
