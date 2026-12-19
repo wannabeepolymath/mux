@@ -109,6 +109,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
         let parsed = match msg {
             Message::Text(text) => ClientMessage::parse(&text),
+            Message::Binary(_) => Err("invalid message: binary frames are not accepted".to_owned()),
             Message::Close(_) => {
                 tracing::debug!(client = %client_addr, "client closed connection");
                 break;
