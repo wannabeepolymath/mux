@@ -24,7 +24,7 @@ pub type WarmSlot = oneshot::Sender<SlotJob>;
 pub struct SlotJob {
     pub request: PendingRequest,
     /// See `forward::run_forwarding`.
-    pub cancel_rx: watch::Receiver<bool>,
+    pub cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
 }
 
 /// Why a connection was lost before a request was sent on it.

@@ -89,12 +89,13 @@ impl ForwardResult {
 
 /// Execute a single forwarding attempt using the warm `ws` connection passed in.
 ///
-/// `cancel_rx` turns true once nobody wants the audio any more. The backend
+/// `cancel_rx` tells since when nobody wants the audio any more. The backend
 /// cannot be told, so the attempt goes on without forwarding anything until the
-/// backend is done with it, and reports how that ended. If that takes longer than
-/// the hang timeout, whatever audio still comes, it ends as `Cancelled` and drops
-/// the connection. The dispatcher holds the sender until the attempt completes. If
-/// it drops it before that, or is gone itself, the attempt ends like that at once.
+/// backend is done with it, and reports how that ended. If that takes until the
+/// hang timeout after that moment, whatever audio still comes, it ends as
+/// `Cancelled` and drops the connection. The dispatcher holds the sender until the
+/// attempt completes. If it drops it before that, or is gone itself, the attempt
+/// ends like that at once.
 /// `drain_timeout` bounds the post-terminal read-to-EOF window.
 /// `dispatch_tx` is used to fire `DispatchEvent::DrainStarted` immediately
 /// before each drain so the dispatcher can flip backend state Busy → Draining.
@@ -105,7 +106,7 @@ pub async fn run_forwarding(
     request: PendingRequest,
     hang_timeout: Duration,
     drain_timeout: Duration,
-    cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
     metrics: Arc<Metrics>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
 ) -> ForwardResult {
@@ -143,7 +144,7 @@ async fn do_forward(
     channel: &ClientChannel,
     hang_timeout: Duration,
     drain_timeout: Duration,
-    cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
     metrics: &Arc<Metrics>,
     backend_id: BackendId,
     dispatch_tx: &mpsc::Sender<DispatchEvent>,
@@ -182,9 +183,10 @@ async fn do_forward(
     loop {
         tokio::select! {
             biased;
-            _ = &mut stopped => {
-                // Given up right after the last audio, both times are up at once.
-                if tokio::time::Instant::now() >= hung_at {
+            cut_off = &mut stopped => {
+                // Both times may be up by now. The first one counts, and the hang
+                // if the attempt was given up right after the last audio.
+                if cut_off.is_some_and(|cut_off| hung_at <= cut_off) {
                     return ForwardOutcome::BackendHung;
                 }
                 return ForwardOutcome::Cancelled;
@@ -225,7 +227,7 @@ async fn do_forward(
                             first_chunk_time.get_or_insert_with(Instant::now);
                             audio_bytes += data.len();
                             // Discarded, or stopped since the select looked.
-                            if *cancel_rx.borrow() || cancel_rx.has_changed().is_err() {
+                            if cancel_rx.borrow().is_some() || cancel_rx.has_changed().is_err() {
                                 continue;
                             }
                             let chunk_start = Instant::now();
@@ -292,13 +294,18 @@ async fn do_forward(
     }
 }
 
-/// Wait until the attempt has to end: `limit` after the dispatcher gave it up, or
-/// as soon as it has dropped its end of the cancel channel.
-async fn stopped(mut cancel_rx: watch::Receiver<bool>, limit: Duration) {
-    if cancel_rx.wait_for(|given_up| *given_up).await.is_ok() {
-        // Nothing is sent after that: this ends early only if the sender is gone.
-        let _ = tokio::time::timeout(limit, cancel_rx.changed()).await;
-    }
+/// Wait until the attempt has to end: `limit` after the dispatcher gave it up,
+/// however late that is noticed here, or as soon as it has dropped its end of the
+/// cancel channel. Returns the time that was up, and none if the sender is gone.
+async fn stopped(
+    mut cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
+    limit: Duration,
+) -> Option<tokio::time::Instant> {
+    let given_up = *cancel_rx.wait_for(Option::is_some).await.ok()?;
+    let cut_off = given_up? + limit;
+    // Nothing is sent after that: this ends early only if the sender is gone.
+    let _ = tokio::time::timeout_at(cut_off, cancel_rx.changed()).await;
+    cancel_rx.has_changed().is_ok().then_some(cut_off)
 }
 
 /// Best-effort active close: send WS Close frame (capped at 50ms), then drain.
@@ -378,7 +385,7 @@ mod tests {
     async fn attempt(ws: BackendWs, text: &str) -> ForwardOutcome {
         let mut request = request();
         request.text = text.into();
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
@@ -402,7 +409,7 @@ mod tests {
 
     /// An attempt on a paused clock, and what the test controls and sees of it.
     struct Paused {
-        cancel_tx: Option<watch::Sender<bool>>,
+        cancel_tx: Option<watch::Sender<Option<tokio::time::Instant>>>,
         metrics: Arc<Metrics>,
     }
 
@@ -420,7 +427,7 @@ mod tests {
             let mut request = request();
             request.text = text.into();
             request.retries_remaining = 3;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (cancel_tx, cancel_rx) = watch::channel(None);
             let metrics = Arc::new(Metrics::new().unwrap());
             let test = Self {
                 cancel_tx: Some(cancel_tx),
@@ -450,6 +457,12 @@ mod tests {
                 (result.unwrap(), started.elapsed())
             };
             (test, attempt)
+        }
+
+        /// Give the attempt up now, as the dispatcher does.
+        fn give_up(&self) {
+            let now = Some(tokio::time::Instant::now());
+            self.cancel_tx.as_ref().unwrap().send(now).unwrap();
         }
 
         /// Wait until the attempt has forwarded `n` chunks.
@@ -712,7 +725,7 @@ mod tests {
     async fn discarded_attempt_reads_on_unseen_and_reports_how_the_backend_ended() {
         for when in POINTS {
             let (test, mut backend, attempt) = attempt_at(when).await;
-            test.cancel_tx.as_ref().unwrap().send(true).unwrap();
+            test.give_up();
             let ((result, took), ()) = tokio::join!(attempt, async {
                 if when == When::WritingStart {
                     assert!(backend.next().await.unwrap().unwrap().is_text());
@@ -744,13 +757,16 @@ mod tests {
 
     /// The backend sends audio for three times as long as it may. The time runs
     /// from the moment the attempt was given up, also if that was before the
-    /// `start` was written.
+    /// `start` was written, or if the attempt gets to run only later.
     #[tokio::test(start_paused = true)]
     async fn discarded_attempt_is_stopped_after_the_hang_timeout_whatever_audio_comes() {
-        for when in POINTS {
+        for (when, late) in POINTS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
             let (test, mut backend, mut attempt) = attempt_at(when).await;
             advance(STEP).await;
-            test.cancel_tx.as_ref().unwrap().send(true).unwrap();
+            test.give_up();
+            if late {
+                advance(HANG / 4).await;
+            }
             assert!(poll_immediate(&mut attempt).await.is_none());
             let ((result, took), ()) = tokio::join!(attempt, async {
                 for n in 0..12 {
@@ -771,9 +787,9 @@ mod tests {
             let outcome = result.outcome;
             assert!(
                 matches!(outcome, ForwardOutcome::Cancelled),
-                "{when:?}: {outcome:?} after {took:?}"
+                "{when:?}, late={late}: {outcome:?} after {took:?}"
             );
-            assert_eq!(took, STEP + HANG, "{when:?}");
+            assert_eq!(took, STEP + HANG, "{when:?}, late={late}");
         }
     }
 
@@ -786,7 +802,7 @@ mod tests {
                 let label = format!("{when:?}, silent for {silent_for:?}");
                 let (test, backend, mut attempt) = attempt_at(when).await;
                 advance(silent_for).await;
-                test.cancel_tx.as_ref().unwrap().send(true).unwrap();
+                test.give_up();
                 assert!(poll_immediate(&mut attempt).await.is_none());
                 let ((result, took), ()) = tokio::join!(attempt, async {
                     for _ in 0..4 * HANG.as_secs() {
@@ -804,23 +820,55 @@ mod tests {
         }
     }
 
+    /// The attempt was given up a second after the last audio, and gets to run
+    /// again only when the time for both is up. The one that was up first counts.
+    #[tokio::test(start_paused = true)]
+    async fn attempt_that_runs_late_is_hung_only_if_the_backend_was_silent_for_too_long() {
+        for audio_until_the_end in [true, false] {
+            let (test, mut backend, mut attempt) = attempt_at(When::MidStream).await;
+            advance(STEP).await;
+            test.give_up();
+            assert!(poll_immediate(&mut attempt).await.is_none());
+            advance(HANG - 2 * STEP).await;
+            if audio_until_the_end {
+                backend.send(audio()).await.unwrap();
+            }
+            // The Pong tells that the attempt has read the audio.
+            backend.send(ping()).await.unwrap();
+            tokio::select! {
+                _ = &mut attempt => panic!("ended too early"),
+                pong = backend.next() => assert!(pong.unwrap().unwrap().is_pong()),
+            }
+            advance(2 * HANG).await;
+            let outcome = attempt.await.0.outcome;
+            let as_expected = match outcome {
+                ForwardOutcome::Cancelled => audio_until_the_end,
+                ForwardOutcome::BackendHung => !audio_until_the_end,
+                _ => false,
+            };
+            assert!(as_expected, "{audio_until_the_end}: {outcome:?}");
+        }
+    }
+
+    /// Also if it gets to run only when every other time is up.
     #[tokio::test(start_paused = true)]
     async fn stopped_attempt_ends_at_once() {
-        for (when, discarding) in POINTS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+        let cases = POINTS.into_iter().flat_map(|w| [(w, false), (w, true)]);
+        for ((when, discarding), late) in cases.flat_map(|c| [(c, Duration::ZERO), (c, 2 * HANG)]) {
             let (mut test, _backend, attempt) = attempt_at(when).await;
-            let cancel_tx = test.cancel_tx.take().unwrap();
             if discarding {
-                cancel_tx.send(true).unwrap();
+                test.give_up();
             }
-            drop(cancel_tx);
+            drop(test.cancel_tx.take());
+            advance(late).await;
             let (result, took) = attempt.await;
-            let label = format!("{when:?}, discarding={discarding}");
+            let label = format!("{when:?}, discarding={discarding}, late={late:?}");
             let outcome = result.outcome;
             assert!(
                 matches!(outcome, ForwardOutcome::Cancelled),
                 "{label}: {outcome:?}"
             );
-            assert_eq!(took, Duration::ZERO, "{label}");
+            assert_eq!(took, late, "{label}");
         }
     }
 
@@ -940,7 +988,7 @@ mod tests {
 
     /// A waker that drops the cancel sender together with its last clone.
     struct SenderInWaker {
-        _cancel_tx: watch::Sender<bool>,
+        _cancel_tx: watch::Sender<Option<tokio::time::Instant>>,
         woken: Arc<Notify>,
     }
 
@@ -966,7 +1014,7 @@ mod tests {
         let (ws, mut backend) = (ws.unwrap().0, backend);
 
         let metrics = Arc::new(Metrics::new().unwrap());
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));
         let mut attempt = Box::pin(run_forwarding(
@@ -1003,7 +1051,7 @@ mod tests {
     async fn judged(frames: Vec<Message>, discarded: bool) -> (ForwardOutcome, Vec<Bytes>) {
         let (ws, mut backend) = connection().await;
         let (request, router) = routed_request();
-        let (_cancel_tx, cancel_rx) = watch::channel(discarded);
+        let (_cancel_tx, cancel_rx) = watch::channel(discarded.then(tokio::time::Instant::now));
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(16);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (hang, drain) = (Duration::from_secs(60), Duration::from_millis(1));

@@ -96,9 +96,10 @@ impl PendingRequest {
 struct InFlight {
     key: StreamKey,
     backend_id: BackendId,
-    /// Sending true makes the task discard the rest of the backend's output,
-    /// dropping this makes it stop at once.
-    cancel_tx: watch::Sender<bool>,
+    /// Sending the time makes the task discard the rest of the backend's output,
+    /// for no longer than the hang timeout from then on. Dropping this makes it
+    /// stop at once.
+    cancel_tx: watch::Sender<Option<tokio::time::Instant>>,
     channel: ClientChannel,
 }
 
@@ -794,7 +795,7 @@ impl Dispatcher {
         if self.shutting_down {
             return;
         }
-        let _ = in_flight.cancel_tx.send(true);
+        let _ = in_flight.cancel_tx.send(Some(tokio::time::Instant::now()));
         self.handle_drain_started(in_flight.backend_id);
         self.discarding.insert(request_id, in_flight);
     }
@@ -900,7 +901,7 @@ impl Dispatcher {
             }
         };
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let request_id = req.request_id;
         let in_flight = InFlight {
             key: req.key(),
@@ -1257,8 +1258,8 @@ mod drain_tests {
         let router = BinaryRouter::new(4096);
         let channel = ClientChannel::new(router.clone(), metrics.clone());
 
-        let (tx1, rx1) = watch::channel(false);
-        let (tx2, rx2) = watch::channel(false);
+        let (tx1, rx1) = watch::channel(None);
+        let (tx2, rx2) = watch::channel(None);
         for (i, sid, cancel_tx) in [(1, "s1", tx1), (2, "s2", tx2)] {
             let in_flight = InFlight {
                 key: (ConnId(1), StreamId::from(sid)),
@@ -1416,7 +1417,7 @@ mod identity_tests {
     struct Fixture {
         dispatcher: Dispatcher,
         conns: HashMap<u64, (Arc<BinaryRouter>, ClientChannel)>,
-        cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
     }
 
     fn key(conn: u64) -> StreamKey {
@@ -1430,7 +1431,7 @@ mod identity_tests {
             let mut f = Self {
                 dispatcher: Dispatcher::new(config, metrics),
                 conns: HashMap::new(),
-                cancel_rx: watch::channel(false).1,
+                cancel_rx: watch::channel(None).1,
             };
             f.start(1, 1);
             f.run_next();
@@ -1471,7 +1472,7 @@ mod identity_tests {
         /// forward task: the test plays that part.
         fn run_next(&mut self) {
             let req = self.dispatcher.queue.remove_at(0).unwrap();
-            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (cancel_tx, cancel_rx) = watch::channel(None);
             self.cancel_rx = cancel_rx;
             self.dispatcher.backends[0].state = BackendState::Busy;
             let in_flight = InFlight {
@@ -1914,7 +1915,7 @@ mod identity_tests {
         f.start(2, 3); // same stream_id as the in-flight one
         f.dispatcher.handle_client_disconnected(ConnId(1));
 
-        assert!(f.cancel_rx.has_changed().unwrap() && *f.cancel_rx.borrow());
+        assert!(f.cancel_rx.has_changed().unwrap() && f.cancel_rx.borrow().is_some());
         assert!(f.dispatcher.in_flight.is_empty());
         assert_eq!(f.dispatcher.queue.len(), 1);
         assert_eq!(f.dispatcher.live, HashMap::from([(key(2), RequestId(3))]));
@@ -2168,7 +2169,7 @@ mod warm_slot_tests {
             let discarded = InFlight {
                 key: request.key(),
                 backend_id: BackendId(2),
-                cancel_tx: watch::channel(true).0,
+                cancel_tx: watch::channel(Some(tokio::time::Instant::now())).0,
                 channel: request.channel.clone(),
             };
             d.discarding.insert(RequestId::next(), discarded);
@@ -2592,7 +2593,7 @@ mod warm_slot_tests {
             assert_shown(&d, "closed", "draining");
             assert_eq!(d.backends[0].epoch, 1, "reconnected");
             // Told to discard, not to stop.
-            assert!(job.cancel_rx.has_changed().unwrap() && *job.cancel_rx.borrow());
+            assert!(job.cancel_rx.has_changed().unwrap() && job.cancel_rx.borrow().is_some());
 
             // Or the backend went on for too long, which is not held against it.
             let outcome = match stopped {

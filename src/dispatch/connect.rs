@@ -295,7 +295,7 @@ mod tests {
     /// return its only report.
     async fn report(ws: BackendWs, request: Option<PendingRequest>) -> DispatchEvent {
         let (slot, job_rx) = oneshot::channel::<SlotJob>();
-        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
         let mut slot = Some(slot);
         if let Some(request) = request {
             let slot = slot.take().unwrap();
