@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::backend::connection::clip;
-use crate::protocol::frame::MAX_STREAM_ID_BYTES;
+use crate::backend::connection::{MAX_DETAIL_BYTES, clip};
 
 /// Messages sent from Client -> Multiplexer.
 ///
@@ -26,7 +25,6 @@ impl ClientMessage {
     /// Parse a text frame. The error is for the client and the log: it names the
     /// stream if it can, and quotes only a little of what the client sent.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let invalid = |e: serde_json::Error| format!("invalid message: {}", clip(&e.to_string()));
         // From an array serde would take the fields in their order.
         if !text.trim_start().starts_with('{') {
             return Err("invalid message: not a JSON object".into());
@@ -34,12 +32,14 @@ impl ClientMessage {
         // Not by way of a `Value`: that keeps the last of two equal keys.
         serde_json::from_str(text).map_err(|e| {
             let value: Value = serde_json::from_str(text).unwrap_or_default();
-            match value["stream_id"].as_str() {
-                Some(id) if (1..=MAX_STREAM_ID_BYTES).contains(&id.len()) => {
-                    format!("{} (stream_id {:?})", invalid(e), clip(id))
-                }
-                _ => invalid(e),
-            }
+            let id = value["stream_id"].as_str().filter(|id| !id.is_empty());
+            // Ahead of the reason, and in full or not at all: a part of an id
+            // could be the id of another stream.
+            let what = id
+                .map(|id| format!("invalid message (stream_id {id:?})"))
+                .filter(|what| what.len() <= MAX_DETAIL_BYTES)
+                .unwrap_or("invalid message".into());
+            clip(&format!("{what}: {e}")).to_owned()
         })
     }
 }

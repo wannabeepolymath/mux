@@ -175,6 +175,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 
     use super::*;
+    use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::test_support::{
         Mux, OnAccept, StreamResult, TestClient, WAIT, config, hold_clock, pass, settle, spawn_mux,
         spawn_mux_with, spawn_scripted_backend,
@@ -850,7 +851,7 @@ mod tests {
         let (logs, _guard) = Logs::capture();
         let mux = spawn_mux(1).await;
         let mut c = TestClient::connect(mux.addr).await;
-        let long = "é".repeat(MAX_MESSAGE / 2 - 100);
+        let long = "é".repeat(MAX_MESSAGE / 2 - 1000);
         for message in [
             json!({"type": long}),
             json!({"type": "start", "stream_id": "s1", "text": "a", "speaker_id": long}),
@@ -860,11 +861,28 @@ mod tests {
             assert_eq!(err["stream_id"], "");
             let message = err["message"].as_str().unwrap();
             assert!(message.contains("éééé"), "{message:.300}");
-            assert!(message.len() < 400, "{} bytes", message.len());
+            assert!(message.len() <= MAX_DETAIL_BYTES, "{}", message.len());
+        }
+        // The id is named in full or not at all, however it is escaped.
+        for (id, named) in [
+            ("s1".to_owned(), true),
+            ("\u{1}".repeat(40), true),
+            ("x".repeat(200), true),
+            ("\u{1}".repeat(255), false),
+            ("x".repeat(255), false),
+        ] {
+            c.send(json!({"type": long, "stream_id": id}).to_string())
+                .await;
+            let err = c.expect_text("error").await;
+            let message = err["message"].as_str().unwrap();
+            assert!(message.len() <= MAX_DETAIL_BYTES, "{}", message.len());
+            let name = format!("(stream_id {id:?})");
+            assert_eq!(message.contains(&name), named, "{message}");
+            assert_eq!(message.contains("(stream_id"), named, "{message}");
         }
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         let lines = Vec::from_iter(logs.lines().filter(|line| line.contains("WARN")));
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 7);
         assert!(lines.iter().all(|line| line.len() < 600));
         c.start("s1", "a a").await;
         assert_done(&c.finish(1).await["s1"], "a", 2);
