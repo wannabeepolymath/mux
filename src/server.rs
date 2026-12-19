@@ -26,6 +26,10 @@ const MAX_WRITE_BUFFER: usize = 17 << 20;
 /// handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Pause after a failed accept. Most causes, such as a lack of file
+/// descriptors, are still there at once, and the failure repeats.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
@@ -64,7 +68,7 @@ pub async fn run_server(
     tracing::info!("WebSocket server listening on {}", config.listen_addr);
 
     let slots = Arc::new(Semaphore::new(config.max_connections));
-    let mut refusals = LogLimit::default();
+    let (mut refusals, mut failures) = (LogLimit::default(), LogLimit::default());
 
     loop {
         tokio::select! {
@@ -72,7 +76,10 @@ pub async fn run_server(
                 let (tcp_stream, addr) = match accept {
                     Ok(conn) => conn,
                     Err(e) => {
-                        tracing::error!("tcp accept error: {e}");
+                        if let Some(errors) = failures.count() {
+                            tracing::error!(errors, "tcp accept error: {e}");
+                        }
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                         continue;
                     }
                 };
@@ -123,6 +130,7 @@ pub async fn run_server(
 /// forward tasks against in-process backends.
 #[cfg(test)]
 mod tests {
+    use std::os::fd::OwnedFd;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -907,5 +915,39 @@ mod tests {
         settle().await;
         assert_eq!(logs.counts("WARN", "refused"), [1, 5]);
         only.sync().await;
+    }
+
+    /// A connection in the place of the listener: every accept fails at once,
+    /// as it does when the file descriptors have run out.
+    #[tokio::test(start_paused = true)]
+    async fn failing_accept_is_retried_and_logged_at_a_low_rate() {
+        let (logs, _guard) = Logs::capture();
+        hold_clock();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        drop(listener.accept().unwrap());
+        tcp.set_nonblocking(true).unwrap();
+        let broken = std::net::TcpListener::from(OwnedFd::from(tcp));
+        let broken = TcpListener::from_std(broken).unwrap();
+
+        let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+        let server = run_server(broken, dispatch_tx, config(Vec::new()), metrics, phase_rx);
+        let server = tokio::spawn(server);
+        settle().await;
+        for _ in 0..350 {
+            tokio::time::advance(ACCEPT_RETRY_DELAY / 10).await;
+            settle().await;
+        }
+        let errors = logs.counts("ERROR", "errors");
+        assert_eq!(errors.len(), 4, "in 3.5 s: {errors:?}");
+        let failed: u64 = errors.iter().sum();
+        assert!((25..=31).contains(&failed), "in 3 s: {errors:?}");
+
+        // Between two attempts it still notices the shutdown, sooner or later.
+        phase_tx.send(ShutdownPhase::Draining).unwrap();
+        pass(30).await;
+        assert!(server.is_finished());
     }
 }
