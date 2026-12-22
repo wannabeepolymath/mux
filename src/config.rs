@@ -29,9 +29,27 @@ impl FromStr for BackendAddr {
             port_ok && v6.map_or(is_name_or_ipv4(host), |ip| ip.parse::<Ipv6Addr>().is_ok())
         });
         valid.then(|| Self(s.to_owned())).ok_or(
-            "expected host:port, where host is a DNS name, an IPv4 address or an IPv6 \
-             address in brackets, and port is 1 to 65535",
+            "expected host:port, where host is a DNS name (at most 253 bytes, and 63 \
+             between dots), an IPv4 address or an IPv6 address in brackets, and port \
+             is 1 to 65535",
         )
+    }
+}
+
+impl BackendAddr {
+    /// The address, unless it takes a lookup to know it.
+    pub fn ip_address(&self) -> Option<SocketAddr> {
+        self.0.parse().ok()
+    }
+
+    /// The same for all ways to write one address, or one name and port.
+    fn normalized(&self) -> String {
+        if let Some(address) = self.ip_address() {
+            return address.to_string();
+        }
+        let (host, port) = self.0.rsplit_once(':').expect("checked by from_str");
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        format!("{host}:{}", port.trim_start_matches('0'))
     }
 }
 
@@ -43,12 +61,15 @@ impl fmt::Display for BackendAddr {
 
 fn is_name_or_ipv4(host: &str) -> bool {
     let in_label = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-    let mut labels = host.strip_suffix('.').unwrap_or(host).split('.');
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let mut labels = name.split('.');
     // No top-level domain is a number: that is an address, or a mistyped one.
     let numeric = |label: &str| label.bytes().all(|b| b.is_ascii_digit());
-    labels
-        .clone()
-        .all(|label| !label.is_empty() && label.bytes().all(in_label))
+    // The limits of DNS: no lookup finds a longer one.
+    name.len() <= 253
+        && labels
+            .clone()
+            .all(|label| (1..=63).contains(&label.len()) && label.bytes().all(in_label))
         && (!labels.next_back().is_some_and(numeric) || host.parse::<Ipv4Addr>().is_ok())
 }
 
@@ -165,10 +186,12 @@ impl Config {
                 "--port and --metrics-port must differ: both are {port}"
             ));
         }
-        for (i, BackendAddr(addr)) in args.backends.iter().enumerate() {
+        for (i, addr) in args.backends.iter().enumerate() {
             let mut earlier = args.backends[..i].iter();
-            if earlier.any(|other| other.0.eq_ignore_ascii_case(addr)) {
-                return refused(format!("'{addr}' is given twice in --backends"));
+            if let Some(other) = earlier.find(|other| other.normalized() == addr.normalized()) {
+                return refused(format!(
+                    "'{other}' and '{addr}' in --backends are the same backend"
+                ));
             }
         }
 
@@ -252,6 +275,9 @@ mod tests {
 
     #[test]
     fn backend_is_a_name_or_an_address_with_a_port() {
+        // 253 bytes.
+        let longest = "a23456789.".repeat(25) + "abc";
+        assert_eq!(longest.len(), 253);
         for list in [
             "localhost:9100,localhost:9101",
             "127.0.0.1:9100",
@@ -259,6 +285,11 @@ mod tests {
             "tts-0.workers.svc.cluster.local.:9100,GPU_1:65535,10-0-0-1.example:1",
             // Not the same text: whether it is the same worker, only DNS knows.
             "localhost:9100,127.0.0.1:9100",
+            "[::1]:9100,[::1]:9101",
+            "tts:9100,tts:9101,tts.local:9100",
+            &format!("{}:1", "a".repeat(63)),
+            &format!("{longest}:1,{}.:2", &longest[1..]),
+            &format!("{longest}.:1"),
         ] {
             assert_eq!(backends(list).unwrap().join(","), list);
         }
@@ -284,6 +315,9 @@ mod tests {
             "http://localhost:9100",
             "user@localhost:9100",
             "local host:9100",
+            &format!("{}:9100", "a".repeat(64)),
+            &format!("a{longest}:9100"),
+            &format!("a{longest}.:9100"),
         ] {
             let error = backends(&format!("good:1,{entry}")).expect_err(entry);
             assert!(error.contains("--backends"), "{error}");
@@ -294,14 +328,21 @@ mod tests {
 
     #[test]
     fn same_backend_twice_is_refused() {
-        for (list, twice) in [
-            ("127.0.0.1:9100,127.0.0.1:9100", "127.0.0.1:9100"),
-            ("localhost:9100,b:1, LocalHost:9100", "LocalHost:9100"),
-            ("[::a]:9100,[::A]:9100", "[::A]:9100"),
+        for (first, second) in [
+            ("127.0.0.1:9100", "127.0.0.1:9100"),
+            ("127.0.0.1:9100", "127.0.0.1:09100"),
+            ("localhost:9100", "LocalHost:9100"),
+            ("localhost:9100", "localhost.:9100"),
+            ("localhost:9100", "localhost:09100"),
+            ("[::a]:9100", "[::A]:9100"),
+            ("[::1]:9100", "[0:0:0:0:0:0:0:1]:9100"),
         ] {
-            let error = backends(list).expect_err(list);
+            let list = format!("{first},b:1, {second}");
+            let error = backends(&list).expect_err(&list);
             assert!(error.contains("--backends"), "{error}");
-            assert!(error.contains(&format!("'{twice}'")), "{error}");
+            for entry in [first, second] {
+                assert!(error.contains(&format!("'{entry}'")), "{error}");
+            }
         }
         let two_flags = ["--backends", "a:1", "--backends", "a:1"];
         assert!(parse(&two_flags).is_err());
