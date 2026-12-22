@@ -3,8 +3,13 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
+use clap::builder::RangedU64ValueParser;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
+
+/// The longest that any duration may be set to, in seconds. Far below what
+/// overflows the clock when it is added to the current time.
+const DAY: u64 = 86_400;
 
 /// Where a backend listens: `host:port`, as the operator wrote it. A name is
 /// looked up at each connect, so it need not resolve at startup.
@@ -50,11 +55,12 @@ fn is_name_or_ipv4(host: &str) -> bool {
 #[derive(Parser, Debug)]
 #[command(name = "tts-multiplexer", about = "Chaos-resilient TTS streaming multiplexer")]
 pub struct CliArgs {
-    /// Port to listen on for client WebSocket connections
+    /// TCP port for client WebSocket connections: 1 to 65535, or 0 for any free one
     #[arg(long, default_value = "9000")]
     pub port: u16,
 
-    /// Port for health/metrics HTTP server
+    /// TCP port for the health/metrics HTTP server: 1 to 65535, or 0 for any
+    /// free one.
     #[arg(long, default_value = "9001")]
     pub metrics_port: u16,
 
@@ -64,56 +70,65 @@ pub struct CliArgs {
     #[arg(long, value_delimiter = ',', required = true)]
     pub backends: Vec<BackendAddr>,
 
-    /// Hang detection timeout in seconds
-    #[arg(long, default_value = "5")]
+    /// Longest time in seconds that a backend may send no audio during a request:
+    /// 1 to 86400
+    #[arg(long, default_value = "5", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub hang_timeout_secs: u64,
 
-    /// Circuit breaker consecutive failure threshold
-    #[arg(long, default_value = "3")]
+    /// Failed requests in a row that open a backend's circuit: 1 or more
+    #[arg(long, default_value = "3", value_parser = clap::value_parser!(u32).range(1..))]
     pub circuit_threshold: u32,
 
-    /// Circuit breaker cooldown in seconds
-    #[arg(long, default_value = "30")]
+    /// Time in seconds that a circuit stays open before the backend is probed:
+    /// 1 to 86400
+    #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub circuit_cooldown_secs: u64,
 
-    /// Max global queue depth
-    #[arg(long, default_value = "64")]
+    /// Max requests in the global queue: 1 to 1000000
+    #[arg(long, default_value = "64", value_parser = RangedU64ValueParser::<usize>::new().range(1..=1_000_000))]
     pub max_queue_depth: usize,
 
     /// Longest time in seconds that a request may wait in the queue for a
-    /// backend. After that it ends with an error. A retry waits anew.
-    #[arg(long, default_value = "30")]
+    /// backend: 0 to 86400. After that it ends with an error. A retry waits anew.
+    /// With 0 a request is served only if a backend is free at once.
+    #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(..=DAY))]
     pub queue_timeout_secs: u64,
 
-    /// Max concurrent streams per client connection
-    #[arg(long, default_value = "4")]
+    /// Max concurrent streams per client connection: 1 to 64
+    // `MAX_WAITING` in `client/router.rs` depends on the maximum.
+    #[arg(long, default_value = "4", value_parser = RangedU64ValueParser::<usize>::new().range(1..=64))]
     pub max_streams_per_conn: usize,
 
-    /// Max simultaneous client connections. One accepted beyond that is closed
-    /// at once, before the WebSocket handshake.
+    /// Max simultaneous client connections: 1 or more. One accepted beyond that
+    /// is closed at once, before the WebSocket handshake.
     #[arg(long, default_value = "1024", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_connections: u32,
 
-    /// Max retry attempts per request (so total attempts = 1 + max_retries)
+    /// Max retry attempts per request (so total attempts = 1 + max_retries): 0 or
+    /// more
     #[arg(long, default_value = "3")]
     pub max_retries: u32,
 
-    /// Connection drain timeout in ms. Bounded read-to-EOF window after
-    /// the terminal frame so the multiplexer ends as the passive TCP closer.
-    #[arg(long, default_value = "100")]
+    /// Connection drain timeout in ms: 0 (no drain) to 86400000. Bounded
+    /// read-to-EOF window after the terminal frame so the multiplexer ends as the
+    /// passive TCP closer.
+    #[arg(long, default_value = "100", value_parser = clap::value_parser!(u64).range(..=1000 * DAY))]
     pub drain_timeout_ms: u64,
 
-    /// Connect timeout in seconds for backend WebSocket handshake.
-    #[arg(long, default_value = "3")]
+    /// Time in seconds that a connect to a backend may take, from the DNS lookup
+    /// to the end of the WebSocket handshake: 1 to 86400
+    #[arg(long, default_value = "3", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub connect_timeout_secs: u64,
 
-    /// Per-stream client-egress buffer size in bytes (drop-oldest at cap).
-    #[arg(long, default_value = "262144")]
+    /// Per-stream client-egress buffer size in bytes (drop-oldest at cap): 1 or
+    /// more
+    #[arg(long, default_value = "262144", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
     pub client_buffer_bytes: usize,
 
-    /// Maximum time to wait for in-flight streams during graceful shutdown.
-    /// After this, in-flight streams are force-cancelled and the process exits.
-    #[arg(long, default_value = "30")]
+    /// Maximum time in seconds to wait for in-flight streams during graceful
+    /// shutdown: 1 to 86400. After this, in-flight streams are force-cancelled and
+    /// the process exits.
+    #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub shutdown_timeout_secs: u64,
 }
 
@@ -280,5 +295,51 @@ mod tests {
         }
         let two_flags = ["--backends", "a:1", "--backends", "a:1"];
         assert!(parse(&two_flags).is_err());
+    }
+
+    #[test]
+    fn numbers_are_accepted_exactly_within_their_range() {
+        const DAY: u128 = 86_400;
+        for (flag, min, max) in [
+            ("--hang-timeout-secs", 1, DAY),
+            ("--circuit-threshold", 1, u32::MAX.into()),
+            ("--circuit-cooldown-secs", 1, DAY),
+            ("--max-queue-depth", 1, 1_000_000),
+            ("--queue-timeout-secs", 0, DAY),
+            ("--max-streams-per-conn", 1, 64),
+            ("--max-connections", 1, u32::MAX.into()),
+            ("--max-retries", 0, u32::MAX.into()),
+            ("--drain-timeout-ms", 0, 1000 * DAY),
+            ("--connect-timeout-secs", 1, DAY),
+            ("--client-buffer-bytes", 1, usize::MAX as u128),
+            ("--shutdown-timeout-secs", 1, DAY),
+        ] {
+            let help = CliArgs::command().render_long_help().to_string();
+            let help = help.split(&format!("      {flag} <")).nth(1).expect(flag);
+            let help = help.split("\n      --").next().unwrap();
+            let range = match max {
+                _ if max >= u32::MAX.into() => format!("{min} or more"),
+                _ if flag == "--drain-timeout-ms" => format!("0 (no drain) to {max}"),
+                _ => format!("{min} to {max}"),
+            };
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(help.contains(&range), "{flag} {help}");
+
+            let with = |n: u128| parse(&["--backends", "127.0.0.1:9100", flag, &n.to_string()]);
+            for n in [min, max] {
+                assert!(with(n).is_ok(), "{flag} {n}: {:?}", with(n));
+            }
+            for n in min.checked_sub(1).into_iter().chain([max + 1]) {
+                let error = with(n).expect_err(&format!("{flag} {n}"));
+                assert!(error.contains(flag), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_says_what_the_circuit_threshold_counts() {
+        let help = CliArgs::command().render_long_help().to_string();
+        let counted = "failed requests in a row that open a backend's circuit";
+        assert!(help.to_lowercase().contains(counted), "{help}");
     }
 }

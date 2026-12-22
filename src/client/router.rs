@@ -17,7 +17,8 @@ use super::buffer::{StreamBuffer, StreamEvent};
 /// waiting when the last message is read. The 4 live streams, and 4 that the
 /// messages already read may start, make it 71 stream buffers, or 17.75 MiB
 /// per connection at the default 256 KiB. (A chunk larger than that is
-/// buffered alone.)
+/// buffered alone.) With the most streams that may be allowed, 64 instead of 4,
+/// it is 191 buffers.
 const PAUSE_READING: usize = 64;
 
 /// With this many waiting frames, not counting audio, a client is given up: it
@@ -27,7 +28,12 @@ const PAUSE_READING: usize = 64;
 /// 63 frames wait. The dispatcher may have 257 earlier ones ahead of it: 256 in
 /// its channel, one in hand. It answers each of the 258 with one frame at most.
 /// A stream ends without a message only by a terminal of its own: those of the
-/// 4 that were live, and of 4 started by these messages. That makes 329.
+/// streams that were live, and of as many started by these messages. That makes
+/// 329 with the default limit of 4 streams, and 449 with 64, the highest that
+/// `--max-streams-per-conn` takes. (95 would be the last to stay below.)
+///
+/// Not so with a queue timeout of 0 while no backend is free: every `start` is
+/// then answered twice, and a client that sends some 225 at once can get here.
 const MAX_WAITING: usize = 512;
 
 #[derive(Debug, Default)]
