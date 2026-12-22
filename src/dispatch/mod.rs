@@ -2056,11 +2056,10 @@ mod warm_slot_tests {
     use super::*;
     use crate::backend::circuit::CircuitBreaker;
     use crate::test_support::{
-        FakeBackend, Mux, OnAccept, Seen, TestClient, WAIT, hold_clock, settle,
+        FakeBackend, Logs, Mux, OnAccept, Seen, TestClient, WAIT, hold_clock, settle,
         spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
     };
     use std::net::SocketAddr;
-    use std::sync::Mutex;
     use std::time::Duration;
     use tokio::time::advance;
 
@@ -4048,43 +4047,18 @@ mod warm_slot_tests {
         assert_eq!(mux.health().await.backends[0].circuit, "closed");
     }
 
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// What the dispatcher logs about a backend stays short, however much text
     /// the backend sent.
     #[tokio::test]
     async fn huge_refusal_is_logged_only_up_to_the_limit() {
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
-
+        let (logs, _guard) = Logs::capture();
         let huge: &str = Box::leak("x".repeat(4 << 20).into_boxed_str());
         let backend = spawn_scripted_backend(move |_| OnAccept::Refuse(huge)).await;
         let mux = Mux::over(vec![backend]).await;
         let connects = |n| move |seen: &Seen| seen.accepted.len() >= n;
-        mux.backends[0].wait_for(connects(2)).await;
-        // Another test's thread may have been the first to log there, and have
-        // had that switched off because it has no subscriber.
-        tracing::callsite::rebuild_interest_cache();
         mux.backends[0].wait_for(connects(3)).await;
-        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains("before start: {"), "refusal not logged");
-        assert!(log.lines().all(|line| line.len() < 1000));
+        assert!(!logs.lines("before start: {").is_empty(), "refusal not logged");
+        assert!(logs.lines("").iter().all(|line| line.len() < 1000));
     }
 }
 

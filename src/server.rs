@@ -162,7 +162,6 @@ pub async fn run_server(
 #[cfg(test)]
 mod tests {
     use std::os::fd::OwnedFd;
-    use std::sync::Mutex;
     use std::time::Instant;
 
     use futures_util::{SinkExt, StreamExt};
@@ -177,8 +176,8 @@ mod tests {
     use super::*;
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::test_support::{
-        Mux, OnAccept, StreamResult, TestClient, WAIT, config, hold_clock, pass, settle, spawn_mux,
-        spawn_mux_with, spawn_scripted_backend,
+        Logs, Mux, OnAccept, StreamResult, TestClient, WAIT, config, hold_clock, pass, settle,
+        spawn_mux, spawn_mux_with, spawn_scripted_backend,
     };
 
     fn text(word: &str, n: usize) -> String {
@@ -887,8 +886,7 @@ mod tests {
             assert_eq!(message.contains(&name), named, "{message}");
             assert_eq!(message.contains("(stream_id"), named, "{message}");
         }
-        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        let lines = Vec::from_iter(logs.lines().filter(|line| line.contains("WARN")));
+        let lines = logs.lines("WARN");
         assert_eq!(lines.len(), 7);
         assert!(lines.iter().all(|line| line.len() < 600));
         c.start("s1", "a a").await;
@@ -1219,44 +1217,6 @@ mod tests {
         fourth.start("s1", "d").await;
         assert_done(&fourth.finish(1).await["s1"], "d", 1);
         second.sync().await;
-    }
-
-    /// Log lines written in this test, on its thread.
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Logs {
-        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(line);
-            Ok(line.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Logs {
-        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-            let logs = Self::default();
-            let writer = logs.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            (logs, tracing::subscriber::set_default(subscriber))
-        }
-
-        /// The numbers after `field=` in the lines of this level.
-        fn counts(&self, level: &str, field: &str) -> Vec<u64> {
-            let logs = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
-            let lines = logs.lines().filter(|line| line.contains(level));
-            let count = |line: &str| {
-                let (_, rest) = line.split_once(&format!("{field}="))?;
-                rest.split(' ').next()?.parse().ok()
-            };
-            lines.map(|line| count(line).unwrap_or(0)).collect()
-        }
     }
 
     #[tokio::test(start_paused = true)]

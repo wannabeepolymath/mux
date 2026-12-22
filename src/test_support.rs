@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -763,4 +763,58 @@ pub async fn spawn_lingering_backend() -> FakeBackend {
         Some(())
     });
     backend
+}
+
+/// What is logged on the thread of the test, at every level.
+#[derive(Clone, Default)]
+pub struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    /// Collect lines until the guard is dropped.
+    pub fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // With a single subscriber, a log statement that another test's thread
+        // reaches first is switched off for all: that thread has none. This one
+        // gets no lines, it only makes them two.
+        static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| {
+            let all = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE);
+            all.finish().into()
+        });
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines that contain `what`.
+    pub fn lines(&self, what: &str) -> Vec<String> {
+        let logs = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let lines = logs.lines().filter(|line| line.contains(what));
+        lines.map(str::to_owned).collect()
+    }
+
+    /// The numbers after `field=` in the lines of this level.
+    pub fn counts(&self, level: &str, field: &str) -> Vec<u64> {
+        let count = |line: &String| {
+            let (_, rest) = line.split_once(&format!("{field}="))?;
+            rest.split(' ').next()?.parse().ok()
+        };
+        let lines = self.lines(level);
+        lines.iter().map(|line| count(line).unwrap_or(0)).collect()
+    }
 }
