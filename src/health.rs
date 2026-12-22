@@ -123,8 +123,9 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::Dispatcher;
     use crate::forward::ForwardOutcome;
-    use crate::test_support::TwoInFlight;
+    use crate::test_support::{TwoInFlight, config};
     use axum::body::Body;
     use axum::http::Request;
     use serde_json::{Value, json};
@@ -197,5 +198,59 @@ mod tests {
             ];
             assert_eq!(keys(&body["backends"][1]), backend);
         }
+    }
+
+    /// The names, labels and buckets that the README lists, and all at 0 but the
+    /// state in which a backend starts.
+    #[tokio::test]
+    async fn metrics_show_every_series_from_the_start() {
+        let addrs = ["127.0.0.1:9100", "127.0.0.1:9101"];
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let config = config(addrs.map(|addr| addr.parse().unwrap()).to_vec());
+        let dispatcher = Dispatcher::new(config, metrics.clone());
+        let state = AppState {
+            dispatch_tx: dispatcher.sender(),
+            metrics,
+            phase_rx: watch::channel(ShutdownPhase::Running).1,
+        };
+        let response = metrics_handler(State(state)).await;
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await;
+        let text = String::from_utf8(body.unwrap().to_vec()).unwrap();
+
+        let mut expected = Vec::new();
+        for status in ["success", "error", "cancelled", "retry"] {
+            expected.push(format!("mux_requests_total{{status=\"{status}\"}} 0"));
+        }
+        for le in ["0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf"] {
+            expected.push(format!("mux_ttfc_seconds_bucket{{le=\"{le}\"}} 0"));
+        }
+        for le in ["0.0001", "0.1", "0.5", "2.5"] {
+            expected.push(format!("mux_chunk_forward_seconds_bucket{{le=\"{le}\"}} 0"));
+        }
+        for name in [
+            "queue_depth",
+            "active_streams",
+            "shutdown_force_cancelled_total",
+        ] {
+            expected.push(format!("mux_{name} 0"));
+        }
+        for addr in addrs {
+            for state in ["ready", "busy", "circuit_open", "connecting", "draining"] {
+                let labels = format!("backend=\"{addr}\",state=\"{state}\"");
+                expected.push(format!("mux_backend_state{{{labels}}} 0"));
+            }
+        }
+        for line in &expected {
+            assert!(text.lines().any(|l| l == line), "no {line:?} in\n{text}");
+        }
+        let count = |start| text.lines().filter(|l| l.starts_with(start)).count();
+        assert_eq!(
+            (count("mux_ttfc_seconds_bucket"), count("mux_requests")),
+            (7, 4)
+        );
+
+        let help = "# HELP mux_shutdown_force_cancelled_total ";
+        let help = text.lines().find(|l| l.starts_with(help));
+        assert!(help.unwrap().contains("queued"), "{help:?}");
     }
 }

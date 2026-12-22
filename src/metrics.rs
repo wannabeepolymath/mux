@@ -1,3 +1,7 @@
+use std::sync::{Arc, Mutex};
+
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::MetricFamily;
 use prometheus::{
     Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
 };
@@ -31,7 +35,7 @@ pub struct Metrics {
     /// Per-backend state gauge. Labels: backend (addr), state.
     /// Value is 1 if backend is currently in that state, 0 otherwise. An open
     /// circuit shows as "circuit_open" instead of the connection's state.
-    pub backend_state: IntGaugeVec,
+    backend_state: BackendStates,
 
     /// Number of connected client WebSocket sessions.
     pub active_connections: IntGauge,
@@ -40,10 +44,13 @@ pub struct Metrics {
     /// (slow consumer + buffer at cap).
     pub backpressure_drops_total: IntCounter,
 
-    /// Lifetime count of in-flight streams force-cancelled because the
+    /// Lifetime count of queued and in-flight requests ended because the
     /// graceful-shutdown deadline expired. Should normally be 0.
     pub shutdown_force_cancelled_total: IntCounter,
 }
+
+/// The values of the label of `mux_requests_total`.
+const REQUEST_STATUSES: [&str; 4] = ["success", "error", "cancelled", "retry"];
 
 /// The value of `mux_backend_state` while a backend's circuit is open.
 const CIRCUIT_OPEN: &str = "circuit_open";
@@ -59,6 +66,25 @@ const BACKEND_STATES: [&str; 6] = [
     CIRCUIT_OPEN,
 ];
 
+/// `mux_backend_state`, which is not scraped in the middle of a change: the
+/// series are read one by one, so no order of the writes would do.
+#[derive(Clone)]
+struct BackendStates {
+    gauge: IntGaugeVec,
+    changing: Arc<Mutex<()>>,
+}
+
+impl Collector for BackendStates {
+    fn desc(&self) -> Vec<&Desc> {
+        self.gauge.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let _unchanged = self.changing.lock().expect("state mutex poisoned");
+        self.gauge.collect()
+    }
+}
+
 impl Metrics {
     pub fn new() -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
@@ -68,6 +94,9 @@ impl Metrics {
             &["status"],
         )?;
         registry.register(Box::new(requests_total.clone()))?;
+        for status in REQUEST_STATUSES {
+            requests_total.with_label_values(&[status]);
+        }
 
         let ttfc_seconds = Histogram::with_opts(
             HistogramOpts::new(
@@ -102,13 +131,17 @@ impl Metrics {
         ))?;
         registry.register(Box::new(active_streams.clone()))?;
 
-        let backend_state = IntGaugeVec::new(
+        let gauge = IntGaugeVec::new(
             Opts::new(
                 "mux_backend_state",
                 "Per-backend state (1 if active, 0 otherwise)",
             ),
             &["backend", "state"],
         )?;
+        let backend_state = BackendStates {
+            gauge,
+            changing: Arc::default(),
+        };
         registry.register(Box::new(backend_state.clone()))?;
 
         let active_connections = IntGauge::with_opts(Opts::new(
@@ -125,7 +158,7 @@ impl Metrics {
 
         let shutdown_force_cancelled_total = IntCounter::with_opts(Opts::new(
             "mux_shutdown_force_cancelled_total",
-            "In-flight streams force-cancelled by graceful-shutdown deadline",
+            "Requests, in-flight or queued, force-cancelled by graceful-shutdown deadline",
         ))?;
         registry.register(Box::new(shutdown_force_cancelled_total.clone()))?;
 
@@ -144,21 +177,64 @@ impl Metrics {
     }
 
     /// Publish state for a single backend: set the gauge for its current state
-    /// to 1 and all other states to 0. Call after changing state or circuit.
+    /// to 1, and then the one it had to 0. Call after changing state or circuit.
     pub fn set_backend_state(&self, backend: &BackendConn) {
         let backend_label = backend.addr.to_string();
         let current_state = match backend.circuit.state() {
             CircuitState::Open => CIRCUIT_OPEN,
             CircuitState::Closed | CircuitState::HalfOpen => backend.state.name(),
         };
-        for state in &BACKEND_STATES {
-            let value = if *state == current_state { 1 } else { 0 };
-            if let Ok(g) = self
-                .backend_state
-                .get_metric_with_label_values(&[&backend_label, state])
-            {
-                g.set(value);
+        let states = &self.backend_state;
+        let gauge = |state| {
+            let labels = [backend_label.as_str(), state];
+            states.gauge.with_label_values(&labels)
+        };
+        let _change = states.changing.lock().expect("state mutex poisoned");
+        gauge(current_state).set(1);
+        for state in BACKEND_STATES {
+            if state != current_state && gauge(state).get() != 0 {
+                gauge(state).set(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::state::BackendState;
+    use crate::types::BackendId;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Scrapes as fast as possible while the state changes as fast as possible.
+    #[test]
+    fn scrape_during_a_state_change_shows_exactly_one_state() {
+        let metrics = Metrics::new().unwrap();
+        let mut backend = BackendConn::new(BackendId(0), "127.0.0.1:1".parse().unwrap(), 1);
+        metrics.set_backend_state(&backend);
+        let done = AtomicBool::new(false);
+        let odd = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let states = [BackendState::Ready, BackendState::Busy];
+                for state in states.into_iter().cycle() {
+                    backend.state = state;
+                    metrics.set_backend_state(&backend);
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+            let shown = |_| {
+                let families = metrics.registry.gather();
+                let mut families = families.iter();
+                let states = families.find(|f| f.get_name() == "mux_backend_state");
+                let series = states.unwrap().get_metric().iter();
+                series.map(|m| m.get_gauge().get_value()).sum::<f64>()
+            };
+            let odd: Vec<_> = (0..20_000).map(shown).filter(|&on| on != 1.0).collect();
+            done.store(true, Ordering::Relaxed);
+            odd
+        });
+        assert!(odd.is_empty(), "{} scrapes, e.g. {}", odd.len(), odd[0]);
     }
 }
