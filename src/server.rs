@@ -82,14 +82,15 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
 }
 
 /// Accept client WebSocket connections and spawn a handler for each. Every
-/// connection holds a clone of `finish_rx` until it has ended.
+/// connection holds a receiver of `finish_tx` until it has ended. The accept loop
+/// has none, or the shutdown would count it as a client.
 pub async fn run_server(
     listener: TcpListener,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     config: Arc<Config>,
     metrics: Arc<Metrics>,
     mut phase_rx: watch::Receiver<ShutdownPhase>,
-    finish_rx: watch::Receiver<()>,
+    finish_tx: watch::Sender<()>,
 ) {
     tracing::info!("WebSocket server listening on {}", config.listen_addr);
 
@@ -125,7 +126,12 @@ pub async fn run_server(
                 let dispatch_tx = dispatch_tx.clone();
                 let config = config.clone();
                 let metrics = metrics.clone();
-                let mut finish = finish_rx.clone();
+                let mut finish = finish_tx.subscribe();
+                // The phase changes before the `finish` is sent. So whoever goes on
+                // from here subscribed before that: it is told, and counted.
+                if matches!(*phase_rx.borrow(), ShutdownPhase::Draining) {
+                    continue;
+                }
 
                 tokio::spawn(async move {
                     let _slot = slot;
@@ -183,6 +189,7 @@ mod tests {
 
     use super::*;
     use crate::backend::connection::MAX_DETAIL_BYTES;
+    use crate::shutdown::run_shutdown;
     use crate::test_support::{
         Logs, Mux, OnAccept, StreamResult, TestClient, WAIT, config, hold_clock, pass, settle,
         spawn_mux, spawn_mux_with, spawn_scripted_backend,
@@ -1174,14 +1181,14 @@ mod tests {
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
-        let (_finish_tx, finish_rx) = watch::channel(());
+        let (finish_tx, _) = watch::channel(());
         let server = run_server(
             listener,
             dispatch_tx,
             config(Vec::new()),
             metrics.clone(),
             phase_rx,
-            finish_rx,
+            finish_tx,
         );
         tokio::pin!(server);
         let runtime = tokio::runtime::Handle::current().metrics();
@@ -1305,9 +1312,9 @@ mod tests {
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
-        let (_finish_tx, finish_rx) = watch::channel(());
+        let (finish_tx, _) = watch::channel(());
         let config = config(Vec::new());
-        let server = run_server(broken, dispatch_tx, config, metrics, phase_rx, finish_rx);
+        let server = run_server(broken, dispatch_tx, config, metrics, phase_rx, finish_tx);
         let server = tokio::spawn(server);
         settle().await;
         for _ in 0..350 {
@@ -1323,6 +1330,69 @@ mod tests {
         phase_tx.send(ShutdownPhase::Draining).unwrap();
         pass(30).await;
         assert!(server.is_finished());
+    }
+
+    /// The accept loop does not get to run before the shutdown is over. A client
+    /// that does not answer the Close frame is still there after half a second.
+    #[tokio::test]
+    async fn accept_loop_that_has_not_ended_is_not_counted_as_a_client() {
+        for clients in [0, 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (dispatch_tx, mut dispatch_rx) = mpsc::channel(1);
+            let metrics = Arc::new(Metrics::new().unwrap());
+            let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+            let (finish_tx, _) = watch::channel(());
+            let (tx, config, finish) = (dispatch_tx.clone(), config(Vec::new()), finish_tx.clone());
+            let server = run_server(listener, tx, config, metrics.clone(), phase_rx, finish);
+            tokio::pin!(server);
+            assert!(futures_util::poll!(&mut server).is_pending());
+            let mut connected = Vec::new();
+            for _ in 0..clients {
+                tokio::select! {
+                    _ = &mut server => unreachable!(),
+                    client = TestClient::connect(addr) => connected.push(client),
+                }
+            }
+            while metrics.active_connections.get() < clients {
+                tokio::task::yield_now().await;
+            }
+
+            let never = std::future::pending();
+            let shutdown = run_shutdown(phase_tx, finish_tx, dispatch_tx, Duration::ZERO, never);
+            let (end, ()) = tokio::join!(shutdown, async {
+                let Some(DispatchEvent::BeginShutdown { done_tx }) = dispatch_rx.recv().await else {
+                    panic!("expected the shutdown");
+                };
+                done_tx.send(()).unwrap();
+            });
+            let expected = match clients {
+                0 => Ok(()),
+                _ => Err(format!("client connections still open: {clients}")),
+            };
+            assert_eq!(end, expected);
+        }
+    }
+
+    /// It never sends anything, so only the `finish` can end it in time.
+    #[tokio::test]
+    async fn client_accepted_after_the_shutdown_has_begun_does_not_miss_the_end() {
+        // Whether the loop sees the client or the shutdown first is up to chance.
+        for _ in 0..32 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
+            let metrics = Arc::new(Metrics::new().unwrap());
+            let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
+            let (finish_tx, _) = watch::channel(());
+            let (config, finish) = (config(Vec::new()), finish_tx.clone());
+            let server = run_server(listener, dispatch_tx, config, metrics, phase_rx, finish);
+            phase_tx.send_replace(ShutdownPhase::Draining);
+            finish_tx.send_replace(());
+            tokio::time::timeout(WAIT, server).await.expect("goes on");
+            let ended = tokio::time::timeout(HANDSHAKE_TIMEOUT / 4, finish_tx.closed()).await;
+            ended.expect("still connected");
+        }
     }
 
     /// What one client does is of no interest at the default level, and cannot

@@ -124,19 +124,22 @@ pub async fn run_shutdown(
     };
 
     // Again, for the accept loop: a drain that was cut short may not have got to
-    // it. From here on no connection is added.
+    // it. It may still be running after this, but adds no connection any more, see
+    // `run_server`.
     phase_tx.send_replace(ShutdownPhase::Draining);
     finish_tx.send_replace(());
     let left = match second_signal.is_terminated() {
         true => FLUSH_TIME,
         false => timeout.saturating_sub(begun.elapsed()).max(FLUSH_TIME),
     };
-    tokio::select! {
-        _ = finish_tx.closed() => {}
-        _ = tokio::time::sleep(left) => {}
-        _ = async { second_signal.await; tokio::time::sleep(FLUSH_TIME).await } => {}
-    }
-    match finish_tx.receiver_count() {
+    let open = tokio::select! {
+        _ = finish_tx.closed() => 0,
+        _ = tokio::time::sleep(left) => finish_tx.receiver_count(),
+        _ = async { second_signal.await; tokio::time::sleep(FLUSH_TIME).await } => {
+            finish_tx.receiver_count()
+        }
+    };
+    match open {
         0 => drained,
         open => {
             let why = drained.err().map_or_else(String::new, |why| why + "; ");

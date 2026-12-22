@@ -467,20 +467,20 @@ impl Mux {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
-        let (finish_tx, finish_rx) = watch::channel(());
+        let (finish_tx, _) = watch::channel(());
         let mux = Self {
             addr: listener.local_addr().unwrap(),
             metrics: metrics.clone(),
             backends: Vec::new(),
             dispatch_tx: dispatch_tx.clone(),
             phase_tx: phase_tx.clone(),
-            finish_tx,
+            finish_tx: finish_tx.clone(),
             shutdown_timeout: config.shutdown_timeout,
         };
         tokio::spawn(async move {
             // Held for the server's lifetime: a closed phase channel would spin it.
             let _phase_tx = phase_tx;
-            crate::server::run_server(listener, dispatch_tx, config, metrics, phase_rx, finish_rx)
+            crate::server::run_server(listener, dispatch_tx, config, metrics, phase_rx, finish_tx)
                 .await;
         });
         mux

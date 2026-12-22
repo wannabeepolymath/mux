@@ -66,7 +66,7 @@ async fn main() {
 
     let signals = signals();
     let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
-    let (finish_tx, finish_rx) = watch::channel(());
+    let (finish_tx, _) = watch::channel(());
 
     let dispatcher = Dispatcher::new(config.clone(), metrics.clone());
     let dispatch_tx = dispatcher.sender();
@@ -86,7 +86,7 @@ async fn main() {
         config.clone(),
         metrics.clone(),
         phase_rx.clone(),
-        finish_rx,
+        finish_tx.clone(),
     ));
 
     let tasks = [
