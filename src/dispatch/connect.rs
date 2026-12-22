@@ -771,8 +771,9 @@ mod tests {
         }
     }
 
-    /// The three settings that may be 0: a free backend serves, and a request
-    /// that would have to wait for one ends at once.
+    /// No retries, no drain and no queue timeout: a free backend serves, and a
+    /// request that would have to wait for one ends at once. (The command line
+    /// takes no queue timeout below 1 s, see `MAX_WAITING` in the router.)
     #[tokio::test]
     async fn no_retries_no_queueing_and_no_drain_still_serve() {
         let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;

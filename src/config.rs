@@ -93,9 +93,8 @@ pub struct CliArgs {
     pub max_queue_depth: usize,
 
     /// Longest time in seconds that a request may wait in the queue for a
-    /// backend: 0 to 86400. After that it ends with an error. A retry waits anew.
-    /// With 0 a request is served only if a backend is free at once.
-    #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(..=DAY))]
+    /// backend: 1 to 86400. After that it ends with an error. A retry waits anew.
+    #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub queue_timeout_secs: u64,
 
     /// Max concurrent streams per client connection: 1 to 64
@@ -332,7 +331,7 @@ mod tests {
             ("--circuit-threshold", 1, u32::MAX.into()),
             ("--circuit-cooldown-secs", 1, DAY),
             ("--max-queue-depth", 1, 1_000_000),
-            ("--queue-timeout-secs", 0, DAY),
+            ("--queue-timeout-secs", 1, DAY),
             ("--max-streams-per-conn", 1, 64),
             ("--max-connections", 1, u32::MAX.into()),
             ("--max-retries", 0, u32::MAX.into()),

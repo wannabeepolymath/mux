@@ -32,8 +32,9 @@ const PAUSE_READING: usize = 64;
 /// 329 with the default limit of 4 streams, and 449 with 64, the highest that
 /// `--max-streams-per-conn` takes. (95 would be the last to stay below.)
 ///
-/// Not so with a queue timeout of 0 while no backend is free: every `start` is
-/// then answered twice, and a client that sends some 225 at once can get here.
+/// A queue timeout of 0 would break this: while no backend is free, every
+/// `start` would be answered twice, by its ack and by its error. That is why
+/// `--queue-timeout-secs` starts at 1.
 const MAX_WAITING: usize = 512;
 
 #[derive(Debug, Default)]
