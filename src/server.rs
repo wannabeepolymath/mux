@@ -1274,6 +1274,7 @@ mod tests {
         pass(30).await;
         assert!(server.is_finished());
     }
+
     /// What one client does is of no interest at the default level, and cannot
     /// forge a line at any.
     #[tokio::test]

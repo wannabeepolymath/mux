@@ -619,6 +619,7 @@ mod tests {
         assert_eq!(m.backpressure_drops_total.get(), 2);
         assert_eq!(drain(&r).await, ["rejected", "ack", "ccc", "done"]);
     }
+
     /// However a stream ends, its log lines add up to what the metric counted.
     #[tokio::test(start_paused = true)]
     async fn drops_are_logged_once_a_second_and_at_the_end_of_the_stream() {
@@ -660,6 +661,7 @@ mod tests {
             assert_eq!(logs.counts("WARN", "dropped"), [1, 6]);
             push(&slow, 2);
             end(&r, &c, &slow);
+            assert_eq!(logs.counts("WARN", "dropped"), [1, 6, 2]);
             r.abandon();
             assert_eq!(logs.counts("WARN", "dropped"), [1, 6, 2]);
             assert_eq!(m.backpressure_drops_total.get(), 9);
