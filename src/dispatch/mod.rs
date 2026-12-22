@@ -1501,8 +1501,12 @@ mod identity_tests {
         /// The forward task of stream "s1" passes on one chunk.
         fn audio(&mut self, conn: u64, request: u64, word: &str) {
             let chunk = bytes::Bytes::copy_from_slice(word.as_bytes());
-            self.channel(conn)
-                .push_chunk(&StreamId::from("s1"), RequestId(request), chunk);
+            self.channel(conn).push_chunk(
+                &"s1".into(),
+                RequestId(request),
+                chunk,
+                tokio::time::Instant::now(),
+            );
         }
 
         /// The forward task of stream "s1" reports `outcome`.
@@ -1531,7 +1535,7 @@ mod identity_tests {
             let mut frames = Vec::new();
             while let Some(Some(work)) = self.conns[&conn].0.next_work().now_or_never() {
                 frames.push(match work {
-                    WriteWork::Chunk(b) => String::from_utf8(b.to_vec()).unwrap(),
+                    WriteWork::Chunk(b) => String::from_utf8(b.frame.to_vec()).unwrap(),
                     WriteWork::Text(json) | WriteWork::Terminal(json) => {
                         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
                         let field = |name: &str| v[name].as_str().unwrap().to_owned();

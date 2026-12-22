@@ -18,8 +18,8 @@ pub struct Metrics {
     /// attempt that did, in seconds: with its wait and its failed attempts.
     pub ttfc_seconds: Histogram,
 
-    /// Multiplexer's per-chunk forwarding overhead, in seconds.
-    /// Buckets are tight (microsecond range) since this should be tiny.
+    /// From the read of a chunk from the backend to the end of its write to the
+    /// client, in seconds. Chunks that are dropped do not count.
     pub chunk_forward_seconds: Histogram,
 
     /// Current depth of the global request queue.
@@ -81,10 +81,11 @@ impl Metrics {
         let chunk_forward_seconds = Histogram::with_opts(
             HistogramOpts::new(
                 "mux_chunk_forward_seconds",
-                "Multiplexer's overhead per forwarded chunk, in seconds",
+                "Time from the read of a chunk to the end of its write to the client \
+                 in seconds, with any wait for a slow client",
             )
             .buckets(vec![
-                0.0001, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.1,
+                0.0001, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.1, 0.5, 2.5,
             ]),
         )?;
         registry.register(Box::new(chunk_forward_seconds.clone()))?;

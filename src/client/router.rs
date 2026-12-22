@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::metrics::Metrics;
 use crate::types::{RequestId, StreamId};
 
-use super::buffer::{StreamBuffer, StreamEvent};
+use super::buffer::{Chunk, StreamBuffer, StreamEvent};
 
 /// From this many waiting frames on, not counting audio, no more messages of
 /// the client are read, see `room`.
@@ -79,7 +80,7 @@ pub struct ClientChannel {
 #[derive(Debug)]
 pub enum WriteWork {
     Text(String),
-    Chunk(Bytes),
+    Chunk(Chunk),
     Terminal(String),
 }
 
@@ -237,7 +238,14 @@ impl ClientChannel {
 
     /// Queue audio for the client, unless `request_id` no longer owns the
     /// stream: its attempt may not have noticed yet that it was cancelled.
-    pub fn push_chunk(&self, stream_id: &StreamId, request_id: RequestId, chunk: Bytes) {
+    /// `read_at` is when it was read from the backend.
+    pub fn push_chunk(
+        &self,
+        stream_id: &StreamId,
+        request_id: RequestId,
+        frame: Bytes,
+        read_at: Instant,
+    ) {
         let dropped;
         {
             let mut s = self.router.state.lock().expect("router mutex poisoned");
@@ -252,7 +260,7 @@ impl ClientChannel {
                 return;
             };
             let was_empty = buf.is_empty();
-            dropped = buf.push_chunk(chunk);
+            dropped = buf.push_chunk(Chunk { frame, read_at });
             if was_empty {
                 s.drain_order.push_back(stream_id.clone());
             }
@@ -351,9 +359,9 @@ mod tests {
     async fn push_chunk_then_drain() {
         let (r, c) = mk();
         let sid = open(&r, &c, "s1").await;
-        c.push_chunk(&sid, REQ, Bytes::from_static(b"abc"));
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"abc"), Instant::now());
         match r.next_work().await.unwrap() {
-            WriteWork::Chunk(b) => assert_eq!(&b[..], b"abc"),
+            WriteWork::Chunk(b) => assert_eq!(&b.frame[..], b"abc"),
             _ => panic!("expected Chunk"),
         }
     }
@@ -362,8 +370,8 @@ mod tests {
     async fn chunks_then_terminal_in_order() {
         let (r, c) = mk();
         let sid = open(&r, &c, "s1").await;
-        c.push_chunk(&sid, REQ, Bytes::from_static(b"a"));
-        c.push_chunk(&sid, REQ, Bytes::from_static(b"b"));
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"a"), Instant::now());
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"b"), Instant::now());
         c.push_terminal(&sid, "done".into());
         assert!(matches!(r.next_work().await.unwrap(), WriteWork::Chunk(_)));
         assert!(matches!(r.next_work().await.unwrap(), WriteWork::Chunk(_)));
@@ -378,10 +386,10 @@ mod tests {
         let (r, c) = mk();
         let s1 = open(&r, &c, "s1").await;
         let s2 = open(&r, &c, "s2").await;
-        c.push_chunk(&s1, REQ, Bytes::from_static(b"1a"));
-        c.push_chunk(&s2, REQ, Bytes::from_static(b"2a"));
-        c.push_chunk(&s1, REQ, Bytes::from_static(b"1b"));
-        c.push_chunk(&s2, REQ, Bytes::from_static(b"2b"));
+        c.push_chunk(&s1, REQ, Bytes::from_static(b"1a"), Instant::now());
+        c.push_chunk(&s2, REQ, Bytes::from_static(b"2a"), Instant::now());
+        c.push_chunk(&s1, REQ, Bytes::from_static(b"1b"), Instant::now());
+        c.push_chunk(&s2, REQ, Bytes::from_static(b"2b"), Instant::now());
 
         let mut out: Vec<Vec<u8>> = Vec::new();
         for _ in 0..4 {
@@ -390,7 +398,7 @@ mod tests {
                 .expect("timed out waiting for work")
                 .expect("got None from next_work");
             match w {
-                WriteWork::Chunk(b) => out.push(b.to_vec()),
+                WriteWork::Chunk(b) => out.push(b.frame.to_vec()),
                 _ => panic!("expected Chunk"),
             }
         }
@@ -411,8 +419,8 @@ mod tests {
         let r = BinaryRouter::new(100);
         let c = ClientChannel::new(r.clone(), m.clone());
         let sid = open(&r, &c, "s1").await;
-        c.push_chunk(&sid, REQ, Bytes::from(vec![0u8; 60]));
-        c.push_chunk(&sid, REQ, Bytes::from(vec![0u8; 60]));
+        c.push_chunk(&sid, REQ, Bytes::from(vec![0u8; 60]), Instant::now());
+        c.push_chunk(&sid, REQ, Bytes::from(vec![0u8; 60]), Instant::now());
         assert_eq!(m.backpressure_drops_total.get(), 1);
     }
 
@@ -443,7 +451,7 @@ mod tests {
         for last in 0..3 {
             let (r, c) = mk();
             let sid = open(&r, &c, "s1").await;
-            c.push_chunk(&sid, REQ, Bytes::from_static(b"a"));
+            c.push_chunk(&sid, REQ, Bytes::from_static(b"a"), Instant::now());
             (1..MAX_WAITING).for_each(|n| push_nth(&c, 3 * n));
             assert!(matches!(r.next_work().await, Some(WriteWork::Text(t)) if t == "3"));
             push_nth(&c, 1);
@@ -497,12 +505,12 @@ mod tests {
         let (s1, s2) = (StreamId::from("s1"), StreamId::from("s2"));
         c.push_text("connection".into());
         c.open(&s1, REQ, "ack".into());
-        c.push_chunk(&s1, REQ, "audio".into());
+        c.push_chunk(&s1, REQ, "audio".into(), Instant::now());
         assert_eq!(c.waiting(), 2);
         c.push_terminal(&s1, "done".into());
         c.open(&s1, RequestId(2), "ack".into());
         c.open(&s2, RequestId(3), "ack".into());
-        c.push_chunk(&s2, RequestId(3), "audio".into());
+        c.push_chunk(&s2, RequestId(3), "audio".into(), Instant::now());
         assert_eq!(c.waiting(), 5);
         c.discard(&s1);
         c.discard(&s2);
@@ -525,7 +533,7 @@ mod tests {
         while let Some(work) = r.next_work().await {
             frames.push(match work {
                 WriteWork::Text(t) | WriteWork::Terminal(t) => t,
-                WriteWork::Chunk(b) => String::from_utf8(b.to_vec()).unwrap(),
+                WriteWork::Chunk(b) => String::from_utf8(b.frame.to_vec()).unwrap(),
             });
         }
         let s = r.state.lock().unwrap();
@@ -542,10 +550,10 @@ mod tests {
         let (req1, req2) = (RequestId(1), RequestId(2));
         c.open(&s1, req1, "1 ack".into());
         c.open(&s2, req2, "2 ack".into());
-        c.push_chunk(&s1, req1, Bytes::from_static(b"1a"));
-        c.push_chunk(&s2, req2, Bytes::from_static(b"2a"));
+        c.push_chunk(&s1, req1, Bytes::from_static(b"1a"), Instant::now());
+        c.push_chunk(&s2, req2, Bytes::from_static(b"2a"), Instant::now());
         c.discard(&s1);
-        c.push_chunk(&s1, req1, Bytes::from_static(b"1b"));
+        c.push_chunk(&s1, req1, Bytes::from_static(b"1b"), Instant::now());
         c.push_terminal(&s2, "2 done".into());
 
         assert!(!r.state.lock().unwrap().streams.contains_key(&s1));
@@ -561,8 +569,8 @@ mod tests {
         c.push_terminal(&s1, "1 rejected".into());
         for (sid, request, n) in [(&s1, RequestId(1), 1), (&s2, RequestId(2), 2)] {
             c.open(sid, request, format!("{n} ack"));
-            c.push_chunk(sid, request, format!("{n}a").into());
-            c.push_chunk(sid, request, format!("{n}b").into());
+            c.push_chunk(sid, request, format!("{n}a").into(), Instant::now());
+            c.push_chunk(sid, request, format!("{n}b").into(), Instant::now());
             c.push_terminal(sid, format!("{n} done"));
         }
         c.push_text("connection".into());
@@ -591,7 +599,7 @@ mod tests {
         c.push_terminal(&sid, "rejected".into());
         c.open(&sid, REQ, "ack".into());
         for word in ["aaa", "bbb", "ccc"] {
-            c.push_chunk(&sid, REQ, word.into());
+            c.push_chunk(&sid, REQ, word.into(), Instant::now());
         }
         c.push_terminal(&sid, "done".into());
         assert_eq!(m.backpressure_drops_total.get(), 2);

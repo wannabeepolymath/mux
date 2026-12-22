@@ -1,12 +1,21 @@
 use bytes::Bytes;
 use std::collections::VecDeque;
+use tokio::time::Instant;
 
 use crate::types::RequestId;
+
+/// Audio for the client, as the frame that it is sent.
+#[derive(Debug)]
+pub struct Chunk {
+    pub frame: Bytes,
+    /// When it was read from the backend.
+    pub read_at: Instant,
+}
 
 #[derive(Debug)]
 pub enum StreamEvent {
     Ack(String),
-    Chunk(Bytes),
+    Chunk(Chunk),
     Terminal(String),
 }
 
@@ -37,20 +46,20 @@ impl StreamBuffer {
     /// (or until no Chunks remain, in which case the new chunk is admitted
     /// even if it exceeds cap — we don't lose data we promised to send).
     /// Returns the number of chunks dropped.
-    pub fn push_chunk(&mut self, chunk: Bytes) -> u64 {
+    pub fn push_chunk(&mut self, chunk: Chunk) -> u64 {
         let mut dropped = 0u64;
-        while self.bytes + chunk.len() > self.cap_bytes {
+        while self.bytes + chunk.frame.len() > self.cap_bytes {
             let drop_idx = self
                 .queue
                 .iter()
                 .position(|e| matches!(e, StreamEvent::Chunk(_)));
             let Some(idx) = drop_idx else { break };
             if let Some(StreamEvent::Chunk(old)) = self.queue.remove(idx) {
-                self.bytes -= old.len();
+                self.bytes -= old.frame.len();
                 dropped += 1;
             }
         }
-        self.bytes += chunk.len();
+        self.bytes += chunk.frame.len();
         self.queue.push_back(StreamEvent::Chunk(chunk));
         self.drops_since_log = self.drops_since_log.saturating_add(dropped);
         self.total_drops = self.total_drops.saturating_add(dropped);
@@ -67,8 +76,8 @@ impl StreamBuffer {
 
     pub fn pop(&mut self) -> Option<StreamEvent> {
         let event = self.queue.pop_front()?;
-        if let StreamEvent::Chunk(b) = &event {
-            self.bytes -= b.len();
+        if let StreamEvent::Chunk(chunk) = &event {
+            self.bytes -= chunk.frame.len();
         }
         Some(event)
     }
@@ -80,7 +89,7 @@ impl StreamBuffer {
         let mut acks = 0;
         while let Some(StreamEvent::Ack(_) | StreamEvent::Chunk(_)) = self.queue.back() {
             match self.queue.pop_back() {
-                Some(StreamEvent::Chunk(chunk)) => self.bytes -= chunk.len(),
+                Some(StreamEvent::Chunk(chunk)) => self.bytes -= chunk.frame.len(),
                 _ => acks += 1,
             }
         }
@@ -117,8 +126,11 @@ impl StreamBuffer {
 mod tests {
     use super::*;
 
-    fn chunk(n: usize) -> Bytes {
-        Bytes::from(vec![0u8; n])
+    fn chunk(n: usize) -> Chunk {
+        Chunk {
+            frame: vec![0; n].into(),
+            read_at: Instant::now(),
+        }
     }
 
     #[test]
@@ -191,15 +203,15 @@ mod tests {
     #[test]
     fn fifo_ordering_within_stream() {
         let mut b = StreamBuffer::new(1024);
-        b.push_chunk(Bytes::from(vec![1u8; 1]));
-        b.push_chunk(Bytes::from(vec![2u8; 1]));
+        b.push_chunk(chunk(1));
+        b.push_chunk(chunk(2));
         b.push_terminal("done".into());
         match b.pop() {
-            Some(StreamEvent::Chunk(c)) => assert_eq!(c[0], 1),
+            Some(StreamEvent::Chunk(c)) => assert_eq!(c.frame.len(), 1),
             _ => panic!("expected Chunk(1)"),
         }
         match b.pop() {
-            Some(StreamEvent::Chunk(c)) => assert_eq!(c[0], 2),
+            Some(StreamEvent::Chunk(c)) => assert_eq!(c.frame.len(), 2),
             _ => panic!("expected Chunk(2)"),
         }
         match b.pop() {

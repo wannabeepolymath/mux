@@ -213,7 +213,7 @@ pub fn waiting_audio(router: &Arc<BinaryRouter>) -> Vec<Bytes> {
     let mut audio = Vec::new();
     while let Some(Some(work)) = router.next_work().now_or_never() {
         if let WriteWork::Chunk(chunk) = work {
-            audio.push(chunk.slice(1 + "s1".len()..));
+            audio.push(chunk.frame.slice(1 + "s1".len()..));
         }
     }
     audio

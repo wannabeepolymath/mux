@@ -189,7 +189,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     };
     let code = {
-        let mut writer = pin!(client_writer(&mut ws_sink, &router, &written_tx));
+        let mut writer = pin!(client_writer(&mut ws_sink, &router, &written_tx, &metrics));
         let code = tokio::select! {
             code = reader => code,
             // It ends only if the client was given up.
@@ -245,10 +245,12 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
     sink: &mut futures_util::stream::SplitSink<WebSocketStream<S>, Message>,
     router: &Arc<BinaryRouter>,
     written: &watch::Sender<tokio::time::Instant>,
+    metrics: &Metrics,
 ) {
     let mut ping = interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
+        let mut read_at = None;
         let msg = tokio::select! {
             // A due Ping first: behind the frames of a busy stream its Pong
             // could come too late.
@@ -256,7 +258,10 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
             _ = ping.tick() => Message::Ping(Bytes::new()),
             work = router.next_work() => match work {
                 Some(WriteWork::Text(t) | WriteWork::Terminal(t)) => Message::Text(t.into()),
-                Some(WriteWork::Chunk(b)) => Message::Binary(b),
+                Some(WriteWork::Chunk(chunk)) => {
+                    read_at = Some(chunk.read_at);
+                    Message::Binary(chunk.frame)
+                }
                 None => break,
             },
         };
@@ -266,6 +271,10 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(Ok(())) => {
                 if !is_ping {
                     written.send_replace(tokio::time::Instant::now());
+                }
+                if let Some(read_at) = read_at {
+                    let took = read_at.elapsed().as_secs_f64();
+                    metrics.chunk_forward_seconds.observe(took);
                 }
                 continue;
             }
@@ -331,6 +340,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Queue a chunk that was read from the backend just now.
+    fn push_audio(req: &PendingRequest, chunk: Bytes) {
+        let read_at = tokio::time::Instant::now();
+        (req.channel).push_chunk(&req.stream_id, req.request_id, chunk, read_at);
     }
 
     type Client = WebSocketStream<DuplexStream>;
@@ -495,8 +510,7 @@ mod tests {
         let req = conn.start(&mut client).await;
         let chunk = Bytes::from(vec![0; 60_000]);
         for _ in 0..4 {
-            req.channel
-                .push_chunk(&req.stream_id, req.request_id, chunk.clone());
+            push_audio(&req, chunk.clone());
         }
         settle().await;
         assert_took(conn.given_up().await, WRITE_TIMEOUT);
@@ -514,8 +528,7 @@ mod tests {
         let req = conn.start(&mut client).await;
         let push = |n| {
             let chunk = vec![n; 40_000].into();
-            req.channel
-                .push_chunk(&req.stream_id, req.request_id, chunk);
+            push_audio(&req, chunk);
         };
         let mut chunks = 0..CHUNKS;
         chunks.by_ref().take(5).for_each(push);
@@ -538,6 +551,69 @@ mod tests {
         assert!(pings >= 2, "{pings}");
         assert_eq!(conn.metrics.backpressure_drops_total.get(), 0);
         conn.assert_open();
+    }
+
+    /// The pipe takes less than a large chunk, so that one is being written, and
+    /// those behind it wait, until the client reads.
+    #[tokio::test(start_paused = true)]
+    async fn chunk_is_timed_until_it_is_written_and_one_that_never_is_not_at_all() {
+        const LARGE: usize = 40_000;
+        let (mut conn, mut client) = Handled::connect().await;
+        let req = conn.start(&mut client).await;
+        client.next().await.unwrap().unwrap();
+        let push = |sizes: &[usize]| {
+            for &size in sizes {
+                push_audio(&req, vec![0; size].into());
+            }
+        };
+        let metrics = conn.metrics.clone();
+        let timed = || {
+            let times = &metrics.chunk_forward_seconds;
+            (times.get_sample_count(), times.get_sample_sum())
+        };
+        let read = async |client: &mut Client, chunks: usize| {
+            for _ in 0..chunks {
+                let chunk = timeout(WAIT, client.next()).await.unwrap();
+                assert!(chunk.unwrap().unwrap().is_binary());
+            }
+            settle().await;
+        };
+
+        push(&[100]);
+        settle().await;
+        assert_eq!(timed(), (1, 0.0), "written at once");
+        read(&mut client, 1).await;
+
+        push(&[LARGE, 100]);
+        settle().await;
+        pass(7).await;
+        assert_eq!(timed(), (1, 0.0), "not written yet");
+        read(&mut client, 2).await;
+        assert_eq!(timed(), (3, 14.0), "both waited");
+
+        // Six fit into the buffer behind the one that is being written.
+        push(&[LARGE]);
+        settle().await;
+        push(&[LARGE; 10]);
+        read(&mut client, 1 + 6).await;
+        assert_eq!(metrics.backpressure_drops_total.get(), 4);
+        assert_eq!(timed(), (3 + 7, 14.0), "dropped by backpressure");
+
+        push(&[LARGE, 100]);
+        settle().await;
+        req.channel.discard(&req.stream_id);
+        read(&mut client, 1).await;
+        assert_eq!(timed(), (10 + 1, 14.0), "discarded");
+
+        req.channel
+            .open(&req.stream_id, req.request_id, "ack".into());
+        client.next().await.unwrap().unwrap();
+        push(&[LARGE, 100]);
+        settle().await;
+        drop(client);
+        settle().await;
+        conn.assert_told();
+        assert_eq!(timed(), (11, 14.0), "abandoned");
     }
 
     const INVALID: usize = 20_000;
@@ -618,7 +694,8 @@ mod tests {
                     channel.push_terminal(id, frame(id, "rejected"));
                 } else {
                     channel.open(id, req.request_id, frame(id, "ack"));
-                    channel.push_chunk(id, req.request_id, frame(id, "audio").into());
+                    let read_at = tokio::time::Instant::now();
+                    channel.push_chunk(id, req.request_id, frame(id, "audio").into(), read_at);
                     channel.push_terminal(id, frame(id, "done"));
                 }
                 let waiting = channel.waiting();
@@ -703,9 +780,7 @@ mod tests {
     /// Queue audio and replies for the client, more than it is sent at once.
     fn queue_frames(req: &PendingRequest) {
         for _ in 0..4 {
-            let chunk = vec![0; 40_000].into();
-            req.channel
-                .push_chunk(&req.stream_id, req.request_id, chunk);
+            push_audio(req, vec![0; 40_000].into());
             req.channel.push_text("x".repeat(40_000));
         }
     }
@@ -964,8 +1039,7 @@ mod tests {
         let (mut conn, mut client) = Handled::connect().await;
         let req = conn.start(&mut client).await;
         pass(40).await;
-        req.channel
-            .push_chunk(&req.stream_id, req.request_id, "a".into());
+        push_audio(&req, "a".into());
         settle().await;
         assert_took(conn.given_up().await, IDLE_TIMEOUT);
     }
@@ -982,8 +1056,7 @@ mod tests {
             client.next().await.unwrap().unwrap();
             // With its header this fills the pipe.
             let chunk = vec![0; (1 << 14) - 4].into();
-            req.channel
-                .push_chunk(&req.stream_id, req.request_id, chunk);
+            push_audio(&req, chunk);
             pass(PING_INTERVAL.as_secs() + 1).await;
 
             let ids = Vec::from_iter((0..64).map(|n| StreamId(n.to_string())));
@@ -1014,8 +1087,7 @@ mod tests {
         let req = conn.start(&mut client).await;
         let push = || {
             let chunk = vec![0; CHUNK].into();
-            req.channel
-                .push_chunk(&req.stream_id, req.request_id, chunk);
+            push_audio(&req, chunk);
         };
         for _ in 0..PIPE / CHUNK + 3 {
             push();

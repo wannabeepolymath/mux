@@ -112,7 +112,7 @@ pub async fn run_forwarding(
     request: PendingRequest,
     hang_timeout: Duration,
     cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
-    metrics: Arc<Metrics>,
+    _metrics: Arc<Metrics>,
 ) -> (ForwardResult, Option<BackendWs>) {
     let (outcome, draining) = do_forward(
         &mut ws,
@@ -123,7 +123,6 @@ pub async fn run_forwarding(
         &request.channel,
         hang_timeout,
         cancel_rx,
-        &metrics,
     )
     .await;
     let mut result = ForwardResult::new(backend_id, request, outcome);
@@ -142,7 +141,6 @@ async fn do_forward(
     channel: &ClientChannel,
     hang_timeout: Duration,
     cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
-    metrics: &Arc<Metrics>,
 ) -> (ForwardOutcome, bool) {
     let start_json = serde_json::json!({
         "type": "start",
@@ -201,6 +199,7 @@ async fn do_forward(
                     }
                     Some(Ok(msg)) => match msg {
                         Message::Binary(data) => {
+                            let read_at = tokio::time::Instant::now();
                             if data.is_empty() {
                                 continue;
                             }
@@ -212,22 +211,18 @@ async fn do_forward(
                                 };
                                 break ForwardOutcome::MalformedResponse(reason);
                             }
-                            hung_at = tokio::time::Instant::now() + hang_timeout;
+                            hung_at = read_at + hang_timeout;
                             first_chunk_at.get_or_insert_with(Instant::now);
                             audio_bytes += data.len();
                             // Discarded, or stopped since the select looked.
                             if cancel_rx.borrow().is_some() || cancel_rx.has_changed().is_err() {
                                 continue;
                             }
-                            let chunk_start = Instant::now();
                             // None is unreachable: the client reader bounds the id.
                             if let Some(tagged) = encode_binary_frame(&stream_id.0, &data) {
                                 // Non-blocking push; drop-oldest applied inside the buffer.
-                                channel.push_chunk(stream_id, request_id, tagged);
+                                channel.push_chunk(stream_id, request_id, tagged, read_at);
                             }
-                            metrics
-                                .chunk_forward_seconds
-                                .observe(chunk_start.elapsed().as_secs_f64());
                         }
                         Message::Text(text_data) => {
                             let backend_msg = BackendMessage::from_text(&text_data);
@@ -309,9 +304,11 @@ pub async fn drain_close(ws: &mut BackendWs, deadline: Duration) {
 mod tests {
     use super::*;
     use crate::backend::connection::MAX_DETAIL_BYTES;
+    use crate::client::router::BinaryRouter;
     use crate::test_support::{WAIT, request, routed_request, waiting_audio};
     use bytes::Bytes;
     use futures_util::future::poll_immediate;
+    use std::cell::Cell;
     use std::os::fd::AsFd;
     use std::task::{Context, Wake, Waker};
     use tokio::io::AsyncReadExt;
@@ -379,7 +376,8 @@ mod tests {
     /// An attempt on a paused clock, and what the test controls and sees of it.
     struct Paused {
         cancel_tx: Option<watch::Sender<Option<tokio::time::Instant>>>,
-        metrics: Arc<Metrics>,
+        client: Arc<BinaryRouter>,
+        heard: Cell<usize>,
     }
 
     impl Paused {
@@ -393,14 +391,15 @@ mod tests {
             Self,
             impl Future<Output = (ForwardResult, Duration)> + use<>,
         ) {
-            let mut request = request();
+            let (mut request, client) = routed_request();
             request.text = text.into();
             request.retries_remaining = 3;
             let (cancel_tx, cancel_rx) = watch::channel(None);
             let metrics = Arc::new(Metrics::new().unwrap());
             let test = Self {
                 cancel_tx: Some(cancel_tx),
-                metrics: metrics.clone(),
+                client,
+                heard: Cell::new(0),
             };
             let attempt = async move {
                 let started = tokio::time::Instant::now();
@@ -422,10 +421,16 @@ mod tests {
             self.cancel_tx.as_ref().unwrap().send(now).unwrap();
         }
 
+        /// How many chunks the attempt has forwarded.
+        fn heard(&self) -> usize {
+            let new = waiting_audio(&self.client).len();
+            self.heard.set(self.heard.get() + new);
+            self.heard.get()
+        }
+
         /// Wait until the attempt has forwarded `n` chunks.
-        async fn forwarded(&self, n: u64) {
-            let count = || self.metrics.chunk_forward_seconds.get_sample_count();
-            busy_until(async || count() >= n).await;
+        async fn forwarded(&self, n: usize) {
+            busy_until(async || self.heard() >= n).await;
         }
     }
 
@@ -707,8 +712,11 @@ mod tests {
                 "{when:?}: {outcome:?}"
             );
             assert_eq!(took, HANG * 3 / 4, "{when:?}");
-            let forwarded = test.metrics.chunk_forward_seconds.get_sample_count();
-            assert_eq!(forwarded, u64::from(when == When::MidStream), "{when:?}");
+            assert_eq!(
+                test.heard(),
+                usize::from(when == When::MidStream),
+                "{when:?}"
+            );
         }
     }
 
@@ -973,7 +981,8 @@ mod tests {
         let metrics = Arc::new(Metrics::new().unwrap());
         let (cancel_tx, cancel_rx) = watch::channel(None);
         let hang = Duration::from_secs(60);
-        let attempt = run_and_drain(ws, request(), hang, cancel_rx, metrics.clone());
+        let (request, client) = routed_request();
+        let attempt = run_and_drain(ws, request, hang, cancel_rx, metrics);
         let mut attempt = Box::pin(attempt);
         assert!(poll_immediate(&mut attempt).await.is_none());
         begin(&mut backend, &mut attempt).await;
@@ -991,7 +1000,7 @@ mod tests {
 
         let outcome = attempt.await.outcome;
         assert!(matches!(outcome, ForwardOutcome::Cancelled), "{outcome:?}");
-        assert_eq!(metrics.chunk_forward_seconds.get_sample_count(), 0);
+        assert!(waiting_audio(&client).is_empty());
     }
 
     /// How an attempt ends that the backend answers with these frames, and the
