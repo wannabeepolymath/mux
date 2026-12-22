@@ -116,6 +116,8 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             };
 
+            // The parsing of a long text is part of what its client waits for.
+            let arrived = Instant::now();
             let parsed = match msg {
                 Message::Text(text) => ClientMessage::parse(&text),
                 Message::Binary(_) => {
@@ -153,7 +155,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         speaker_id,
                         channel: channel.clone(),
                         retries_remaining: config.max_retries,
-                        created_at: Instant::now(),
+                        created_at: arrived,
                         tried_backends: Vec::new(),
                     };
 
