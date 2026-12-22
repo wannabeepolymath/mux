@@ -89,6 +89,8 @@ pub struct PendingRequest {
     /// Its place in the order in which the dispatcher admitted the requests, which
     /// sets it then. The ids are given out before that, and not in this order.
     pub admission: u64,
+    /// How often it came back uncharged, see `MAX_FREE_RETURNS`.
+    pub free_returns: u32,
 }
 
 /// A stream as the client names it: unique among live requests only.
@@ -134,9 +136,6 @@ pub struct Dispatcher {
     /// it cannot be interrupted, and refuses connects while it generates. One
     /// that takes longer than the hang timeout is dropped all the same.
     discarding: HashMap<RequestId, InFlight>,
-    /// How often each request came back uncharged, see `MAX_FREE_RETURNS`.
-    /// Requests that ended go when the next one is counted.
-    free_returns: HashMap<RequestId, u32>,
     /// Every request that is queued or in flight, by the name its client knows
     /// it by. An entry goes away when the request reaches a terminal state; a
     /// cancel is terminal at once, so the id is reusable while the cancelled
@@ -176,7 +175,6 @@ impl Dispatcher {
             next_backend_idx: 0,
             in_flight: HashMap::new(),
             discarding: HashMap::new(),
-            free_returns: HashMap::new(),
             live: HashMap::new(),
             last_admission: 0,
             shutting_down: false,
@@ -546,17 +544,11 @@ impl Dispatcher {
         }
     }
 
-    /// Take back a request that the backend cannot have begun: unchanged, or as
+    /// Take back a request that the backend cannot have begun: uncharged, or as
     /// a failure once it used up its `MAX_FREE_RETURNS`.
-    fn return_request(&mut self, backend_id: BackendId, request: PendingRequest) {
-        let id = request.request_id;
-        self.live.insert(request.key(), id);
-        let live = &self.live;
-        self.free_returns
-            .retain(|counted, _| live.values().any(|id| id == counted));
-        let returns = self.free_returns.entry(id).or_insert(0);
-        if *returns < MAX_FREE_RETURNS {
-            *returns += 1;
+    fn return_request(&mut self, backend_id: BackendId, mut request: PendingRequest) {
+        if request.free_returns < MAX_FREE_RETURNS {
+            request.free_returns += 1;
             self.requeue(request);
         } else {
             self.charge_failure(backend_id, request, true, "not begun too often");
@@ -1215,6 +1207,7 @@ mod drain_tests {
                 created_at: std::time::Instant::now(),
                 tried_backends: Vec::new(),
                 admission: 0,
+                free_returns: 0,
             };
             dispatcher.live.insert(req.key(), req.request_id);
             dispatcher.queue.push_back(req).ok().expect("queue not full");
@@ -1330,6 +1323,7 @@ mod drain_tests {
             created_at: std::time::Instant::now(),
             tried_backends: Vec::new(),
             admission: 0,
+            free_returns: 0,
         };
         dispatcher.handle_new_request(req);
 
@@ -1398,6 +1392,7 @@ mod drain_tests {
             created_at: std::time::Instant::now(),
             tried_backends: Vec::new(),
             admission: 0,
+            free_returns: 0,
         };
         dispatcher.handle_stream_completed(result);
 
@@ -1544,6 +1539,7 @@ mod identity_tests {
                 created_at: Instant::now(),
                 tried_backends: Vec::new(),
                 admission: 0,
+                free_returns: 0,
             });
         }
 
@@ -1596,6 +1592,7 @@ mod identity_tests {
                 created_at: Instant::now(),
                 tried_backends: Vec::new(),
                 admission: 0,
+                free_returns: 0,
             });
         }
 
@@ -2480,7 +2477,6 @@ mod warm_slot_tests {
             }
             assert_eq!(d.queue.peek_at(0).unwrap().retries_remaining, 3);
             assert_clean(&d, 0);
-            assert_eq!(d.free_returns.len(), 1, "kept for a request that ended");
             let job = announce(&mut d, 0).try_recv().unwrap();
             let outcome = ForwardOutcome::Cancelled;
             complete(&mut d, 0, job, outcome);
@@ -3946,8 +3942,8 @@ mod warm_slot_tests {
     async fn loss_reported_after_the_circuit_opened_starts_no_second_cooldown() {
         for loss in [failed, closed] {
             let mut d = dispatcher_with_short_cooldown();
-            let request = request_with_retries(3);
-            d.free_returns.insert(request.request_id, MAX_FREE_RETURNS);
+            let mut request = request_with_retries(3);
+            request.free_returns = MAX_FREE_RETURNS;
             half_open(&mut d);
             assert_eq!(cooldowns_ended(&mut d).await, 1);
             d.handle_new_request(request);

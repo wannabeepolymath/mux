@@ -56,6 +56,7 @@ pub struct ForwardResult {
     pub created_at: Instant,
     pub tried_backends: Vec<BackendId>,
     pub admission: u64,
+    pub free_returns: u32,
 }
 
 impl ForwardResult {
@@ -74,6 +75,7 @@ impl ForwardResult {
             created_at: request.created_at,
             tried_backends: request.tried_backends,
             admission: request.admission,
+            free_returns: request.free_returns,
         }
     }
 
@@ -90,6 +92,7 @@ impl ForwardResult {
             created_at: self.created_at,
             tried_backends: self.tried_backends,
             admission: self.admission,
+            free_returns: self.free_returns,
         }
     }
 }

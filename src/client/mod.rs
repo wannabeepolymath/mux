@@ -182,6 +182,7 @@ async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         created_at: arrived,
                         tried_backends: Vec::new(),
                         admission: 0,
+                        free_returns: 0,
                     };
 
                     if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req)) {
