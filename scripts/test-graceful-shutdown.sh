@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Starts mock backends + the mux, then runs the python shutdown test.
+# Starts mock backends, then for each case a mux and the client in shutdown_test.py. A case
+# passes if the client saw what it should and the mux exited with the right status.
 # Cleans up everything on exit. To run beside something else, set the ports below.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,18 +40,55 @@ for ((i=0; i<BACKEND_WORKERS; i++)); do
     backend_csv="${backend_csv:+$backend_csv,}127.0.0.1:$p"
 done
 
-# Start mux.
-echo ">> Starting mux on :$MUX_PORT (metrics :$METRICS_PORT)..."
-"$MUX_BIN" \
-    --port "$MUX_PORT" \
-    --metrics-port "$METRICS_PORT" \
-    --backends "$backend_csv" \
-    --shutdown-timeout-secs 30 &
-mux_pid=$!
-wait_ports "$mux_pid" 15 "$MUX_PORT" "$METRICS_PORT"
-echo ">> Mux ready (PID=$mux_pid)."
+mux_pid=""
+failed=0
 
-# Run the python shutdown test, in the background so that a signal interrupts `wait`.
-export MUX_PID=$mux_pid
-"$PY" "$ROOT/scripts/shutdown_test.py" "ws://localhost:$MUX_PORT/v1/ws/speech" &
-wait $!
+fail() {  # fail CASE WHY
+    echo "FAIL: $1: $2"
+    failed=$((failed + 1))
+}
+
+run_case() {  # run_case CASE SHUTDOWN_TIMEOUT_SECS EXPECTED_STATUS
+    local client=0 status=0 t=0
+    # It has the ports. The cleanup kills it.
+    if kill -0 "$mux_pid" 2>/dev/null; then
+        fail "$1" "not run, the mux of an earlier case is still running"
+        return
+    fi
+
+    echo ">> $1: starting mux on :$MUX_PORT (metrics :$METRICS_PORT)..."
+    "$MUX_BIN" \
+        --port "$MUX_PORT" \
+        --metrics-port "$METRICS_PORT" \
+        --backends "$backend_csv" \
+        --shutdown-timeout-secs "$2" &
+    mux_pid=$!
+    wait_ports "$mux_pid" 15 "$MUX_PORT" "$METRICS_PORT" || { fail "$1" "the mux did not start"; return; }
+
+    # In the background so that a signal interrupts `wait`.
+    MUX_PID=$mux_pid "$PY" "$ROOT/scripts/shutdown_test.py" "$1" "ws://127.0.0.1:$MUX_PORT/v1/ws/speech" &
+    wait $! || client=$?
+
+    while kill -0 "$mux_pid" 2>/dev/null && (( t++ < 25 )); do sleep 0.2; done
+    if kill -0 "$mux_pid" 2>/dev/null; then
+        fail "$1" "the mux is still running 5 s after the client ended (client check: $client)"
+        return
+    fi
+    wait "$mux_pid" || status=$?
+    if (( client == 0 && status == $3 )); then
+        echo "PASS: $1"
+    else
+        fail "$1" "client check: $client, mux exit status: $status, expected 0 and $3"
+    fi
+}
+
+run_case clean-drain 30 0
+run_case idle 30 0
+run_case second-signal 30 1
+run_case deadline 1 1
+
+if (( failed > 0 )); then
+    echo "FAIL: graceful shutdown: $failed of the 4 cases failed"
+    exit 1
+fi
+echo "PASS: graceful shutdown verified"

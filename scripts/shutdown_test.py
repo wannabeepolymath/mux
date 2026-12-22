@@ -1,5 +1,6 @@
-"""End-to-end graceful-shutdown test. Run it via scripts/test-graceful-shutdown.sh,
-which starts the backends and the multiplexer and sets MUX_PID."""
+"""The client's side of one end-to-end graceful-shutdown case. Run it via
+scripts/test-graceful-shutdown.sh, which starts the backends and the multiplexer, sets
+MUX_PID, and checks the multiplexer's exit status."""
 
 import argparse
 import asyncio
@@ -14,101 +15,96 @@ except ImportError:
     print("Install websockets: pip install -r requirements.txt")
     sys.exit(1)
 
+# The longest answer the mock gives: 12 chunks. From the first one to `done` it takes 2.2 to
+# 3.6 s in calm mode. A signal or deadline that is to cut it short must come well before that.
+LONG_TEXT = "The quick brown fox jumps over the lazy dog. " * 8
 
-async def run_shutdown_test(ws_url: str) -> int:
-    """
-    Verify graceful shutdown by:
-      1) Starting a long-text stream on connection A.
-      2) Reading MUX_PID from env (orchestrator script sets this).
-      3) Sending SIGTERM to the mux.
-      4) Asserting connection A receives at least one chunk + a `done` frame
-         (not `error`), proving the in-flight stream completes naturally.
-      5) Trying to open a brand-new connection B — expecting refused
-         (listener dropped, port freed).
-      6) Sending a new `start` on A after SIGTERM — expecting an `error` text
-         frame mentioning "server shutting down".
+# Between two signals, and before the effect of one is checked.
+PAUSE = 0.3
 
-    Returns 0 on PASS, 1 on FAIL, 2 on misconfiguration (no MUX_PID).
-    """
-    mux_pid = os.environ.get("MUX_PID")
-    if not mux_pid:
-        print("MUX_PID not set; run via scripts/test-graceful-shutdown.sh")
-        return 2
-    mux_pid = int(mux_pid)
+# The signals to send, how each stream ends, in this order, and how many seconds the
+# multiplexer may take after the last signal until it has closed the connection.
+CASES = {
+    "clean-drain": ([signal.SIGTERM], [("late", "error"), ("running", "done")], 10),
+    "idle": ([signal.SIGINT], [], 5),
+    "second-signal": ([signal.SIGTERM, signal.SIGTERM], [("running", "error")], 5),
+    "deadline": ([signal.SIGTERM], [("running", "error")], 5),
+}
+GOING_AWAY = 1001
 
-    long_text = "The quick brown fox jumps over the lazy dog. " * 8
 
-    async with websockets.connect(ws_url) as ws_a:
-        # Start a long stream.
-        await ws_a.send(json.dumps({
-            "type": "start",
-            "stream_id": "drain-me",
-            "text": long_text,
-            "speaker_id": 0,
-        }))
+async def start(ws, stream_id: str) -> None:
+    await ws.send(json.dumps({
+        "type": "start", "stream_id": stream_id, "text": LONG_TEXT, "speaker_id": 0,
+    }))
 
-        # Wait for `queued` ack.
-        ack = json.loads(await ws_a.recv())
-        assert ack["type"] == "queued", f"expected queued, got {ack}"
 
-        # Wait for the first audio chunk so we know the stream is dispatched.
+async def read_to_close(ws, ends: list) -> int:
+    """Adds how each stream ends to `ends`. Returns the code of the Close frame, or None if
+    the connection ended without one."""
+    try:
         while True:
-            msg = await ws_a.recv()
-            if isinstance(msg, (bytes, bytearray)):
-                break
-            parsed = json.loads(msg)
-            if parsed.get("type") == "error":
-                print(f"FAIL: pre-shutdown error: {parsed}")
-                return 1
+            msg = await ws.recv()
+            if isinstance(msg, str):
+                msg = json.loads(msg)
+                if msg["type"] in ("done", "error"):
+                    ends.append((msg["stream_id"], msg["type"]))
+    except websockets.ConnectionClosed as e:
+        return e.rcvd.code if e.rcvd else None
 
-        # Stream is in flight. Send SIGTERM to the mux.
-        os.kill(mux_pid, signal.SIGTERM)
 
-        # Try a new connection — should be refused (listener dropped).
+async def run_case(case: str, url: str, mux_pid: int) -> str:
+    """Returns what is wrong, or an empty string."""
+    signals, expected_ends, limit = CASES[case]
+    async with websockets.connect(url) as ws:
+        if expected_ends:
+            await start(ws, "running")
+            # Audio shows that a backend has it.
+            while isinstance(msg := await ws.recv(), str):
+                if json.loads(msg)["type"] != "queued":
+                    return f"before the signal: {msg}"
+
+        for sig in signals:
+            os.kill(mux_pid, sig)
+            await asyncio.sleep(PAUSE)
+
+        if case == "clean-drain":
+            try:
+                async with websockets.connect(url):
+                    return "a new connection is accepted after the signal"
+            except ConnectionRefusedError:
+                pass
+            await start(ws, "late")
+
+        ends = []
         try:
-            await asyncio.wait_for(websockets.connect(ws_url), timeout=2.0)
-            print("FAIL: mux still accepting new connections after SIGTERM")
-            return 1
-        except (ConnectionRefusedError, OSError, asyncio.TimeoutError, websockets.WebSocketException):
-            pass  # expected
+            code = await asyncio.wait_for(read_to_close(ws, ends), limit)
+        except asyncio.TimeoutError:
+            return f"connection still open {limit} s after the signal; streams ended: {ends}"
+        if ends != expected_ends:
+            return f"streams ended: {ends}, expected: {expected_ends}"
+        if code != GOING_AWAY:
+            return f"close code {code}, expected {GOING_AWAY}"
+        return ""
 
-        # Try a new `start` on connection A — should get error.
-        await ws_a.send(json.dumps({
-            "type": "start",
-            "stream_id": "after-sig",
-            "text": "should fail",
-            "speaker_id": 0,
-        }))
 
-        got_after_sig_error = False
-        got_done_for_drain = False
-
-        # Drain the connection until the server closes it.
-        try:
-            while True:
-                msg = await asyncio.wait_for(ws_a.recv(), timeout=60.0)
-                if isinstance(msg, (bytes, bytearray)):
-                    continue
-                parsed = json.loads(msg)
-                if parsed.get("type") == "done" and parsed.get("stream_id") == "drain-me":
-                    got_done_for_drain = True
-                elif parsed.get("type") == "error" and parsed.get("stream_id") == "after-sig":
-                    got_after_sig_error = True
-        except (websockets.ConnectionClosed, asyncio.TimeoutError):
-            pass
-
-        if not got_done_for_drain:
-            print("FAIL: in-flight stream did not receive done after SIGTERM")
-            return 1
-        if not got_after_sig_error:
-            print("FAIL: post-SIGTERM start did not receive error frame")
-            return 1
-        print("PASS: graceful shutdown verified")
-        return 0
+async def main(case: str, url: str, mux_pid: int) -> int:
+    try:
+        wrong = await asyncio.wait_for(run_case(case, url, mux_pid), 30)
+    except (OSError, asyncio.TimeoutError, websockets.WebSocketException) as e:
+        wrong = repr(e)
+    if wrong:
+        print(f"{case}: {wrong}")
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Verify graceful SIGTERM shutdown drains in-flight streams.")
+        description="Shut the multiplexer down and check what a client sees.")
+    parser.add_argument("case", choices=CASES)
     parser.add_argument("url", help="Multiplexer WebSocket URL")
-    sys.exit(asyncio.run(run_shutdown_test(parser.parse_args().url)))
+    args = parser.parse_args()
+    if not os.environ.get("MUX_PID"):
+        print("MUX_PID not set; run via scripts/test-graceful-shutdown.sh")
+        sys.exit(2)
+    sys.exit(asyncio.run(main(args.case, args.url, int(os.environ["MUX_PID"]))))
