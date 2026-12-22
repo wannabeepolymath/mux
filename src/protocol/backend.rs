@@ -39,6 +39,10 @@ struct RawError {
 impl BackendMessage {
     /// Parse a text frame from the backend into a structured message.
     pub fn from_text(text: &str) -> Self {
+        // From an array serde would take the fields in their order.
+        if !text.trim_start().starts_with('{') {
+            return Self::Unknown(clip(text).to_owned());
+        }
         let raw: RawBackendText = match serde_json::from_str(text) {
             Ok(r) => r,
             Err(_) => return Self::Unknown(clip(text).to_owned()),
@@ -106,6 +110,37 @@ mod tests {
     fn parse_unknown_type() {
         let msg = BackendMessage::from_text(r#"{"type":"unexpected_galaxy","data":42}"#);
         assert!(matches!(msg, BackendMessage::Unknown(_)));
+    }
+
+    /// The arrays hold the fields in their order, which serde would accept.
+    #[test]
+    fn only_an_object_is_a_message() {
+        for text in [
+            r#"["queued"]"#,
+            r#" ["done"]"#,
+            r#"["error"]"#,
+            r#""queued""#,
+            "null",
+            "",
+        ] {
+            let msg = BackendMessage::from_text(text);
+            assert!(matches!(msg, BackendMessage::Unknown(kept) if kept == text));
+        }
+        // As the mock backend writes them, and with blanks ahead.
+        for blanks in ["", " \r\n\t"] {
+            let parse = |text: &str| BackendMessage::from_text(&format!("{blanks}{text}"));
+            let queued = parse(r#"{"type": "queued", "queue_depth": 0}"#);
+            assert!(matches!(queued, BackendMessage::Queued));
+            let done = parse(
+                r#"{"type": "done", "audio_duration": 1.6, "total_time": 0.9, "rtf": 1.78, "total_bytes": 76800}"#,
+            );
+            assert!(matches!(done, BackendMessage::Done { audio_duration: Some(1.6) }));
+            let busy = "Worker busy \u{2014} one request at a time";
+            let error = parse(
+                r#"{"type": "error", "message": "Worker busy \u2014 one request at a time"}"#,
+            );
+            assert!(matches!(error, BackendMessage::Error { message } if message == busy));
+        }
     }
 
     #[test]
