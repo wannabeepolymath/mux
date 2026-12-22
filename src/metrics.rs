@@ -49,7 +49,8 @@ pub struct Metrics {
     pub backpressure_drops_total: IntCounter,
 
     /// Lifetime count of queued and in-flight requests ended because the
-    /// graceful-shutdown deadline expired. Should normally be 0.
+    /// graceful-shutdown deadline expired or a second signal came. Should normally
+    /// be 0.
     pub shutdown_force_cancelled_total: IntCounter,
 }
 
@@ -162,7 +163,8 @@ impl Metrics {
 
         let shutdown_force_cancelled_total = IntCounter::with_opts(Opts::new(
             "mux_shutdown_force_cancelled_total",
-            "Requests, in-flight or queued, force-cancelled by graceful-shutdown deadline",
+            "Requests, in-flight or queued, force-cancelled by the graceful-shutdown \
+             deadline or a second signal",
         ))?;
         registry.register(Box::new(shutdown_force_cancelled_total.clone()))?;
 
