@@ -13,9 +13,12 @@ use crate::backend::connection::BackendConn;
 pub struct Metrics {
     pub registry: Registry,
 
-    /// Every `start` counts once, by how it ended: "success", "error" (also if it
+    /// Every request counts once, by how it ended: "success", "error" (also if it
     /// was rejected), or "cancelled" if its client cancelled it or left before
-    /// that. "retry" counts each new attempt after a failed one, in addition.
+    /// that. A request is a `start` that reached the dispatcher: a message that the
+    /// client's reader refused is none. "retry" counts, in addition, each time that
+    /// a failed request is put back for another attempt. It may be cancelled before
+    /// that one starts.
     pub requests_total: IntCounterVec,
 
     /// From the arrival of a request that succeeded to the first chunk of the
@@ -23,7 +26,8 @@ pub struct Metrics {
     pub ttfc_seconds: Histogram,
 
     /// From the read of a chunk from the backend to the end of its write to the
-    /// client, in seconds. Chunks that are dropped do not count.
+    /// client, in seconds. A chunk counts when the writer saw its write end: not if
+    /// it was dropped, nor if the connection ended first.
     pub chunk_forward_seconds: Histogram,
 
     /// Current depth of the global request queue.

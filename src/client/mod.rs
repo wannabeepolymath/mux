@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
+use crate::backend::clip;
 use crate::config::Config;
 use crate::dispatch::{DispatchEvent, PendingRequest};
 use crate::metrics::Metrics;
@@ -131,10 +132,13 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Ok(
                     ClientMessage::Start { stream_id, .. } | ClientMessage::Cancel { stream_id },
                 ) if !(1..=MAX_STREAM_ID_BYTES).contains(&stream_id.len()) => {
-                    format!(
+                    let error = format!(
                         "invalid stream_id: must be 1 to {MAX_STREAM_ID_BYTES} bytes of UTF-8, got {}",
                         stream_id.len()
-                    )
+                    );
+                    let stream = clip(&stream_id);
+                    tracing::debug!(client = %client_addr, ?stream, error, "unusable message");
+                    error
                 }
                 Ok(ClientMessage::Start {
                     stream_id,

@@ -894,6 +894,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_with_an_unusable_id_is_one_debug_line_with_its_reason() {
+        let (logs, _guard) = Logs::capture();
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        for (id, shown) in [("", ""), (&*"\n".repeat(MAX_MESSAGE / 4), r"\n\n\n")] {
+            let before = logs.lines("invalid stream_id").len();
+            c.start(id, "a").await;
+            assert_eq!(c.expect_text("error").await["stream_id"], "");
+            let lines = logs.lines("invalid stream_id");
+            assert_eq!(lines.len(), before + 1, "{lines:?}");
+            let line = &lines[before];
+            assert!(line.contains(" DEBUG ") && line.len() < 1000, "{line:.2000}");
+            assert!(line.contains(&format!("stream=\"{shown}")), "{line}");
+            assert!(line.contains(&format!("got {}", id.len())), "{line}");
+        }
+        // It never was a request. The longest id that can be used is one.
+        let count = |status| mux.metrics.requests_total.with_label_values(&[status]).get();
+        assert_eq!((count("error"), count("success")), (0, 0));
+        let longest = "x".repeat(255);
+        c.start(&longest, "a").await;
+        assert_done(&c.finish(1).await[&longest], "a", 1);
+        assert_eq!((count("error"), count("success")), (0, 1));
+        assert_eq!(logs.lines("invalid stream_id").len(), 2);
+    }
+
+    #[tokio::test]
     async fn binary_frame_is_refused_and_the_connection_goes_on() {
         let mux = spawn_mux(1).await;
         let mut c = TestClient::connect(mux.addr).await;
