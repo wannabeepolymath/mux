@@ -741,8 +741,11 @@ mod tests {
         let mux = Mux::over_with(vec![backend], named).await;
         mux.all_ready().await;
         assert_eq!(mux.health().await.backends[0].addr, name);
-        let states = &mux.metrics.backend_state;
-        assert_eq!(states.with_label_values(&[&name, "ready"]).get(), 1);
+        let scrape = prometheus::TextEncoder::new()
+            .encode_to_string(&mux.metrics.registry.gather())
+            .unwrap();
+        let ready = format!("mux_backend_state{{backend=\"{name}\",state=\"ready\"}} 1");
+        assert!(scrape.contains(&ready), "{scrape}");
 
         let mut client = TestClient::connect(mux.addr).await;
         client.start("s1", "one two").await;
