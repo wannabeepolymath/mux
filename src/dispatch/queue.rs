@@ -16,7 +16,7 @@ pub struct BoundedQueue<T> {
 impl<T> BoundedQueue<T> {
     pub fn new(max_depth: usize) -> Self {
         Self {
-            inner: VecDeque::with_capacity(max_depth),
+            inner: VecDeque::new(),
             max_depth,
         }
     }
@@ -100,6 +100,14 @@ mod tests {
         q.push_back(1).unwrap();
         q.push_back(2).unwrap();
         assert!(q.push_back(3).is_err());
+    }
+
+    #[test]
+    fn deep_queue_reserves_nothing_until_it_is_used() {
+        let mut q = BoundedQueue::new(1_000_000);
+        assert_eq!(q.inner.capacity(), 0);
+        (0..1000).for_each(|n| q.push_back(n).unwrap());
+        assert!(!q.is_full());
     }
 
     #[test]
