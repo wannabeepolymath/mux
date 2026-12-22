@@ -70,9 +70,11 @@ const MAX_IDLE_FRAMES: u32 = 20;
 
 /// Limit on what one backend socket may have waiting to be written. By default
 /// there is none, and every Ping of a backend that does not read adds a Pong.
-/// Room for the largest `start`: a client frame is at most 16 MiB, and its text
-/// does not grow on the way.
-const MAX_WRITE_BUFFER: usize = 17 << 20;
+/// Room for the largest `start`, and 64 KiB for its frame header and for Pongs. A
+/// client sends at most 1 MiB, see `MAX_MESSAGE` in `server.rs`, and its `start`
+/// is not longer when it is encoded again: no character has a shorter form in
+/// JSON, and the `speaker_id` that it may lack takes less than its `stream_id`.
+const MAX_WRITE_BUFFER: usize = (1 << 20) + (64 << 10);
 
 /// Largest message a backend may send, in one frame or in fragments. Must stay
 /// below the write buffer of a client connection, see `MAX_WRITE_BUFFER` in
@@ -636,7 +638,7 @@ mod tests {
         let config = *connection().await.0.get_config();
         let (near, far) = tokio::io::duplex(PIPE);
         let mut ws = WebSocketStream::from_raw_socket(near, Role::Client, Some(config)).await;
-        let start = 16 << 20;
+        let start = 1 << 20;
         ws.feed(Message::text("x".repeat(start))).await.unwrap();
 
         let (mut far_rx, mut far_tx) = tokio::io::split(far);

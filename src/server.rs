@@ -797,23 +797,37 @@ mod tests {
     /// A `start` for stream "s1" whose message has this many bytes. Its text is
     /// one word.
     fn start_of(bytes: usize) -> String {
-        let frame = |text: &str| format!(r#"{{"type":"start","stream_id":"s1","text":"{text}"}}"#);
-        frame(&"x".repeat(bytes - frame("").len()))
+        start_with("x", bytes)
     }
 
-    /// The largest one also shows that the limit fits the write buffer of a
+    /// The same with this character, as JSON, over and over in its text.
+    fn start_with(character: &str, bytes: usize) -> String {
+        let frame = |text: &str| format!(r#"{{"type":"start","stream_id":"s1","text":"{text}"}}"#);
+        let left = bytes - frame("").len();
+        let text = character.repeat(left / character.len());
+        frame(&(text + &"x".repeat(left % character.len())))
+    }
+
+    /// The largest ones also show that the limit fits the write buffer of a
     /// backend connection, or the `start` would not get through.
     #[tokio::test]
     async fn start_up_to_the_message_limit_is_served() {
         let mux = spawn_mux(1).await;
         let mut c = TestClient::connect(mux.addr).await;
-        for bytes in [512 << 10, MAX_MESSAGE] {
-            let start = start_of(bytes);
+        for (character, bytes) in [
+            ("x", 512 << 10),
+            ("x", MAX_MESSAGE),
+            // Those that JSON has to escape.
+            (r#"\""#, MAX_MESSAGE),
+            (r"\u0001", MAX_MESSAGE),
+        ] {
+            let start = start_with(character, bytes);
+            assert_eq!(start.len(), bytes);
             c.send_bytes(&frame(0x81, bytes, &start)).await.unwrap();
             let result = c.finish(1).await.remove("s1").unwrap();
-            assert_eq!(result.terminal["type"], "done", "{bytes}");
-            let word = result.words.concat();
-            assert!(word.len() > bytes - 100 && start.contains(&word));
+            assert_eq!(result.terminal["type"], "done", "{character} {bytes}");
+            let sent: serde_json::Value = serde_json::from_str(&start).unwrap();
+            assert!(sent["text"] == result.words.concat(), "{character} {bytes}");
         }
     }
 
