@@ -79,8 +79,9 @@ const MAX_WRITE_BUFFER: usize = 17 << 20;
 /// `server.rs`: audio that does not fit there with its tag ends that connection.
 const MAX_MESSAGE: usize = 16 << 20;
 
-/// Open a WebSocket connection to a backend. A name is looked up each time, and
-/// every address it has is tried.
+/// Open a WebSocket connection to a backend. A name is looked up each time. Its
+/// addresses are tried in the resolver's order, one after the other, until one
+/// completes the handshake; if none does, the error is that of the last.
 async fn open(addr: &BackendAddr, lookup: &Arc<Semaphore>) -> Result<BackendWs, WsError> {
     let url = format!("ws://{addr}/v1/ws/speech");
     // No Nagle, for low TTFC.
@@ -88,11 +89,19 @@ async fn open(addr: &BackendAddr, lookup: &Arc<Semaphore>) -> Result<BackendWs, 
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE))
         .max_write_buffer_size(MAX_WRITE_BUFFER);
-    let tcp = TcpStream::connect(&addresses(addr, lookup).await?[..]).await?;
-    tcp.set_nodelay(true)?;
-    let tcp = MaybeTlsStream::Plain(tcp);
-    let (ws, _response) = client_async_with_config(&url, tcp, Some(config)).await?;
-    Ok(ws)
+    let mut error = io::Error::other("the name has no address").into();
+    for address in addresses(addr, lookup).await? {
+        let attempt = async {
+            let tcp = TcpStream::connect(address).await?;
+            tcp.set_nodelay(true)?;
+            client_async_with_config(&url, MaybeTlsStream::Plain(tcp), Some(config)).await
+        };
+        match attempt.await {
+            Ok((ws, _response)) => return Ok(ws),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
 }
 
 /// Where to connect to for `addr`. Fails at once if an earlier lookup of this
@@ -908,6 +917,54 @@ mod tests {
         d.handle_connection_established(BackendId(0), epoch, slot);
         assert_eq!(d.backends[0].state, BackendState::Ready);
         assert_eq!(lookups(STUCK), 2);
+    }
+
+    /// Accepts TCP, and answers each handshake for `host` with an HTTP error.
+    async fn spawn_http_only(host: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(tcp.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.contains(&format!("Host: {host}\r\n")), "{request}");
+                let answer = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                tcp.write_all(answer).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn addresses_of_a_name_are_tried_until_one_does_the_handshake() {
+        const NAME: &str = "Two.test:9100";
+        let nobody: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let http_only = spawn_http_only(NAME).await;
+        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let addr = NAME.parse().unwrap();
+        for first in [nobody, http_only] {
+            let answer = vec![first, backend.addr];
+            fake_name(NAME, move || answer.clone());
+            let ws = open(&addr, &one_lookup()).await.expect("second not tried");
+            let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+                unreachable!("not a plain connection");
+            };
+            assert_eq!(tcp.peer_addr().unwrap(), backend.addr);
+            assert!(tcp.nodelay().unwrap());
+            let named = |c: &mut Config| c.backend_addrs = vec![NAME.parse().unwrap()];
+            Mux::over_with(Vec::new(), named).await.all_ready().await;
+        }
+        // In the resolver's order, and the last one gives the error.
+        for (answer, http_error) in [([nobody, http_only], true), ([http_only, nobody], false)] {
+            fake_name(NAME, move || answer.to_vec());
+            let error = open(&addr, &one_lookup()).await.unwrap_err();
+            assert_eq!(matches!(error, WsError::Http(_)), http_error, "{error}");
+        }
+        fake_name(NAME, Vec::new);
+        assert!(open(&addr, &one_lookup()).await.is_err());
     }
 
     /// No retries, no drain and no queue timeout: a free backend serves, and a
