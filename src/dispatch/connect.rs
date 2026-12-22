@@ -1,14 +1,17 @@
 use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::future::poll_immediate;
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::connect_async_with_config;
+use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{MaybeTlsStream, client_async_with_config};
 
 use super::DispatchEvent;
 use crate::backend::{BackendWs, ConnectionLoss, SlotJob, clip};
@@ -78,15 +81,46 @@ const MAX_MESSAGE: usize = 16 << 20;
 
 /// Open a WebSocket connection to a backend. A name is looked up each time, and
 /// every address it has is tried.
-async fn open(addr: &BackendAddr) -> Result<BackendWs, WsError> {
+async fn open(addr: &BackendAddr, lookup: &Arc<Semaphore>) -> Result<BackendWs, WsError> {
     let url = format!("ws://{addr}/v1/ws/speech");
     // No Nagle, for low TTFC.
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE))
         .max_write_buffer_size(MAX_WRITE_BUFFER);
-    let (ws, _response) = connect_async_with_config(&url, Some(config), true).await?;
+    let tcp = TcpStream::connect(&addresses(addr, lookup).await?[..]).await?;
+    tcp.set_nodelay(true)?;
+    let tcp = MaybeTlsStream::Plain(tcp);
+    let (ws, _response) = client_async_with_config(&url, tcp, Some(config)).await?;
     Ok(ws)
+}
+
+/// Where to connect to for `addr`. Fails at once if an earlier lookup of this
+/// backend is still running, see `BackendConn::lookup`.
+async fn addresses(addr: &BackendAddr, lookup: &Arc<Semaphore>) -> io::Result<Vec<SocketAddr>> {
+    if let Some(address) = addr.ip_address() {
+        return Ok(vec![address]);
+    }
+    let Ok(permit) = lookup.clone().try_acquire_owned() else {
+        let error = "an earlier lookup of the backend's name is still running";
+        return Err(io::Error::other(error));
+    };
+    let name = addr.to_string();
+    let found = tokio::task::spawn_blocking(move || {
+        // Kept until the lookup returns, also if nobody waits for it any more.
+        let _permit = permit;
+        resolve(&name)
+    });
+    found.await?
+}
+
+/// Look a name up as the system does. Blocks for as long as that takes.
+fn resolve(name: &str) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(answer) = tests::fake_answer(name) {
+        return Ok(answer);
+    }
+    Ok(name.to_socket_addrs()?.collect())
 }
 
 /// Own one connection to a backend for its whole life: connect, announce the
@@ -98,8 +132,11 @@ async fn open(addr: &BackendAddr) -> Result<BackendWs, WsError> {
 /// `attempt` controls the backoff delay (0 = immediate, higher = exponential).
 /// `epoch` is echoed in every report about the connection but `StreamCompleted`,
 /// which needs none: the dispatcher does not replace a connection before that.
+/// `lookup` is the backend's, see `BackendConn`.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_task(
     addr: BackendAddr,
+    lookup: Arc<Semaphore>,
     backend_id: BackendId,
     epoch: u64,
     attempt: u32,
@@ -111,7 +148,7 @@ pub async fn connect_task(
         tokio::time::sleep(backoff).await;
     }
 
-    let error = match tokio::time::timeout(config.connect_timeout, open(&addr)).await {
+    let error = match tokio::time::timeout(config.connect_timeout, open(&addr, &lookup)).await {
         Ok(Ok(mut ws)) => {
             let settle = tokio::time::timeout(SETTLE_WINDOW, watch_idle(&mut ws));
             let Ok(loss) = settle.await else {
@@ -269,22 +306,56 @@ mod tests {
         waiting_audio,
     };
     use futures_util::SinkExt;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::protocol::Role;
     use tokio_tungstenite::tungstenite::protocol::frame::Frame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
-    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    type Answer = Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>;
+
+    /// How `resolve` answers for the names that a test has made up, and how
+    /// often it was asked. Each test has names of its own.
+    static FAKES: Mutex<Option<HashMap<String, (Answer, usize)>>> = Mutex::new(None);
+
+    fn fake_name(name: &str, answer: impl Fn() -> Vec<SocketAddr> + Send + Sync + 'static) {
+        let mut fakes = FAKES.lock().unwrap();
+        let fakes = fakes.get_or_insert_default();
+        fakes.insert(name.into(), (Arc::new(answer), 0));
+    }
+
+    pub fn fake_answer(name: &str) -> Option<Vec<SocketAddr>> {
+        let answer = {
+            let mut fakes = FAKES.lock().unwrap();
+            let (answer, asked) = fakes.as_mut()?.get_mut(name)?;
+            *asked += 1;
+            answer.clone()
+        };
+        Some(answer())
+    }
+
+    fn lookups(name: &str) -> usize {
+        FAKES.lock().unwrap().as_ref().unwrap()[name].1
+    }
+
+    fn one_lookup() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(1))
+    }
 
     /// A connection opened as `connect_task` does, and the backend's end of it.
+    /// It is given by address, so it needs no lookup, and is allowed none.
     async fn connection() -> (BackendWs, WebSocketStream<TcpStream>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string().parse().unwrap();
-        let (ws, backend) = tokio::join!(open(&addr), async {
+        let no_lookup = Arc::new(Semaphore::new(0));
+        let ws = async { open(&addr, &no_lookup).await.unwrap() };
+        tokio::join!(ws, async {
             let (tcp, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(tcp).await.unwrap()
-        });
-        (ws.unwrap(), backend)
+        })
     }
 
     /// Wait until `bytes` from the backend, or its FIN, can be read.
@@ -640,7 +711,7 @@ mod tests {
             let config = config(vec![addr]);
             let (tx, mut rx) = mpsc::channel(8);
             let name = addr.to_string().parse().unwrap();
-            let connect = connect_task(name, BackendId(0), 7, 0, config, tx);
+            let connect = connect_task(name, one_lookup(), BackendId(0), 7, 0, config, tx);
             tokio::join!(connect, backend);
             let Some(DispatchEvent::ConnectionLost { loss, .. }) = rx.recv().await else {
                 panic!("announced, {message:?}");
@@ -771,6 +842,72 @@ mod tests {
             assert_eq!(b.reconnect_attempt, failures, "no backoff");
             assert_eq!(b.circuit.state(), CircuitState::Closed);
         }
+    }
+
+    /// The next report to the dispatcher of a connect made or lost.
+    async fn next_report(d: &mut Dispatcher) -> DispatchEvent {
+        let event = tokio::time::timeout(WAIT, d.dispatch_rx.recv()).await;
+        event.expect("no report").unwrap()
+    }
+
+    /// The system resolver may take longer than any connect timeout.
+    #[tokio::test]
+    async fn blocked_lookup_is_the_only_one_of_its_backend() {
+        const STUCK: &str = "stuck.test:9100";
+        const OTHER: &str = "other.test:9100";
+        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let addr = backend.addr;
+        // Dropped at the latest when the test ends, so the runtime can end too.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        fake_name(STUCK, move || {
+            let _ = released.lock().unwrap().recv();
+            vec![addr]
+        });
+        fake_name(OTHER, move || vec![addr]);
+
+        let mut config = config(Vec::new());
+        let c = Arc::make_mut(&mut config);
+        c.backend_addrs = [STUCK, OTHER].map(|name| name.parse().unwrap()).into();
+        c.connect_timeout = Duration::from_secs(1);
+        let mut d = Dispatcher::new(config, Arc::new(Metrics::new().unwrap()));
+        d.spawn_connect(BackendId(0));
+        for failures in 1..=3 {
+            let DispatchEvent::ConnectionLost { epoch, loss, .. } = next_report(&mut d).await
+            else {
+                panic!("not reported as lost");
+            };
+            let ConnectionLoss::Failed(error) = &loss else {
+                panic!("not a failed connect: {loss:?}");
+            };
+            // The first one waited for the lookup, the others end at once.
+            let expected = ["connect timeout", "earlier lookup"][usize::from(failures > 1)];
+            assert!(error.contains(expected), "{failures}: {error}");
+            assert_eq!(lookups(STUCK), 1);
+            if failures == 3 {
+                // Before the next attempt, so that this one finds it over.
+                d.spawn_connect(BackendId(1));
+                let other = next_report(&mut d).await;
+                let DispatchEvent::ConnectionEstablished { backend_id, .. } = other else {
+                    panic!("held up by the lookup of another backend");
+                };
+                assert_eq!((backend_id, lookups(OTHER)), (BackendId(1), 1));
+                drop(release);
+                let over = d.backends[0].lookup.acquire();
+                drop(tokio::time::timeout(WAIT, over).await.unwrap().unwrap());
+                d.handle_connection_lost(BackendId(0), epoch, loss, false);
+                break;
+            }
+            d.handle_connection_lost(BackendId(0), epoch, loss, false);
+            assert_eq!(d.backends[0].reconnect_attempt, failures, "no backoff");
+        }
+        let DispatchEvent::ConnectionEstablished { epoch, slot, .. } = next_report(&mut d).await
+        else {
+            panic!("not connected once the lookup was over");
+        };
+        d.handle_connection_established(BackendId(0), epoch, slot);
+        assert_eq!(d.backends[0].state, BackendState::Ready);
+        assert_eq!(lookups(STUCK), 2);
     }
 
     /// No retries, no drain and no queue timeout: a free backend serves, and a

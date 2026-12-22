@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::BackendAddr;
@@ -56,6 +57,10 @@ pub const MIN_READY_TIME: Duration = Duration::from_secs(1);
 pub struct BackendConn {
     pub id: BackendId,
     pub addr: BackendAddr,
+    /// One permit, held by a lookup of the name in `addr` until it returns. That
+    /// may be long after the connect that started it gave up: it cannot be
+    /// interrupted, and without this each connect would add another one.
+    pub lookup: Arc<Semaphore>,
     pub state: BackendState,
     pub circuit: CircuitBreaker,
     pub scoring: BackendScoring,
@@ -80,6 +85,7 @@ impl BackendConn {
         Self {
             id,
             addr,
+            lookup: Arc::new(Semaphore::new(1)),
             state: BackendState::Disconnected,
             circuit: CircuitBreaker::new(circuit_threshold),
             scoring: BackendScoring::new(),

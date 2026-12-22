@@ -1033,6 +1033,7 @@ impl Dispatcher {
         let dispatch_tx = self.dispatch_tx.clone();
         let task = connect::connect_task(
             backend.addr.clone(),
+            backend.lookup.clone(),
             backend_id,
             epoch,
             backend.reconnect_attempt,
