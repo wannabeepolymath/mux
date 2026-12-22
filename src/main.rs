@@ -118,11 +118,9 @@ async fn main() {
     })
     .await;
 
-    let status = exit_status(&end);
-    if status != 0 {
-        // Returning would wait for tasks, and one that hangs may be the reason.
-        std::process::exit(status);
-    }
+    // Returning would wait for tasks. One that hangs may be the reason for a
+    // failure, and a name lookup that hangs would hold up a clean exit.
+    std::process::exit(exit_status(&end));
 }
 
 #[cfg(test)]
