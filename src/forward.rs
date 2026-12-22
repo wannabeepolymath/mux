@@ -55,6 +55,7 @@ pub struct ForwardResult {
     pub retries_remaining: u32,
     pub created_at: Instant,
     pub tried_backends: Vec<BackendId>,
+    pub admission: u64,
 }
 
 impl ForwardResult {
@@ -72,6 +73,7 @@ impl ForwardResult {
             retries_remaining: request.retries_remaining,
             created_at: request.created_at,
             tried_backends: request.tried_backends,
+            admission: request.admission,
         }
     }
 
@@ -87,6 +89,7 @@ impl ForwardResult {
             retries_remaining: self.retries_remaining,
             created_at: self.created_at,
             tried_backends: self.tried_backends,
+            admission: self.admission,
         }
     }
 }

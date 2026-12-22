@@ -99,6 +99,7 @@ pub fn request() -> PendingRequest {
         retries_remaining: 0,
         created_at: Instant::now(),
         tried_backends: Vec::new(),
+        admission: 0,
     }
 }
 

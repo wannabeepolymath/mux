@@ -86,6 +86,9 @@ pub struct PendingRequest {
     pub created_at: Instant,
     /// Backends this request failed on. A retry prefers any other one.
     pub tried_backends: Vec<BackendId>,
+    /// Its place in the order in which the dispatcher admitted the requests, which
+    /// sets it then. The ids are given out before that, and not in this order.
+    pub admission: u64,
 }
 
 /// A stream as the client names it: unique among live requests only.
@@ -140,6 +143,8 @@ pub struct Dispatcher {
     /// attempt is still draining. Also what the per-connection stream limit
     /// counts, so events are judged in the order the client sent them.
     live: HashMap<StreamKey, RequestId>,
+    /// The last `PendingRequest::admission` that was given out.
+    last_admission: u64,
     shutting_down: bool,
     drain_done_tx: Option<oneshot::Sender<()>>,
 }
@@ -173,6 +178,7 @@ impl Dispatcher {
             discarding: HashMap::new(),
             free_returns: HashMap::new(),
             live: HashMap::new(),
+            last_admission: 0,
             shutting_down: false,
             drain_done_tx: None,
         }
@@ -259,7 +265,7 @@ impl Dispatcher {
         }
     }
 
-    fn handle_new_request(&mut self, req: PendingRequest) {
+    fn handle_new_request(&mut self, mut req: PendingRequest) {
         let key = req.key();
         let request_id = req.request_id;
 
@@ -300,6 +306,8 @@ impl Dispatcher {
 
         let channel = req.channel.clone();
         let queue_depth = self.queue.len();
+        self.last_admission += 1;
+        req.admission = self.last_admission;
         if self.queue.push_back(req).is_err() {
             let message = format!("queue full ({queue_depth}/{})", self.config.max_queue_depth);
             self.reject(key, &channel, message);
@@ -556,14 +564,13 @@ impl Dispatcher {
     }
 
     /// Put a request back in the queue for another attempt, ahead of all that
-    /// arrived after it. Not at the head: newer retries would keep overtaking one
+    /// were admitted after it. Not at the head: newer retries would keep overtaking one
     /// that waits for a backend it has not tried.
     fn requeue(&mut self, retry: PendingRequest) {
-        let id = retry.request_id;
-        self.live.insert(retry.key(), id);
-        // Ids are given out in the order of arrival.
+        self.live.insert(retry.key(), retry.request_id);
+        let admission = retry.admission;
         self.queue
-            .put_back(retry, |other| other.request_id.0 > id.0);
+            .put_back(retry, |other| other.admission > admission);
         self.metrics.queue_depth.set(self.queue.len() as i64);
     }
 
@@ -1207,6 +1214,7 @@ mod drain_tests {
                 retries_remaining: 0,
                 created_at: std::time::Instant::now(),
                 tried_backends: Vec::new(),
+                admission: 0,
             };
             dispatcher.live.insert(req.key(), req.request_id);
             dispatcher.queue.push_back(req).ok().expect("queue not full");
@@ -1321,6 +1329,7 @@ mod drain_tests {
             retries_remaining: 0,
             created_at: std::time::Instant::now(),
             tried_backends: Vec::new(),
+            admission: 0,
         };
         dispatcher.handle_new_request(req);
 
@@ -1388,6 +1397,7 @@ mod drain_tests {
             retries_remaining: 0,
             created_at: std::time::Instant::now(),
             tried_backends: Vec::new(),
+            admission: 0,
         };
         dispatcher.handle_stream_completed(result);
 
@@ -1533,6 +1543,7 @@ mod identity_tests {
                 retries_remaining: 1,
                 created_at: Instant::now(),
                 tried_backends: Vec::new(),
+                admission: 0,
             });
         }
 
@@ -1584,6 +1595,7 @@ mod identity_tests {
                 retries_remaining: retries,
                 created_at: Instant::now(),
                 tried_backends: Vec::new(),
+                admission: 0,
             });
         }
 
@@ -2909,6 +2921,26 @@ mod warm_slot_tests {
         assert_eq!(d.in_flight.len(), 0);
         assert_eq!(d.backends[0].state, BackendState::Connecting);
         assert_clean(&d, 0);
+    }
+
+    /// Two readers took their ids in one order, and their requests got to the
+    /// dispatcher in the other.
+    #[tokio::test]
+    async fn returned_request_keeps_the_place_it_was_admitted_to() {
+        for outcome in [ForwardOutcome::SlotLost(closed()), ForwardOutcome::BackendCrashed] {
+            let mut d = dispatcher(1);
+            let mut job_rx = announce(&mut d, 0);
+            let [second, first, third] = [3; 3].map(request_with_retries);
+            let ids = [&first, &second, &third].map(|r| r.request_id);
+            assert!(ids[1].0 < ids[0].0);
+            let requests = [first, second, third].into_iter();
+            requests.for_each(|r| d.handle_new_request(r));
+            let job = job_rx.try_recv().unwrap();
+            assert_eq!(job.request.request_id, ids[0]);
+            complete(&mut d, 0, job, outcome);
+            let queued = [0, 1, 2].map(|i| d.queue.peek_at(i).unwrap().request_id);
+            assert_eq!(queued, ids);
+        }
     }
 
     #[tokio::test]
