@@ -1,5 +1,8 @@
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket};
@@ -127,17 +130,22 @@ pub async fn run_server(
                 tokio::spawn(async move {
                     let _slot = slot;
                     let handshake = accept_async_with_config(tcp_stream, Some(websocket_config()));
+                    let mut handshake = pin!(handshake);
+                    // One poll may complete and answer it, so none when the time is over.
+                    let handshake = poll_fn(|cx| match Instant::now() < handshake_end {
+                        true => handshake.as_mut().poll(cx).map(Some),
+                        false => Poll::Ready(None),
+                    });
                     let handshake = tokio::select! {
                         done = timeout_at(handshake_end, handshake) => done,
                         _ = finish.changed() => return,
                     };
                     match handshake {
-                        // It polls the handshake first, even when the time is over.
-                        Ok(Ok(ws)) if Instant::now() < handshake_end => {
+                        Ok(Some(Ok(ws))) => {
                             client::handle_client(ws, dispatch_tx, config, metrics, addr, finish)
                                 .await;
                         }
-                        Ok(Err(e)) => {
+                        Ok(Some(Err(e))) => {
                             tracing::debug!(client = %addr, "ws handshake failed: {e}");
                         }
                         _ => {
@@ -1205,6 +1213,22 @@ mod tests {
         for (delay, connected) in [(HANDSHAKE_TIMEOUT - second, 1), (HANDSHAKE_TIMEOUT, 0)] {
             let (_tcp, clients) = first_run_after(delay, request.as_bytes()).await;
             assert_eq!(clients, connected, "after {delay:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_is_not_answered_once_its_time_is_over() {
+        hold_clock();
+        let request = "GET /v1/ws/speech HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let second = Duration::from_secs(1);
+        for (delay, answered) in [(HANDSHAKE_TIMEOUT - second, true), (HANDSHAKE_TIMEOUT, false)] {
+            let (tcp, _) = first_run_after(delay, request.as_bytes()).await;
+            let mut answer = [0; 12];
+            let read = tcp.try_read(&mut answer).unwrap_or(0);
+            let expected = if answered { "HTTP/1.1 101" } else { "" };
+            assert_eq!(&answer[..read], expected.as_bytes(), "after {delay:?}");
         }
     }
 
