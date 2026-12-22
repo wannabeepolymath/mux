@@ -55,10 +55,25 @@ pub(crate) struct RouterState {
 impl RouterState {
     /// Close, and drop every frame that waits: the client will not read them.
     fn abandon(&mut self) {
+        for (stream_id, buf) in &mut self.streams {
+            log_drops(stream_id, buf);
+        }
         *self = Self {
             closed: true,
             ..Self::default()
         };
+    }
+}
+
+/// Log the drops of this stream that no line has told of yet, if there are any.
+fn log_drops(stream_id: &StreamId, buf: &mut StreamBuffer) {
+    let dropped = buf.take_and_reset_drop_count();
+    if dropped > 0 {
+        tracing::warn!(
+            stream = ?stream_id.0,
+            dropped,
+            "client reads too slowly: oldest chunks dropped"
+        );
     }
 }
 
@@ -188,7 +203,7 @@ impl ClientChannel {
         }
         s.waiting += 1;
         if s.waiting == MAX_WAITING {
-            tracing::warn!("client does not read its replies: closing the connection");
+            tracing::debug!("client does not read its replies: closing the connection");
             s.abandon();
             self.router.notify.notify_one();
             return None;
@@ -228,6 +243,7 @@ impl ClientChannel {
         if buf.owner.take().is_none() {
             return;
         }
+        log_drops(stream_id, buf);
         s.waiting -= buf.discard_unfinished();
         self.router.taken.notify_one();
         if buf.is_empty() {
@@ -261,18 +277,14 @@ impl ClientChannel {
             };
             let was_empty = buf.is_empty();
             dropped = buf.push_chunk(Chunk { frame, read_at });
+            if buf.may_log_drops() {
+                log_drops(stream_id, buf);
+            }
             if was_empty {
                 s.drain_order.push_back(stream_id.clone());
             }
         }
-        if dropped > 0 {
-            self.metrics.backpressure_drops_total.inc_by(dropped);
-            tracing::warn!(
-                stream = %stream_id,
-                dropped,
-                "backpressure drop: oldest chunks dropped"
-            );
-        }
+        self.metrics.backpressure_drops_total.inc_by(dropped);
         self.router.notify.notify_one();
     }
 
@@ -291,6 +303,7 @@ impl ClientChannel {
             let was_empty = buf.is_empty();
             buf.push_terminal(json);
             buf.owner = None;
+            log_drops(stream_id, buf);
             if was_empty {
                 s.drain_order.push_back(stream_id.clone());
             }
@@ -325,6 +338,7 @@ impl ClientChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Logs;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -604,5 +618,52 @@ mod tests {
         c.push_terminal(&sid, "done".into());
         assert_eq!(m.backpressure_drops_total.get(), 2);
         assert_eq!(drain(&r).await, ["rejected", "ack", "ccc", "done"]);
+    }
+    /// However a stream ends, its log lines add up to what the metric counted.
+    #[tokio::test(start_paused = true)]
+    async fn drops_are_logged_once_a_second_and_at_the_end_of_the_stream() {
+        type End = fn(&Arc<BinaryRouter>, &ClientChannel, &StreamId);
+        let ends: [End; 5] = [
+            |_, c, sid| c.push_terminal(sid, "done".into()),
+            |_, c, sid| c.discard(sid),
+            |r, _, _| r.abandon(),
+            // The service ends: the terminal comes too late.
+            |r, c, sid| {
+                r.close();
+                c.push_terminal(sid, "done".into());
+                r.abandon();
+            },
+            // Given up, as it does not read its replies.
+            |_, c, _| (0..MAX_WAITING).for_each(|n| c.push_text(n.to_string())),
+        ];
+        for end in ends {
+            let (logs, _guard) = Logs::capture();
+            let m = Arc::new(Metrics::new().unwrap());
+            let r = BinaryRouter::new(100);
+            let c = ClientChannel::new(r.clone(), m.clone());
+            let slow = open(&r, &c, "slow").await;
+            let other = open(&r, &c, "other").await;
+            let push = |sid, chunks| {
+                for _ in 0..chunks {
+                    c.push_chunk(sid, REQ, vec![0; 60].into(), Instant::now());
+                }
+            };
+            push(&other, 1);
+            push(&slow, 1);
+            assert!(logs.lines("dropped").is_empty());
+            push(&slow, 5);
+            tokio::time::advance(Duration::from_millis(999)).await;
+            push(&slow, 1);
+            assert_eq!(logs.counts("WARN", "dropped"), [1]);
+            tokio::time::advance(Duration::from_millis(2)).await;
+            push(&slow, 1);
+            assert_eq!(logs.counts("WARN", "dropped"), [1, 6]);
+            push(&slow, 2);
+            end(&r, &c, &slow);
+            r.abandon();
+            assert_eq!(logs.counts("WARN", "dropped"), [1, 6, 2]);
+            assert_eq!(m.backpressure_drops_total.get(), 9);
+            assert_eq!(logs.lines(r#"stream="slow""#).len(), 3);
+        }
     }
 }

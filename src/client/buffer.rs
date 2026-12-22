@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use std::collections::VecDeque;
+use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::types::RequestId;
@@ -26,8 +27,10 @@ pub struct StreamBuffer {
     queue: VecDeque<StreamEvent>,
     bytes: usize,
     cap_bytes: usize,
+    /// Chunks dropped that no log line has told of yet, and when the last one
+    /// was written.
     drops_since_log: u64,
-    total_drops: u64,
+    logged_at: Option<Instant>,
 }
 
 impl StreamBuffer {
@@ -38,7 +41,7 @@ impl StreamBuffer {
             bytes: 0,
             cap_bytes,
             drops_since_log: 0,
-            total_drops: 0,
+            logged_at: None,
         }
     }
 
@@ -61,8 +64,7 @@ impl StreamBuffer {
         }
         self.bytes += chunk.frame.len();
         self.queue.push_back(StreamEvent::Chunk(chunk));
-        self.drops_since_log = self.drops_since_log.saturating_add(dropped);
-        self.total_drops = self.total_drops.saturating_add(dropped);
+        self.drops_since_log += dropped;
         dropped
     }
 
@@ -107,18 +109,17 @@ impl StreamBuffer {
         self.queue.len() - self.queue.iter().filter(is_audio).count()
     }
 
-    pub fn bytes(&self) -> usize {
-        self.bytes
+    /// Whether a line about drops may be logged now: at most one per second.
+    pub fn may_log_drops(&self) -> bool {
+        (self.logged_at).is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
     }
 
+    /// How many chunks were dropped since the last line, for the next one.
     pub fn take_and_reset_drop_count(&mut self) -> u64 {
-        let n = self.drops_since_log;
-        self.drops_since_log = 0;
-        n
-    }
-
-    pub fn total_drops(&self) -> u64 {
-        self.total_drops
+        if self.drops_since_log > 0 {
+            self.logged_at = Some(Instant::now());
+        }
+        std::mem::take(&mut self.drops_since_log)
     }
 }
 
@@ -137,7 +138,7 @@ mod tests {
     fn empty_buffer() {
         let b = StreamBuffer::new(1024);
         assert!(b.is_empty());
-        assert_eq!(b.bytes(), 0);
+        assert_eq!(b.bytes, 0);
     }
 
     #[test]
@@ -145,7 +146,7 @@ mod tests {
         let mut b = StreamBuffer::new(1024);
         assert_eq!(b.push_chunk(chunk(100)), 0);
         assert_eq!(b.push_chunk(chunk(200)), 0);
-        assert_eq!(b.bytes(), 300);
+        assert_eq!(b.bytes, 300);
     }
 
     #[test]
@@ -155,8 +156,8 @@ mod tests {
         assert_eq!(b.push_chunk(chunk(100)), 0);
         assert_eq!(b.push_chunk(chunk(100)), 0);
         assert_eq!(b.push_chunk(chunk(100)), 1);
-        assert_eq!(b.bytes(), 300);
-        assert_eq!(b.total_drops(), 1);
+        assert_eq!(b.bytes, 300);
+        assert_eq!(b.drops_since_log, 1);
     }
 
     #[test]
@@ -167,7 +168,7 @@ mod tests {
         }
         let dropped = b.push_chunk(chunk(200));
         assert_eq!(dropped, 4);
-        assert_eq!(b.bytes(), 100 + 200);
+        assert_eq!(b.bytes, 100 + 200);
     }
 
     #[test]
@@ -176,7 +177,7 @@ mod tests {
         b.push_chunk(chunk(50));
         let dropped = b.push_chunk(chunk(500));
         assert_eq!(dropped, 1);
-        assert_eq!(b.bytes(), 500);
+        assert_eq!(b.bytes, 500);
     }
 
     #[test]
@@ -228,7 +229,6 @@ mod tests {
         b.push_chunk(chunk(60));
         assert_eq!(b.take_and_reset_drop_count(), 1);
         assert_eq!(b.take_and_reset_drop_count(), 0);
-        assert_eq!(b.total_drops(), 1);
     }
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
         b.push_chunk(chunk(50));
         b.push_chunk(chunk(50));
         assert_eq!(b.discard_unfinished(), 1);
-        assert_eq!(b.bytes(), 100, "discarded bytes must not count to the cap");
+        assert_eq!(b.bytes, 100, "discarded bytes must not count to the cap");
         assert!(matches!(b.pop(), Some(StreamEvent::Chunk(_))));
         assert!(matches!(b.pop(), Some(StreamEvent::Terminal(_))));
         assert!(b.is_empty());
