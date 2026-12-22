@@ -54,20 +54,22 @@ pub(crate) struct RouterState {
 
 impl RouterState {
     /// Close, and drop every frame that waits: the client will not read them.
-    fn abandon(&mut self) {
-        for (stream_id, buf) in &mut self.streams {
-            log_drops(stream_id, buf);
-        }
-        *self = Self {
+    /// Returns the drops of each stream that are still to be logged.
+    fn abandon(&mut self) -> Vec<(StreamId, u64)> {
+        let closed = Self {
             closed: true,
             ..Self::default()
         };
+        let streams = std::mem::replace(self, closed).streams.into_iter();
+        let unlogged = |(id, mut buf): (_, StreamBuffer)| (id, buf.take_and_reset_drop_count());
+        streams.map(unlogged).collect()
     }
 }
 
 /// Log the drops of this stream that no line has told of yet, if there are any.
-fn log_drops(stream_id: &StreamId, buf: &mut StreamBuffer) {
-    let dropped = buf.take_and_reset_drop_count();
+/// Only after the router is unlocked: a log sink that stalls would hold up all
+/// who take the lock, and the dispatcher is one of them.
+fn log_drops(stream_id: &StreamId, dropped: u64) {
     if dropped > 0 {
         tracing::warn!(
             stream = ?stream_id.0,
@@ -167,8 +169,9 @@ impl BinaryRouter {
 
     /// Close without sending what still waits: the connection ends.
     pub fn abandon(&self) {
-        self.state.lock().expect("router mutex poisoned").abandon();
+        let unlogged = self.state.lock().expect("router mutex poisoned").abandon();
         self.notify.notify_one();
+        unlogged.iter().for_each(|(id, dropped)| log_drops(id, *dropped));
     }
 
     /// Wait until the client may cause more frames. Its messages are handled
@@ -203,9 +206,11 @@ impl ClientChannel {
         }
         s.waiting += 1;
         if s.waiting == MAX_WAITING {
-            tracing::debug!("client does not read its replies: closing the connection");
-            s.abandon();
+            let unlogged = s.abandon();
+            drop(s);
             self.router.notify.notify_one();
+            tracing::debug!("client does not read its replies: closing the connection");
+            unlogged.iter().for_each(|(id, dropped)| log_drops(id, *dropped));
             return None;
         }
         Some(s)
@@ -243,13 +248,15 @@ impl ClientChannel {
         if buf.owner.take().is_none() {
             return;
         }
-        log_drops(stream_id, buf);
+        let unlogged = buf.take_and_reset_drop_count();
         s.waiting -= buf.discard_unfinished();
         self.router.taken.notify_one();
         if buf.is_empty() {
             s.streams.remove(stream_id);
             s.drain_order.retain(|sid| sid != stream_id);
         }
+        drop(guard);
+        log_drops(stream_id, unlogged);
     }
 
     /// Queue audio for the client, unless `request_id` no longer owns the
@@ -263,6 +270,7 @@ impl ClientChannel {
         read_at: Instant,
     ) {
         let dropped;
+        let mut unlogged = 0;
         {
             let mut s = self.router.state.lock().expect("router mutex poisoned");
             if s.closed {
@@ -278,19 +286,23 @@ impl ClientChannel {
             let was_empty = buf.is_empty();
             dropped = buf.push_chunk(Chunk { frame, read_at });
             if buf.may_log_drops() {
-                log_drops(stream_id, buf);
+                unlogged = buf.take_and_reset_drop_count();
             }
             if was_empty {
                 s.drain_order.push_back(stream_id.clone());
             }
         }
-        self.metrics.backpressure_drops_total.inc_by(dropped);
+        if dropped > 0 {
+            self.metrics.backpressure_drops_total.inc_by(dropped);
+        }
         self.router.notify.notify_one();
+        log_drops(stream_id, unlogged);
     }
 
     /// Queue the stream's last frame. Also ends a request that was rejected
     /// before it owned the stream, so it is not checked against the owner.
     pub fn push_terminal(&self, stream_id: &StreamId, json: String) {
+        let unlogged;
         {
             let Some(mut s) = self.count_frame() else {
                 return;
@@ -303,12 +315,13 @@ impl ClientChannel {
             let was_empty = buf.is_empty();
             buf.push_terminal(json);
             buf.owner = None;
-            log_drops(stream_id, buf);
+            unlogged = buf.take_and_reset_drop_count();
             if was_empty {
                 s.drain_order.push_back(stream_id.clone());
             }
         }
         self.router.notify.notify_one();
+        log_drops(stream_id, unlogged);
     }
 
     /// Queue a connection-level frame, one with an empty `stream_id`.
@@ -666,6 +679,41 @@ mod tests {
             assert_eq!(logs.counts("WARN", "dropped"), [1, 6, 2]);
             assert_eq!(m.backpressure_drops_total.get(), 9);
             assert_eq!(logs.lines(r#"stream="slow""#).len(), 3);
+        }
+    }
+
+    /// The dispatcher takes the same lock, and a log sink may stall.
+    #[tokio::test]
+    async fn no_line_is_written_while_the_router_is_locked() {
+        type End = fn(&Arc<BinaryRouter>, &ClientChannel, &StreamId);
+        let ends: [(End, usize); 4] = [
+            (|_, c, sid| c.push_terminal(sid, "done".into()), 2),
+            (|_, c, sid| c.discard(sid), 2),
+            (|r, _, _| r.abandon(), 2),
+            // One more line says that the client is given up.
+            (|_, c, _| (0..MAX_WAITING).for_each(|n| c.push_text(n.to_string())), 3),
+        ];
+        let (_logs, _guard) = Logs::capture();
+        for (end, expected) in ends {
+            let r = BinaryRouter::new(100);
+            let c = ClientChannel::new(r.clone(), Arc::new(Metrics::new().unwrap()));
+            let sid = open(&r, &c, "s1").await;
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let (router, written) = (r.clone(), lines.clone());
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || {
+                    written.lock().unwrap().push(router.state.try_lock().is_ok());
+                    std::io::sink()
+                })
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            // The second chunk drops the first, and the third is not logged yet.
+            for _ in 0..3 {
+                c.push_chunk(&sid, REQ, vec![0; 60].into(), Instant::now());
+            }
+            end(&r, &c, &sid);
+            assert_eq!(*lines.lock().unwrap(), vec![true; expected]);
         }
     }
 }

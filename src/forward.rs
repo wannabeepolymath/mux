@@ -225,7 +225,8 @@ async fn do_forward(
                             }
                             // None is unreachable: the client reader bounds the id.
                             if let Some(tagged) = encode_binary_frame(&stream_id.0, &data) {
-                                // Non-blocking push; drop-oldest applied inside the buffer.
+                                // Never waits for the client's socket: a full buffer drops
+                                // its oldest chunks.
                                 channel.push_chunk(stream_id, request_id, tagged, read_at);
                             }
                         }
