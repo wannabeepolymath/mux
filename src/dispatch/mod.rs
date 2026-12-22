@@ -124,7 +124,6 @@ pub struct Dispatcher {
     queue: queue::BoundedQueue<PendingRequest>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     dispatch_rx: mpsc::Receiver<DispatchEvent>,
-    active_streams: usize,
     next_backend_idx: usize,
     /// In-flight requests with their cancellation handles.
     in_flight: HashMap<RequestId, InFlight>,
@@ -169,7 +168,6 @@ impl Dispatcher {
             queue,
             dispatch_tx: tx,
             dispatch_rx: rx,
-            active_streams: 0,
             next_backend_idx: 0,
             in_flight: HashMap::new(),
             discarding: HashMap::new(),
@@ -201,6 +199,9 @@ impl Dispatcher {
         loop {
             // Here for every way in which the last piece of work can go.
             self.maybe_signal_drain_complete();
+            // And here for every way in which a request gets or leaves a backend.
+            let active = self.in_flight.len() as i64;
+            self.metrics.active_streams.set(active);
             let waited = self.queue.longest_wait();
             let wait_left = waited.map_or(Duration::MAX, |waited| {
                 self.config.queue_timeout.saturating_sub(waited)
@@ -390,8 +391,6 @@ impl Dispatcher {
                     backend.scoring.record_result(true);
                     backend.circuit.record_success();
                     self.metrics.set_backend_state(backend);
-                    self.active_streams = self.active_streams.saturating_sub(1);
-                    self.metrics.active_streams.set(self.active_streams as i64);
                 }
 
                 let elapsed = result.created_at.elapsed();
@@ -427,8 +426,6 @@ impl Dispatcher {
             ForwardOutcome::SlotLost(loss) => {
                 let loss = loss.clone();
                 let backend_id = result.backend_id;
-                self.active_streams = self.active_streams.saturating_sub(1);
-                self.metrics.active_streams.set(self.active_streams as i64);
                 if wanted {
                     self.return_request(backend_id, result.into_request());
                 }
@@ -452,8 +449,6 @@ impl Dispatcher {
                     _ => "unknown".to_string(),
                 };
                 let backend_id = result.backend_id;
-                self.active_streams = self.active_streams.saturating_sub(1);
-                self.metrics.active_streams.set(self.active_streams as i64);
                 self.charge_failure(backend_id, result.into_request(), wanted, &reason);
                 self.spawn_reconnect_after_failure(backend_id);
             }
@@ -462,11 +457,7 @@ impl Dispatcher {
                 // Stopped by us: at shutdown, or because the backend went on for
                 // too long after the cancel. Don't penalize the backend.
                 // The backend connection has been consumed; reconnect.
-                {
-                    self.metrics.set_backend_state(&self.backends[backend_idx]);
-                    self.active_streams = self.active_streams.saturating_sub(1);
-                    self.metrics.active_streams.set(self.active_streams as i64);
-                }
+                self.metrics.set_backend_state(&self.backends[backend_idx]);
                 tracing::debug!(
                     stream = %result.stream_id,
                     backend = %result.backend_id,
@@ -644,16 +635,11 @@ impl Dispatcher {
             tracing::debug!(backend = %backend_id, "stale ConnectTaskPanicked; ignoring");
             return;
         }
-        let was_busy = matches!(backend.state, BackendState::Busy);
         backend.state = BackendState::Disconnected;
         backend.conn = None;
 
         let on_it = |_: &RequestId, attempt: &mut InFlight| attempt.backend_id == backend_id;
-        let discarded = self.discarding.extract_if(on_it).count() > 0;
-        if was_busy || discarded {
-            self.active_streams = self.active_streams.saturating_sub(1);
-            self.metrics.active_streams.set(self.active_streams as i64);
-        }
+        self.discarding.extract_if(on_it).for_each(drop);
         let lost = self.in_flight.extract_if(on_it).next();
         if let Some((_, InFlight { key, channel, .. })) = lost {
             let message = "internal error: the request was lost and cannot be retried";
@@ -966,8 +952,6 @@ impl Dispatcher {
 
         // take_for_dispatch already set state to Busy; just sync the metric.
         self.metrics.set_backend_state(&self.backends[backend_id.0]);
-        self.active_streams += 1;
-        self.metrics.active_streams.set(self.active_streams as i64);
 
         tracing::debug!(
             stream = %in_flight.key.1,
@@ -1109,7 +1093,7 @@ impl Dispatcher {
             status: if usable { "ok" } else { UNAVAILABLE },
             backends,
             queue_depth: self.queue.len(),
-            active_streams: self.active_streams,
+            active_streams: self.in_flight.len(),
             active_connections: self.metrics.active_connections.get(),
         }
     }
@@ -1346,7 +1330,6 @@ mod drain_tests {
         let mut dispatcher = Dispatcher::new(config.clone(), metrics.clone());
 
         dispatcher.backends[0].state = BackendState::Busy;
-        dispatcher.active_streams = 1;
 
         let (done_tx, mut done_rx) = oneshot::channel();
         dispatcher.handle_begin_shutdown(done_tx);
@@ -2113,7 +2096,7 @@ mod warm_slot_tests {
             complete_draining(&mut d, 0, job_rx.try_recv().unwrap(), outcome);
             let queued = usize::from(retried);
             assert_eq!((d.queue.len(), d.live.len()), (queued, queued), "{label}");
-            assert_eq!((d.in_flight.len(), d.active_streams), (0, 0), "{label}");
+            assert_eq!(d.in_flight.len(), 0, "{label}");
 
             // Neither a request nor the end of another connection changes that.
             d.handle_new_request(request_with_retries(3));
@@ -2241,7 +2224,7 @@ mod warm_slot_tests {
         assert_eq!(job.request.retries_remaining, 3);
         assert!(job.request.tried_backends.is_empty());
         assert_eq!((d.queue.len(), d.in_flight.len(), d.live.len()), (0, 1, 1));
-        assert_eq!(d.active_streams, 1);
+        assert_eq!(d.in_flight.len(), 1);
         assert_eq!(d.backends[0].state, BackendState::Disconnected);
 
         // The dead slot's own report crossed with the dispatch.
@@ -2324,7 +2307,7 @@ mod warm_slot_tests {
                 assert_eq!(d.backends[0].state, BackendState::Connecting);
             }
             lose_slot(&mut d, after_hand_off);
-            assert_eq!((d.queue.len(), d.live.len(), d.active_streams), (0, 0, 0));
+            assert_eq!((d.queue.len(), d.live.len(), d.in_flight.len()), (0, 0, 0));
             let count = |status| d.metrics.requests_total.with_label_values(&[status]).get();
             assert_eq!((count("retry"), count("error")), (2, 1));
             // The third failure in a row opened the circuit.
@@ -2800,7 +2783,7 @@ mod warm_slot_tests {
         assert_eq!((head.request_id, head.retries_remaining), (id, 3));
         assert!(head.tried_backends.is_empty());
         assert_eq!((d.queue.len(), d.in_flight.len(), d.live.len()), (2, 0, 2));
-        assert_eq!(d.active_streams, 0);
+        assert_eq!(d.in_flight.len(), 0);
         assert_eq!(d.backends[0].state, BackendState::Connecting);
         assert_clean(&d, 0);
     }
@@ -2851,7 +2834,7 @@ mod warm_slot_tests {
             assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
             let samples = d.backends[0].scoring.total_requests;
             assert_eq!(samples, u64::from(!stopped));
-            assert_eq!(d.active_streams, 0);
+            assert_eq!(d.in_flight.len(), 0);
             assert!(d.discarding.is_empty() && d.live.is_empty());
         }
     }
@@ -3189,7 +3172,7 @@ mod warm_slot_tests {
             let now = |d: &Dispatcher| {
                 let b = &d.backends[0];
                 b.assert_invariants();
-                let requests = (d.queue.len(), d.live.len(), d.active_streams);
+                let requests = (d.queue.len(), d.live.len(), d.in_flight.len());
                 (b.state, b.epoch, b.reconnect_attempt, requests)
             };
             let before = now(&d);
@@ -4237,5 +4220,33 @@ mod queue_wait_tests {
         d.fail_overdue_requests();
         gave_up(&client).await;
         assert!(d.drained(&mut done_rx));
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+    use crate::test_support::{TwoInFlight, success};
+
+    /// The attempt of a request that was cancelled goes on, and its task may even
+    /// be lost in the shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn only_requests_that_a_client_waits_for_are_active() {
+        let mut mux = TwoInFlight::new(|_| {}).await;
+        let active = async |mux: &TwoInFlight| {
+            let health = mux.health().await.active_streams;
+            (health, mux.metrics.active_streams.get())
+        };
+        assert_eq!(active(&mux).await, (2, 2));
+        let (conn_id, stream_id) = (mux.clients[0].0, "s1".into());
+        mux.send(DispatchEvent::CancelStream { conn_id, stream_id });
+        assert_eq!(active(&mux).await, (1, 1), "still discarding");
+        let (done_tx, _done_rx) = oneshot::channel();
+        mux.send(DispatchEvent::BeginShutdown { done_tx });
+        let (backend_id, epoch) = (BackendId(0), 1);
+        mux.send(DispatchEvent::ConnectTaskPanicked { backend_id, epoch });
+        assert_eq!(active(&mux).await, (1, 1));
+        mux.end(1, success());
+        assert_eq!(active(&mux).await, (0, 0));
     }
 }

@@ -311,9 +311,11 @@ mod tests {
         c.start("s1", "new until:completed new").await;
         mux.started("new until:completed new").await;
 
-        assert_eq!(mux.health().await.active_streams, 2);
+        assert_eq!(states(&mux).await, ["busy", "draining"]);
+        assert_eq!(mux.health().await.active_streams, 1);
         mux.release("reused");
-        mux.wait_for(|h| h.active_streams == 1).await;
+        mux.wait_for(|h| h.backends.iter().any(|b| b.total_requests == 1))
+            .await;
         mux.release("completed");
 
         let result = &c.finish(1).await["s1"];
@@ -625,7 +627,10 @@ mod tests {
         mux.release("x");
         assert_done(&greedy.finish(1).await["s1"], "x", 2);
         assert_done(&greedy.finish(1).await["s2"], "y", 2);
-        mux.wait_for(|h| h.active_streams == 1).await;
+        mux.wait_for(|h| h.backends.iter().filter(|b| b.state == "ready").count() == 3)
+            .await;
+        assert_eq!(states(&mux).await[0], "draining");
+        assert_eq!(mux.health().await.active_streams, 0);
     }
 
     #[tokio::test]

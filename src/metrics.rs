@@ -23,7 +23,7 @@ pub struct Metrics {
     /// Current depth of the global request queue.
     pub queue_depth: IntGauge,
 
-    /// Number of streams currently being forwarded.
+    /// Number of requests in flight whose client still waits for them.
     pub active_streams: IntGauge,
 
     /// Per-backend state gauge. Labels: backend (addr), state.
@@ -92,7 +92,7 @@ impl Metrics {
 
         let active_streams = IntGauge::with_opts(Opts::new(
             "mux_active_streams",
-            "Number of streams currently being forwarded",
+            "Number of requests in flight for a client",
         ))?;
         registry.register(Box::new(active_streams.clone()))?;
 
