@@ -176,7 +176,7 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     break CloseCode::Normal;
                 }
                 Err(e) => {
-                    tracing::warn!(client = %client_addr, "{e}");
+                    tracing::debug!(client = %client_addr, error = ?e, "unusable message");
                     e
                 }
             };

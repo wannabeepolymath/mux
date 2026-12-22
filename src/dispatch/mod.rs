@@ -267,6 +267,8 @@ impl Dispatcher {
         // an error that names a live stream for the end of that stream.
         if self.live.contains_key(&key) {
             self.count_ended("error", 1);
+            let reason = "already active on this connection";
+            tracing::debug!(stream = ?key.1.0, reason, "start rejected");
             let err = ServerMessage::Error {
                 stream_id: String::new(),
                 message: format!(
@@ -279,7 +281,7 @@ impl Dispatcher {
         }
 
         if self.shutting_down {
-            self.fail_request(key, &req.channel, "server shutting down".into());
+            self.reject(key, &req.channel, "server shutting down".into());
             return;
         }
 
@@ -287,12 +289,12 @@ impl Dispatcher {
         let live = self.live.keys().filter(|(conn, _)| *conn == req.conn_id);
         if live.count() >= limit {
             let message = format!("stream limit exceeded ({limit} per connection)");
-            self.fail_request(key, &req.channel, message);
+            self.reject(key, &req.channel, message);
             return;
         }
 
         if req.text.is_empty() {
-            self.fail_request(key, &req.channel, "Missing 'text' field".into());
+            self.reject(key, &req.channel, "Missing 'text' field".into());
             return;
         }
 
@@ -300,7 +302,7 @@ impl Dispatcher {
         let queue_depth = self.queue.len();
         if self.queue.push_back(req).is_err() {
             let message = format!("queue full ({queue_depth}/{})", self.config.max_queue_depth);
-            self.fail_request(key, &channel, message);
+            self.reject(key, &channel, message);
             return;
         }
         let ack = ServerMessage::Queued {
@@ -312,6 +314,12 @@ impl Dispatcher {
 
         self.metrics.queue_depth.set(self.queue.len() as i64);
         self.try_dispatch();
+    }
+
+    /// End a request that was never accepted, and names no live stream.
+    fn reject(&mut self, key: StreamKey, channel: &ClientChannel, reason: String) {
+        tracing::debug!(stream = ?key.1.0, reason, "start rejected");
+        self.fail_request(key, channel, reason);
     }
 
     fn handle_stream_completed(&mut self, result: ForwardResult) {
@@ -388,7 +396,7 @@ impl Dispatcher {
                 }
 
                 tracing::debug!(
-                    stream = %result.stream_id,
+                    stream = ?result.stream_id.0,
                     backend = %result.backend_id,
                     ttfc_ms = ttfc.as_millis(),
                     "stream completed"
@@ -433,7 +441,7 @@ impl Dispatcher {
                 // The backend connection has been consumed; reconnect.
                 self.metrics.set_backend_state(&self.backends[backend_idx]);
                 tracing::debug!(
-                    stream = %result.stream_id,
+                    stream = ?result.stream_id.0,
                     backend = %result.backend_id,
                     "attempt stopped, released backend"
                 );
@@ -460,15 +468,15 @@ impl Dispatcher {
         self.metrics.set_backend_state(backend);
 
         tracing::warn!(
-            stream = %request.stream_id,
+            stream = ?request.stream_id.0,
             backend = %backend_id,
             retries_left = request.retries_remaining,
-            reason = %reason,
+            ?reason,
             "forwarding failed"
         );
 
         if !wanted {
-            tracing::debug!(stream = %request.stream_id, "stream already ended, not retrying");
+            tracing::debug!(stream = ?request.stream_id.0, "stream already ended, not retrying");
         } else if request.retries_remaining > 0 {
             self.metrics
                 .requests_total
@@ -513,7 +521,7 @@ impl Dispatcher {
         let limit = self.config.queue_timeout;
         while let Some(request) = self.queue.remove_overdue(limit) {
             self.metrics.queue_depth.set(self.queue.len() as i64);
-            tracing::warn!(stream = %request.stream_id, ?limit, "queued for too long");
+            tracing::warn!(stream = ?request.stream_id.0, ?limit, "queued for too long");
             let message = format!("not dispatched within {limit:?}");
             self.fail_request(request.key(), &request.channel, message);
         }
@@ -642,7 +650,7 @@ impl Dispatcher {
                 self.handle_connection_failed(backend_id, reason);
             }
             ConnectionLoss::Closed(reason) => {
-                tracing::debug!(backend = %backend_id, reason = %reason, "warm slot closed");
+                tracing::debug!(backend = %backend_id, ?reason, "warm slot closed");
                 self.metrics.set_backend_state(&self.backends[backend_id.0]);
                 self.spawn_reconnect_if_circuit_allows(backend_id);
             }
@@ -661,7 +669,7 @@ impl Dispatcher {
         tracing::warn!(
             backend = %backend_id,
             attempt = failures,
-            error = %error,
+            ?error,
             "connect failed"
         );
         if circuit_just_opened {
@@ -810,7 +818,7 @@ impl Dispatcher {
         if let Some(in_flight) = self.in_flight.remove(&request_id) {
             in_flight.channel.discard(&stream_id);
             self.discard(request_id, in_flight);
-            tracing::debug!(stream = %stream_id, "cancelling in-flight stream");
+            tracing::debug!(stream = ?stream_id.0, "cancelling in-flight stream");
             return;
         }
 
@@ -818,7 +826,7 @@ impl Dispatcher {
         if let Some(req) = self.queue.remove_first(|r| r.request_id == request_id) {
             req.channel.discard(&stream_id);
             self.metrics.queue_depth.set(self.queue.len() as i64);
-            tracing::debug!(stream = %stream_id, "cancelled queued request");
+            tracing::debug!(stream = ?stream_id.0, "cancelled queued request");
         }
     }
 
@@ -924,7 +932,7 @@ impl Dispatcher {
         self.metrics.set_backend_state(&self.backends[backend_id.0]);
 
         tracing::debug!(
-            stream = %in_flight.key.1,
+            stream = ?in_flight.key.1.0,
             backend = %backend_id,
             "dispatching"
         );
@@ -4328,5 +4336,47 @@ mod metrics_tests {
         // Two samples of about 20 ms. The wait would add 0.3 of itself.
         let score = mux.health().await.backends[0].ttfc_ewma_ms;
         assert!(score > 0.0 && score < 300.0, "{score}");
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::test_support::{Logs, config, request};
+
+    #[tokio::test]
+    async fn rejected_start_is_one_debug_line_with_its_reason() {
+        let (logs, _guard) = Logs::capture();
+        let mut config = config(vec!["127.0.0.1:1".parse().unwrap()]);
+        Arc::make_mut(&mut config).max_streams_per_conn = 1;
+        Arc::make_mut(&mut config).max_queue_depth = 1;
+        let mut d = Dispatcher::new(config, Arc::new(Metrics::new().unwrap()));
+        let accepted = request();
+        let (same, other) = (accepted.conn_id, ConnId::next());
+        d.handle_new_request(accepted);
+        assert!(logs.lines("rejected").is_empty());
+
+        for (conn_id, id, text, reason) in [
+            (same, "s1", "hello", "already active"),
+            (same, "s\n2", "hello", "stream limit exceeded (1 per connection)"),
+            (other, "s\n3", "", "Missing 'text' field"),
+            (other, "s\n4", "hello", "queue full (1/1)"),
+            (other, "s\n5", "hello", "server shutting down"),
+        ] {
+            d.shutting_down = reason.contains("shutting down");
+            let before = logs.lines("").len();
+            let (stream_id, text) = (id.into(), text.into());
+            d.handle_new_request(PendingRequest {
+                conn_id,
+                stream_id,
+                text,
+                ..request()
+            });
+            let lines = &logs.lines("")[before..];
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(" DEBUG "), "{lines:?}");
+            assert!(lines[0].contains(&format!("stream={id:?}")), "{lines:?}");
+            assert!(lines[0].contains(reason), "{lines:?}");
+        }
     }
 }

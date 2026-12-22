@@ -886,7 +886,7 @@ mod tests {
             assert_eq!(message.contains(&name), named, "{message}");
             assert_eq!(message.contains("(stream_id"), named, "{message}");
         }
-        let lines = logs.lines("WARN");
+        let lines = logs.lines("unusable message");
         assert_eq!(lines.len(), 7);
         assert!(lines.iter().all(|line| line.len() < 600));
         c.start("s1", "a a").await;
@@ -1273,5 +1273,32 @@ mod tests {
         phase_tx.send(ShutdownPhase::Draining).unwrap();
         pass(30).await;
         assert!(server.is_finished());
+    }
+    /// What one client does is of no interest at the default level, and cannot
+    /// forge a line at any.
+    #[tokio::test]
+    async fn text_of_a_client_is_logged_escaped_and_at_debug() {
+        let (logs, _guard) = Logs::capture();
+        let mux = spawn_mux(1).await;
+        let mut c = TestClient::connect(mux.addr).await;
+        for id in ["a\n\u{1b}[31mb", "plain"] {
+            c.start(id, "one").await;
+            assert_done(&c.finish(1).await[id], "one", 1);
+        }
+        c.send(json!({"type": "un\nknown"}).to_string()).await;
+        c.expect_text("error").await;
+        // It ends without a Close frame.
+        drop(c);
+        mux.wait_for(|h| h.active_connections == 0).await;
+
+        for id in [r"a\n\u{1b}[31mb", "plain"] {
+            let named = logs.lines(&format!("stream=\"{id}\""));
+            assert!(!named.is_empty(), "{:#?}", logs.lines(""));
+        }
+        assert_eq!(logs.lines(r"un\nknown").len(), 1);
+        for line in logs.lines("") {
+            let ours = line.contains(" INFO ") && !line.contains("client=");
+            assert!(line.contains(" DEBUG ") || ours, "{line}");
+        }
     }
 }

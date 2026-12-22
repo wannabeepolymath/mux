@@ -190,11 +190,11 @@ async fn do_forward(
             read = ws.next(), if tokio::time::Instant::now() < hung_at => {
                 match read {
                     None => {
-                        tracing::warn!(stream = %stream_id, "connection closed without done");
+                        tracing::warn!(stream = ?stream_id.0, "connection closed without done");
                         break ForwardOutcome::BackendCrashed;
                     }
                     Some(Err(e)) => {
-                        tracing::warn!(stream = %stream_id, "ws error: {e}");
+                        tracing::warn!(stream = ?stream_id.0, "ws error: {e}");
                         break ForwardOutcome::BackendCrashed;
                     }
                     Some(Ok(msg)) => match msg {
@@ -261,7 +261,7 @@ async fn do_forward(
                 }
             }
             _ = tokio::time::sleep_until(hung_at) => {
-                tracing::warn!(stream = %stream_id, "hung — no audio in {hang_timeout:?}");
+                tracing::warn!(stream = ?stream_id.0, "hung — no audio in {hang_timeout:?}");
                 // No drain — server is sleeping and won't FIN.
                 return (ForwardOutcome::BackendHung, false);
             }
