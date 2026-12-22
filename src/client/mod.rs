@@ -185,11 +185,11 @@ async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         free_returns: 0,
                     };
 
-                    if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req)) {
-                        if dispatch_tx.send(e.into_inner()).await.is_err() {
-                            tracing::error!("dispatcher channel closed");
-                            break CloseCode::Away;
-                        }
+                    if let Err(e) = dispatch_tx.try_send(DispatchEvent::NewRequest(req))
+                        && dispatch_tx.send(e.into_inner()).await.is_err()
+                    {
+                        tracing::error!("dispatcher channel closed");
+                        break CloseCode::Away;
                     }
                     continue;
                 }
