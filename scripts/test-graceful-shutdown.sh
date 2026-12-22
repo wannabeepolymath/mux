@@ -2,16 +2,16 @@
 set -euo pipefail
 
 # Starts mock backends + the mux, then runs the python shutdown test.
-# Cleans up everything on exit.
+# Cleans up everything on exit. To run beside something else, set the ports below.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MUX_BIN="${MUX_BIN:-$ROOT/target/release/tts-multiplexer}"
 # mock_backend.py uses --workers N --base-port PORT; run one instance with 3 workers.
-BACKEND_BASE_PORT=9100
+BACKEND_BASE_PORT="${BACKEND_BASE_PORT:-9100}"
 BACKEND_WORKERS=3
-MUX_PORT=9000
-HEALTH_PORT=9099    # mock_backend.py's own health server
-METRICS_PORT=9199   # avoid clash with HEALTH_PORT and default 9001
+MUX_PORT="${MUX_PORT:-9000}"
+HEALTH_PORT="${HEALTH_PORT:-9099}"      # mock_backend.py's own health server
+METRICS_PORT="${METRICS_PORT:-9199}"    # avoid clash with HEALTH_PORT and default 9001
 
 . "$ROOT/scripts/lib.sh"
 require_port_tool
