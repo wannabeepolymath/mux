@@ -14,7 +14,6 @@ use super::DispatchEvent;
 use crate::backend::{BackendWs, ConnectionLoss, SlotJob, clip};
 use crate::config::{BackendAddr, Config};
 use crate::forward::{self, ForwardOutcome, ForwardResult};
-use crate::metrics::Metrics;
 use crate::types::BackendId;
 
 /// The failed connect in a row that opens a backend's circuit: the first one
@@ -105,7 +104,6 @@ pub async fn connect_task(
     epoch: u64,
     attempt: u32,
     config: Arc<Config>,
-    metrics: Arc<Metrics>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
 ) {
     let backoff = backoff_for_attempt(attempt);
@@ -124,7 +122,7 @@ pub async fn connect_task(
                     slot,
                 };
                 let _ = dispatch_tx.send(ready).await;
-                run_slot(ws, job_rx, backend_id, epoch, &config, metrics, dispatch_tx).await;
+                run_slot(ws, job_rx, backend_id, &addr, epoch, &config, dispatch_tx).await;
                 return;
             };
             forward::drain_close(&mut ws, config.drain_timeout).await;
@@ -151,9 +149,9 @@ async fn run_slot(
     mut ws: BackendWs,
     mut job_rx: oneshot::Receiver<SlotJob>,
     backend_id: BackendId,
+    addr: &BackendAddr,
     epoch: u64,
     config: &Config,
-    metrics: Arc<Metrics>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
 ) {
     let (job, loss) = tokio::select! {
@@ -179,7 +177,7 @@ async fn run_slot(
         (Some(SlotJob { request, cancel_rx }), None) => {
             let hang_timeout = config.hang_timeout;
             let attempt =
-                forward::run_forwarding(backend_id, ws, request, hang_timeout, cancel_rx, metrics);
+                forward::run_forwarding(backend_id, addr, ws, request, hang_timeout, cancel_rx);
             let (result, ws) = attempt.await;
             (DispatchEvent::StreamCompleted(result), ws)
         }
@@ -265,6 +263,7 @@ mod tests {
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::backend::state::BackendState;
     use crate::dispatch::{Dispatcher, PendingRequest};
+    use crate::metrics::Metrics;
     use crate::test_support::{
         Mux, OnAccept, TestClient, WAIT, config, request, routed_request, spawn_scripted_backend,
         waiting_audio,
@@ -310,9 +309,9 @@ mod tests {
             assert!(slot.send(SlotJob { request, cancel_rx }).is_ok());
         }
         let config = config(Vec::new());
-        let metrics = Arc::new(Metrics::new().unwrap());
+        let addr = "127.0.0.1:1".parse().unwrap();
         let (tx, mut rx) = mpsc::channel(8);
-        let run = run_slot(ws, job_rx, BackendId(0), 7, &config, metrics, tx);
+        let run = run_slot(ws, job_rx, BackendId(0), &addr, 7, &config, tx);
         tokio::time::timeout(WAIT, run).await.expect("slot stuck");
         // A request that comes too late must bounce, not vanish.
         assert!(slot.is_none_or(|slot| slot.is_closed()));
@@ -411,7 +410,8 @@ mod tests {
         d.handle_new_request(request());
         let tx = d.sender();
         tokio::spawn(async move {
-            run_slot(ws, job_rx, BackendId(0), 1, &config, metrics, tx).await;
+            let addr = &config.backend_addrs[0];
+            run_slot(ws, job_rx, BackendId(0), addr, 1, &config, tx).await;
         });
         let shown = |d: &Dispatcher| {
             let b = &d.backends[0];
@@ -638,10 +638,9 @@ mod tests {
                 while let Some(Ok(_)) = ws.next().await {}
             };
             let config = config(vec![addr]);
-            let metrics = Arc::new(Metrics::new().unwrap());
             let (tx, mut rx) = mpsc::channel(8);
             let name = addr.to_string().parse().unwrap();
-            let connect = connect_task(name, BackendId(0), 7, 0, config, metrics, tx);
+            let connect = connect_task(name, BackendId(0), 7, 0, config, tx);
             tokio::join!(connect, backend);
             let Some(DispatchEvent::ConnectionLost { loss, .. }) = rx.recv().await else {
                 panic!("announced, {message:?}");

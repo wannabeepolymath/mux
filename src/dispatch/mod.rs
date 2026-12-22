@@ -371,8 +371,16 @@ impl Dispatcher {
                     let backend = &mut self.backends[backend_idx];
                     backend.scoring.record_ttfc(ttfc.as_secs_f64() * 1000.0);
                     backend.scoring.record_result(true);
+                    let was_closed = backend.circuit.state() == CircuitState::Closed;
                     backend.circuit.record_success();
                     self.metrics.set_backend_state(backend);
+                    if !was_closed {
+                        tracing::info!(
+                            backend = %result.backend_id,
+                            addr = %backend.addr,
+                            "circuit closed: the backend is back"
+                        );
+                    }
                 }
 
                 let elapsed = result.created_at.elapsed();
@@ -398,6 +406,7 @@ impl Dispatcher {
                 tracing::debug!(
                     stream = ?result.stream_id.0,
                     backend = %result.backend_id,
+                    addr = %self.backends[backend_idx].addr,
                     ttfc_ms = ttfc.as_millis(),
                     "stream completed"
                 );
@@ -443,6 +452,7 @@ impl Dispatcher {
                 tracing::debug!(
                     stream = ?result.stream_id.0,
                     backend = %result.backend_id,
+                    addr = %self.backends[backend_idx].addr,
                     "attempt stopped, released backend"
                 );
                 self.spawn_reconnect_if_circuit_allows(result.backend_id);
@@ -470,6 +480,7 @@ impl Dispatcher {
         tracing::warn!(
             stream = ?request.stream_id.0,
             backend = %backend_id,
+            addr = %backend.addr,
             retries_left = request.retries_remaining,
             ?reason,
             "forwarding failed"
@@ -565,6 +576,7 @@ impl Dispatcher {
             // has no reason to close first.
             tracing::warn!(
                 backend = %backend_id,
+                addr = %self.backends[backend_id.0].addr,
                 state = %current_state,
                 "unexpected ConnectionEstablished; closing the connection"
             );
@@ -582,7 +594,11 @@ impl Dispatcher {
         backend.state = BackendState::Ready;
         backend.ready_since = Some(Instant::now());
         self.metrics.set_backend_state(backend);
-        tracing::debug!(backend = %backend_id, "connection ready (warm slot)");
+        tracing::debug!(
+            backend = %backend_id,
+            addr = %backend.addr,
+            "connection ready (warm slot)"
+        );
         self.try_dispatch();
     }
 
@@ -597,7 +613,12 @@ impl Dispatcher {
         // Once a request is on the connection, only its StreamCompleted counts.
         let taken = matches!(backend.state, BackendState::Busy | BackendState::Draining);
         if epoch != backend.epoch || taken {
-            tracing::debug!(backend = %backend_id, ?loss, "stale ConnectionLost; ignoring");
+            tracing::debug!(
+                backend = %backend_id,
+                addr = %backend.addr,
+                ?loss,
+                "stale ConnectionLost; ignoring"
+            );
             return;
         }
         let backend = &mut self.backends[backend_id.0];
@@ -617,7 +638,11 @@ impl Dispatcher {
     fn handle_connect_task_panicked(&mut self, backend_id: BackendId, epoch: u64) {
         let backend = &mut self.backends[backend_id.0];
         if epoch != backend.epoch {
-            tracing::debug!(backend = %backend_id, "stale ConnectTaskPanicked; ignoring");
+            tracing::debug!(
+                backend = %backend_id,
+                addr = %backend.addr,
+                "stale ConnectTaskPanicked; ignoring"
+            );
             return;
         }
         backend.state = BackendState::Disconnected;
@@ -650,8 +675,13 @@ impl Dispatcher {
                 self.handle_connection_failed(backend_id, reason);
             }
             ConnectionLoss::Closed(reason) => {
-                tracing::debug!(backend = %backend_id, ?reason, "warm slot closed");
-                self.metrics.set_backend_state(&self.backends[backend_id.0]);
+                tracing::debug!(
+                    backend = %backend_id,
+                    addr = %backend.addr,
+                    ?reason,
+                    "warm slot closed"
+                );
+                self.metrics.set_backend_state(backend);
                 self.spawn_reconnect_if_circuit_allows(backend_id);
             }
         }
@@ -668,6 +698,7 @@ impl Dispatcher {
         self.metrics.set_backend_state(backend);
         tracing::warn!(
             backend = %backend_id,
+            addr = %backend.addr,
             attempt = failures,
             ?error,
             "connect failed"
@@ -690,12 +721,20 @@ impl Dispatcher {
             BackendState::Disconnected | BackendState::Draining
         );
         if !waiting || !backend.circuit.end_cooldown() {
-            tracing::debug!(backend = %backend_id, "stale BackendRecovered; ignoring");
+            tracing::debug!(
+                backend = %backend_id,
+                addr = %backend.addr,
+                "stale BackendRecovered; ignoring"
+            );
             return;
         }
         backend.reconnect_attempt = 0;
         self.metrics.set_backend_state(backend);
-        tracing::debug!(backend = %backend_id, "cooldown over; probing");
+        tracing::info!(
+            backend = %backend_id,
+            addr = %backend.addr,
+            "circuit half-open: cooldown over, probing"
+        );
         self.spawn_reconnect_if_circuit_allows(backend_id);
     }
 
@@ -704,7 +743,11 @@ impl Dispatcher {
     fn handle_drain_ended(&mut self, backend_id: BackendId, epoch: u64) {
         let backend = &mut self.backends[backend_id.0];
         if epoch != backend.epoch || !matches!(backend.state, BackendState::Draining) {
-            tracing::debug!(backend = %backend_id, "stale DrainEnded; ignoring");
+            tracing::debug!(
+                backend = %backend_id,
+                addr = %backend.addr,
+                "stale DrainEnded; ignoring"
+            );
             return;
         }
         backend.state = BackendState::Disconnected;
@@ -899,6 +942,7 @@ impl Dispatcher {
             None => {
                 tracing::error!(
                     backend = %backend_id,
+                    addr = %self.backends[backend_id.0].addr,
                     "dispatch_to called but no warm slot — re-queueing"
                 );
                 self.requeue(req);
@@ -934,6 +978,7 @@ impl Dispatcher {
         tracing::debug!(
             stream = ?in_flight.key.1.0,
             backend = %backend_id,
+            addr = %self.backends[backend_id.0].addr,
             "dispatching"
         );
         self.in_flight.insert(request_id, in_flight);
@@ -992,7 +1037,6 @@ impl Dispatcher {
             epoch,
             backend.reconnect_attempt,
             self.config.clone(),
-            self.metrics.clone(),
             dispatch_tx.clone(),
         );
         tokio::spawn(async move {
@@ -1014,7 +1058,11 @@ impl Dispatcher {
             return;
         }
         if !backend.circuit.can_attempt() {
-            tracing::debug!(backend = %backend_id, "circuit open; not reconnecting");
+            tracing::debug!(
+                backend = %backend_id,
+                addr = %backend.addr,
+                "circuit open; not reconnecting"
+            );
             return;
         }
         backend.state = BackendState::Connecting;
@@ -1035,8 +1083,9 @@ impl Dispatcher {
         let cooldown = self.config.circuit_cooldown;
         tracing::info!(
             backend = %backend_id,
+            addr = %self.backends[backend_id.0].addr,
             ?cooldown,
-            "circuit opened; scheduling recovery timer"
+            "circuit opened"
         );
         tokio::spawn(async move {
             tokio::time::sleep(cooldown).await;
@@ -4031,6 +4080,7 @@ mod warm_slot_tests {
             3 => OnAccept::Refuse("Worker unavailable (restarting)"),
             _ => OnAccept::Serve,
         };
+        let (logs, _guard) = Logs::capture();
         let backend = spawn_scripted_backend(script).await;
         let mut config = crate::test_support::config(vec![backend.addr]);
         Arc::make_mut(&mut config).circuit_cooldown = COOLDOWN;
@@ -4053,6 +4103,15 @@ mod warm_slot_tests {
         let s1 = client.finish(1).await.remove("s1").unwrap();
         assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
         assert_eq!(mux.health().await.backends[0].circuit, "closed");
+
+        let circuit = logs.lines(" INFO tts_multiplexer::dispatch: circuit ");
+        let transitions = ["opened", "half-open", "opened", "half-open", "closed"];
+        assert_eq!(circuit.len(), transitions.len(), "{circuit:#?}");
+        let addr = format!("addr={}", mux.backends[0].addr);
+        for (line, transition) in circuit.iter().zip(transitions) {
+            assert!(line.contains(&format!("circuit {transition}")), "{line}");
+            assert!(line.contains(&addr), "{line}");
+        }
     }
 
     /// What the dispatcher logs about a backend stays short, however much text
@@ -4342,7 +4401,9 @@ mod metrics_tests {
 #[cfg(test)]
 mod log_tests {
     use super::*;
-    use crate::test_support::{Logs, config, request};
+    use crate::test_support::{
+        Logs, Mux, OnAccept, TestClient, config, request, spawn_scripted_backend,
+    };
 
     #[tokio::test]
     async fn rejected_start_is_one_debug_line_with_its_reason() {
@@ -4377,6 +4438,42 @@ mod log_tests {
             assert!(lines[0].contains(" DEBUG "), "{lines:?}");
             assert!(lines[0].contains(&format!("stream={id:?}")), "{lines:?}");
             assert!(lines[0].contains(reason), "{lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_is_one_warning_and_backends_are_named_by_address() {
+        let failing = |n| match n {
+            0 => OnAccept::ErrorAfter(1, "GPU\non fire"),
+            _ => OnAccept::Serve,
+        };
+        for (text, reason) in [("hang", r#""hung""#), ("one", r#""error: GPU\non fire""#)] {
+            let (logs, _guard) = Logs::capture();
+            let backend = match text {
+                "hang" => spawn_scripted_backend(|_| OnAccept::Serve).await,
+                _ => spawn_scripted_backend(failing).await,
+            };
+            let mux = Mux::over_with(vec![backend], |c| {
+                c.max_retries = 0;
+                c.hang_timeout = Duration::from_millis(200);
+            });
+            let mux = mux.await;
+            let mut client = TestClient::connect(mux.addr).await;
+            client.start("s1", text).await;
+            client.expect_text("queued").await;
+            client.expect_text("error").await;
+            mux.all_ready().await;
+
+            let warnings = logs.lines(" WARN ");
+            assert_eq!(warnings.len(), 1, "{warnings:#?}");
+            for field in [r#"stream="s1""#, "retries_left=0", &format!("reason={reason}")] {
+                assert!(warnings[0].contains(field), "{field}: {warnings:?}");
+            }
+            let addr = format!("addr={}", mux.backends[0].addr);
+            for line in logs.lines("") {
+                let about_backend = line.contains("backend=") || line.contains("forward:");
+                assert!(!about_backend || line.contains(&addr), "{line}");
+            }
         }
     }
 }

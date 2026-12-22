@@ -1,5 +1,4 @@
 use std::pin::pin;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -8,8 +7,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::backend::{BackendWs, ConnectionLoss, clip};
 use crate::client::router::ClientChannel;
+use crate::config::BackendAddr;
 use crate::dispatch::PendingRequest;
-use crate::metrics::Metrics;
 use crate::protocol::backend::BackendMessage;
 use crate::protocol::frame::encode_binary_frame;
 use crate::types::{BackendId, ConnId, RequestId, StreamId};
@@ -108,13 +107,14 @@ impl ForwardResult {
 /// of `start` was written.
 pub async fn run_forwarding(
     backend_id: BackendId,
+    addr: &BackendAddr,
     mut ws: BackendWs,
     request: PendingRequest,
     hang_timeout: Duration,
     cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
-    _metrics: Arc<Metrics>,
 ) -> (ForwardResult, Option<BackendWs>) {
     let (outcome, draining) = do_forward(
+        addr,
         &mut ws,
         &request.stream_id,
         request.request_id,
@@ -133,6 +133,7 @@ pub async fn run_forwarding(
 /// Returns the outcome, and whether the connection is to be drained.
 #[allow(clippy::too_many_arguments)]
 async fn do_forward(
+    addr: &BackendAddr,
     ws: &mut BackendWs,
     stream_id: &StreamId,
     request_id: RequestId,
@@ -190,11 +191,15 @@ async fn do_forward(
             read = ws.next(), if tokio::time::Instant::now() < hung_at => {
                 match read {
                     None => {
-                        tracing::warn!(stream = ?stream_id.0, "connection closed without done");
+                        tracing::debug!(
+                            stream = ?stream_id.0,
+                            %addr,
+                            "connection closed without done"
+                        );
                         break ForwardOutcome::BackendCrashed;
                     }
                     Some(Err(e)) => {
-                        tracing::warn!(stream = ?stream_id.0, "ws error: {e}");
+                        tracing::debug!(stream = ?stream_id.0, %addr, "ws error: {e}");
                         break ForwardOutcome::BackendCrashed;
                     }
                     Some(Ok(msg)) => match msg {
@@ -261,7 +266,11 @@ async fn do_forward(
                 }
             }
             _ = tokio::time::sleep_until(hung_at) => {
-                tracing::warn!(stream = ?stream_id.0, "hung — no audio in {hang_timeout:?}");
+                tracing::debug!(
+                    stream = ?stream_id.0,
+                    %addr,
+                    "hung — no audio in {hang_timeout:?}"
+                );
                 // No drain — server is sleeping and won't FIN.
                 return (ForwardOutcome::BackendHung, false);
             }
@@ -310,6 +319,7 @@ mod tests {
     use futures_util::future::poll_immediate;
     use std::cell::Cell;
     use std::os::fd::AsFd;
+    use std::sync::Arc;
     use std::task::{Context, Wake, Waker};
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -349,9 +359,9 @@ mod tests {
         request: PendingRequest,
         hang_timeout: Duration,
         cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
-        metrics: Arc<Metrics>,
     ) -> ForwardResult {
-        let attempt = run_forwarding(BackendId(0), ws, request, hang_timeout, cancel_rx, metrics);
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let attempt = run_forwarding(BackendId(0), &addr, ws, request, hang_timeout, cancel_rx);
         let (result, ws) = attempt.await;
         if let Some(mut ws) = ws {
             drain_close(&mut ws, Duration::from_millis(1)).await;
@@ -363,9 +373,8 @@ mod tests {
         let mut request = request();
         request.text = text.into();
         let (_cancel_tx, cancel_rx) = watch::channel(None);
-        let metrics = Arc::new(Metrics::new().unwrap());
         let hang = Duration::from_secs(60);
-        let run = run_and_drain(ws, request, hang, cancel_rx, metrics);
+        let run = run_and_drain(ws, request, hang, cancel_rx);
         let result = tokio::time::timeout(WAIT, run).await;
         result.expect("attempt stuck").outcome
     }
@@ -395,7 +404,6 @@ mod tests {
             request.text = text.into();
             request.retries_remaining = 3;
             let (cancel_tx, cancel_rx) = watch::channel(None);
-            let metrics = Arc::new(Metrics::new().unwrap());
             let test = Self {
                 cancel_tx: Some(cancel_tx),
                 client,
@@ -403,7 +411,7 @@ mod tests {
             };
             let attempt = async move {
                 let started = tokio::time::Instant::now();
-                let mut run = pin!(run_and_drain(ws, request, HANG, cancel_rx, metrics));
+                let mut run = pin!(run_and_drain(ws, request, HANG, cancel_rx));
                 let mut result = None;
                 busy_until(async || {
                     result = poll_immediate(&mut run).await;
@@ -978,11 +986,10 @@ mod tests {
         });
         let (ws, mut backend) = (ws.unwrap().0, backend);
 
-        let metrics = Arc::new(Metrics::new().unwrap());
         let (cancel_tx, cancel_rx) = watch::channel(None);
         let hang = Duration::from_secs(60);
         let (request, client) = routed_request();
-        let attempt = run_and_drain(ws, request, hang, cancel_rx, metrics);
+        let attempt = run_and_drain(ws, request, hang, cancel_rx);
         let mut attempt = Box::pin(attempt);
         assert!(poll_immediate(&mut attempt).await.is_none());
         begin(&mut backend, &mut attempt).await;
@@ -1009,9 +1016,8 @@ mod tests {
         let (ws, mut backend) = connection().await;
         let (request, router) = routed_request();
         let (_cancel_tx, cancel_rx) = watch::channel(discarded.then(tokio::time::Instant::now));
-        let metrics = Arc::new(Metrics::new().unwrap());
         let hang = Duration::from_secs(60);
-        let run = run_and_drain(ws, request, hang, cancel_rx, metrics);
+        let run = run_and_drain(ws, request, hang, cancel_rx);
         let (result, ()) = tokio::join!(tokio::time::timeout(WAIT, run), async {
             backend.next().await.unwrap().unwrap();
             for frame in frames {
