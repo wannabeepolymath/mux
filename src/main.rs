@@ -130,6 +130,20 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn bind_applies_to_both_listeners() {
+        let line = "mux --backends 127.0.0.1:1 --port 0 --metrics-port 0";
+        for (bind, ip) in [("", "0.0.0.0"), (" --bind 127.0.0.1", "127.0.0.1")] {
+            let line = format!("{line}{bind}");
+            let args = CliArgs::try_parse_from(line.split(' ')).unwrap();
+            let config = Config::from_cli(args).unwrap();
+            let (clients, http) = bind_listeners(&config).await.unwrap();
+            for listener in [clients, http] {
+                assert_eq!(listener.local_addr().unwrap().ip().to_string(), ip);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn port_that_is_taken_is_a_startup_error() {
         let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let taken = (taken.local_addr().unwrap(), taken);

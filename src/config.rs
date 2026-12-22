@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -55,12 +55,16 @@ fn is_name_or_ipv4(host: &str) -> bool {
 #[derive(Parser, Debug)]
 #[command(name = "tts-multiplexer", about = "Chaos-resilient TTS streaming multiplexer")]
 pub struct CliArgs {
+    /// IP address that both ports listen on. 127.0.0.1 keeps them on this machine
+    #[arg(long, default_value = "0.0.0.0")]
+    pub bind: IpAddr,
+
     /// TCP port for client WebSocket connections: 1 to 65535, or 0 for any free one
     #[arg(long, default_value = "9000")]
     pub port: u16,
 
     /// TCP port for the health/metrics HTTP server: 1 to 65535, or 0 for any
-    /// free one.
+    /// free one. Must differ from --port
     #[arg(long, default_value = "9001")]
     pub metrics_port: u16,
 
@@ -155,6 +159,13 @@ impl Config {
     /// Checks what clap cannot check flag by flag, and reports it as clap does.
     pub fn from_cli(args: CliArgs) -> Result<Self, clap::Error> {
         let refused = |why| Err(CliArgs::command().error(ErrorKind::ValueValidation, why));
+        // Two that the system picks for 0 differ.
+        if args.port == args.metrics_port && args.port != 0 {
+            let port = args.port;
+            return refused(format!(
+                "--port and --metrics-port must differ: both are {port}"
+            ));
+        }
         for (i, BackendAddr(addr)) in args.backends.iter().enumerate() {
             let mut earlier = args.backends[..i].iter();
             if earlier.any(|other| other.0.eq_ignore_ascii_case(addr)) {
@@ -163,8 +174,8 @@ impl Config {
         }
 
         Ok(Self {
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], args.port)),
-            metrics_addr: SocketAddr::from(([0, 0, 0, 0], args.metrics_port)),
+            listen_addr: SocketAddr::new(args.bind, args.port),
+            metrics_addr: SocketAddr::new(args.bind, args.metrics_port),
             backend_addrs: args.backends,
             hang_timeout: Duration::from_secs(args.hang_timeout_secs),
             circuit_threshold: args.circuit_threshold,
@@ -298,6 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn ports_must_differ() {
+        let ports = |clients, http| {
+            let flags = ["--port", clients, "--metrics-port", http];
+            parse(&[&flags[..], &["--backends", "127.0.0.1:9100"]].concat())
+        };
+        for (clients, http) in [("9100", "9100"), ("9001", "9001")] {
+            let error = ports(clients, http).expect_err(clients);
+            assert!(error.contains("--port"), "{error}");
+            assert!(error.contains("--metrics-port"), "{error}");
+        }
+        assert!(ports("9000", "9199").is_ok());
+        // The system picks two that differ.
+        assert!(ports("0", "0").is_ok());
+    }
+
+    #[test]
     fn numbers_are_accepted_exactly_within_their_range() {
         const DAY: u128 = 86_400;
         for (flag, min, max) in [
@@ -334,6 +361,21 @@ mod tests {
                 assert!(error.contains(flag), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn both_listeners_bind_where_told() {
+        for (flags, ip) in [
+            (&[][..], "0.0.0.0"),
+            (&["--bind", "127.0.0.1"], "127.0.0.1"),
+            (&["--bind", "::1"], "::1"),
+        ] {
+            let config = parse(&[&["--backends", "127.0.0.1:9100"], flags].concat()).unwrap();
+            let bound = [config.listen_addr, config.metrics_addr].map(|a| a.ip().to_string());
+            assert_eq!(bound, [ip, ip]);
+        }
+        let error = parse(&["--backends", "127.0.0.1:9100", "--bind", "localhost"]).unwrap_err();
+        assert!(error.contains("--bind"), "{error}");
     }
 
     #[test]
