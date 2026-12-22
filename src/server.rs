@@ -496,9 +496,11 @@ mod tests {
                 let requests = &mux.metrics.requests_total;
                 requests.with_label_values(&[status]).get()
             };
+            // The errors are the `start`s that `sync` has rejected.
+            let errors = 2 * u64::from(matches!(give_up, GiveUp::Cancel));
             assert_eq!(
-                [count("success"), count("retry"), count("error")],
-                [served, 0, 0]
+                ["success", "retry", "error", "cancelled"].map(count),
+                [served, 0, errors, 3 - served]
             );
             assert_eq!(mux.metrics.ttfc_seconds.get_sample_count(), served);
             let words: usize = texts[1..].iter().map(|t| t.split(' ').count()).sum();

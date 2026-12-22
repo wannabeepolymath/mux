@@ -9,8 +9,9 @@ use crate::backend::connection::BackendConn;
 pub struct Metrics {
     pub registry: Registry,
 
-    /// Counter of completed requests, labelled by terminal status.
-    /// Status values: success | error | retry
+    /// Every `start` counts once, by how it ended: "success", "error" (also if it
+    /// was rejected), or "cancelled" if its client cancelled it or left before
+    /// that. "retry" counts each new attempt after a failed one, in addition.
     pub requests_total: IntCounterVec,
 
     /// Time-to-first-chunk for successful streams, in seconds.

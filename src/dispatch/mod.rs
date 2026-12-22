@@ -266,6 +266,7 @@ impl Dispatcher {
         // Before any other rejection: those name the stream, and a client takes
         // an error that names a live stream for the end of that stream.
         if self.live.contains_key(&key) {
+            self.count_ended("error", 1);
             let err = ServerMessage::Error {
                 stream_id: String::new(),
                 message: format!(
@@ -278,54 +279,28 @@ impl Dispatcher {
         }
 
         if self.shutting_down {
-            self.metrics
-                .requests_total
-                .with_label_values(&["error"])
-                .inc();
-            let err = ServerMessage::Error {
-                stream_id: req.stream_id.0.clone(),
-                message: "server shutting down".into(),
-            };
-            req.channel.push_terminal(&req.stream_id, err.to_json());
+            self.fail_request(key, &req.channel, "server shutting down".into());
             return;
         }
 
         let limit = self.config.max_streams_per_conn;
         let live = self.live.keys().filter(|(conn, _)| *conn == req.conn_id);
         if live.count() >= limit {
-            let err = ServerMessage::Error {
-                stream_id: req.stream_id.0.clone(),
-                message: format!("stream limit exceeded ({limit} per connection)"),
-            };
-            req.channel.push_terminal(&req.stream_id, err.to_json());
+            let message = format!("stream limit exceeded ({limit} per connection)");
+            self.fail_request(key, &req.channel, message);
             return;
         }
 
         if req.text.is_empty() {
-            let err = ServerMessage::Error {
-                stream_id: req.stream_id.0.clone(),
-                message: "Missing 'text' field".into(),
-            };
-            req.channel.push_terminal(&req.stream_id, err.to_json());
+            self.fail_request(key, &req.channel, "Missing 'text' field".into());
             return;
         }
 
         let channel = req.channel.clone();
         let queue_depth = self.queue.len();
-        if let Err(req) = self.queue.push_back(req) {
-            self.metrics
-                .requests_total
-                .with_label_values(&["error"])
-                .inc();
-            let err = ServerMessage::Error {
-                stream_id: req.stream_id.0.clone(),
-                message: format!(
-                    "queue full ({}/{})",
-                    self.queue.len(),
-                    self.config.max_queue_depth
-                ),
-            };
-            req.channel.push_terminal(&req.stream_id, err.to_json());
+        if self.queue.push_back(req).is_err() {
+            let message = format!("queue full ({queue_depth}/{})", self.config.max_queue_depth);
+            self.fail_request(key, &channel, message);
             return;
         }
         let ack = ServerMessage::Queued {
@@ -379,10 +354,7 @@ impl Dispatcher {
             } => {
                 if wanted {
                     self.metrics.ttfc_seconds.observe(ttfc.as_secs_f64());
-                    self.metrics
-                        .requests_total
-                        .with_label_values(&["success"])
-                        .inc();
+                    self.count_ended("success", 1);
                 }
 
                 {
@@ -516,14 +488,17 @@ impl Dispatcher {
         }
     }
 
-    /// End an accepted request that is neither queued nor in flight any more
-    /// with an error.
+    /// Count requests where it is decided how they end, each of them once.
+    fn count_ended(&self, status: &str, requests: usize) {
+        let counter = self.metrics.requests_total.with_label_values(&[status]);
+        counter.inc_by(requests as u64);
+    }
+
+    /// End a request with an error: one that is neither queued nor in flight any
+    /// more, or that is rejected and names no live stream.
     fn fail_request(&mut self, key: StreamKey, channel: &ClientChannel, message: String) {
         self.live.remove(&key);
-        self.metrics
-            .requests_total
-            .with_label_values(&["error"])
-            .inc();
+        self.count_ended("error", 1);
         let err = ServerMessage::Error {
             stream_id: key.1.0.clone(),
             message,
@@ -741,7 +716,7 @@ impl Dispatcher {
         self.drain_done_tx = Some(done_tx);
         self.discarding.clear();
 
-        let mut flushed = 0u64;
+        let mut flushed = 0;
         // Use the existing remove_at(0) API; BoundedQueue has no pop_front.
         while let Some(req) = self.queue.remove_at(0) {
             self.live.remove(&req.key());
@@ -752,12 +727,7 @@ impl Dispatcher {
             req.channel.push_terminal(&req.stream_id, err.to_json());
             flushed += 1;
         }
-        if flushed > 0 {
-            self.metrics
-                .requests_total
-                .with_label_values(&["error"])
-                .inc_by(flushed);
-        }
+        self.count_ended("error", flushed);
         self.metrics.queue_depth.set(0);
 
         tracing::info!(flushed, "begin shutdown: queue drained, awaiting in-flight");
@@ -796,7 +766,7 @@ impl Dispatcher {
         self.live.clear();
         self.metrics.queue_depth.set(0);
 
-        let count = ended.len() as u64;
+        let count = ended.len();
         for (stream_id, channel) in ended {
             let err = ServerMessage::Error {
                 stream_id: stream_id.0.clone(),
@@ -805,11 +775,9 @@ impl Dispatcher {
             channel.push_terminal(&stream_id, err.to_json());
         }
         if count > 0 {
-            self.metrics
-                .requests_total
-                .with_label_values(&["error"])
-                .inc_by(count);
-            self.metrics.shutdown_force_cancelled_total.inc_by(count);
+            self.count_ended("error", count);
+            let forced = &self.metrics.shutdown_force_cancelled_total;
+            forced.inc_by(count as u64);
             tracing::warn!(count, "force-cancelled the streams that were left");
         }
     }
@@ -833,6 +801,7 @@ impl Dispatcher {
         let Some(request_id) = self.live.remove(&key) else {
             return;
         };
+        self.count_ended("cancelled", 1);
         let (_, stream_id) = key;
 
         // Try in-flight first.
@@ -856,9 +825,11 @@ impl Dispatcher {
     fn handle_client_disconnected(&mut self, conn_id: ConnId) {
         let before = self.live.len();
         self.live.retain(|(conn, _), _| *conn != conn_id);
-        if self.live.len() == before {
+        let released = before - self.live.len();
+        if released == 0 {
             return;
         }
+        self.count_ended("cancelled", released);
         while self.queue.remove_first(|r| r.conn_id == conn_id).is_some() {}
         self.metrics.queue_depth.set(self.queue.len() as i64);
 
@@ -866,10 +837,7 @@ impl Dispatcher {
         for (request_id, in_flight) in gone.collect::<Vec<_>>() {
             self.discard(request_id, in_flight);
         }
-        tracing::debug!(
-            released = before - self.live.len(),
-            "client disconnected, streams released"
-        );
+        tracing::debug!(released, "client disconnected, streams released");
     }
 
     /// Attempt to match queued requests with available backends.
@@ -1458,6 +1426,8 @@ mod identity_tests {
         dispatcher: Dispatcher,
         conns: HashMap<u64, (Arc<BinaryRouter>, ClientChannel)>,
         cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
+        /// How many requests were submitted.
+        starts: u64,
     }
 
     fn key(conn: u64) -> StreamKey {
@@ -1472,6 +1442,7 @@ mod identity_tests {
                 dispatcher: Dispatcher::new(config, metrics),
                 conns: HashMap::new(),
                 cancel_rx: watch::channel(None).1,
+                starts: 0,
             };
             f.start(1, 1);
             f.run_next();
@@ -1491,6 +1462,7 @@ mod identity_tests {
         /// Submit a request the way the client reader does.
         fn submit(&mut self, conn: u64, request: u64, stream: &str, text: &str) {
             let channel = self.channel(conn);
+            self.starts += 1;
             self.dispatcher.handle_new_request(PendingRequest {
                 conn_id: ConnId(conn),
                 request_id: RequestId(request),
@@ -1783,6 +1755,92 @@ mod identity_tests {
         f.run_next();
         f.complete(1, 1, success(), 0);
         assert_eq!(f.counted(), ([1, 1, 0], 1));
+    }
+
+    /// Request 1 is in flight. The counts are those of success, error, cancelled
+    /// and retry, and then come the requests that are still in flight.
+    #[tokio::test(start_paused = true)]
+    async fn every_start_is_counted_once_by_how_it_ended() {
+        const CRASHED: ForwardOutcome = ForwardOutcome::BackendCrashed;
+        for (ending, counts, active) in [
+            ("done", [1, 0, 0, 0], 0),
+            ("no retries left", [0, 1, 0, 1], 0),
+            ("queued for too long", [0, 1, 0, 0], 1),
+            ("lost with its task", [0, 1, 0, 0], 0),
+            ("queued at the shutdown", [0, 1, 0, 0], 1),
+            ("in flight at the deadline", [0, 1, 0, 0], 0),
+            ("retry waits at the deadline", [0, 1, 0, 1], 0),
+            ("duplicate id", [0, 1, 0, 0], 1),
+            ("empty text", [0, 1, 0, 0], 1),
+            ("stream limit", [0, 1, 0, 0], 1),
+            ("queue full", [0, 1, 0, 0], 1),
+            ("after the shutdown", [0, 1, 0, 0], 1),
+            ("cancelled in flight", [0, 0, 1, 0], 0),
+            ("cancelled in flight, then done", [0, 0, 1, 0], 0),
+            ("cancelled in the queue", [0, 0, 1, 0], 1),
+            ("client gone, in flight", [0, 0, 1, 0], 0),
+            ("client gone, in the queue", [0, 0, 1, 0], 1),
+            ("cancelled in the shutdown", [0, 0, 1, 0], 0),
+        ] {
+            let mut f = Fixture::new();
+            if ending.contains("queue") && ending != "queue full" {
+                f.start(2, 2);
+            }
+            if ending.contains("shutdown") {
+                f.dispatcher.handle_begin_shutdown(oneshot::channel().0);
+            }
+            match ending {
+                "done" => f.complete(1, 1, success(), 1),
+                "no retries left" => {
+                    f.complete(1, 1, CRASHED, 1);
+                    f.run_next();
+                    f.complete(1, 1, CRASHED, 0);
+                }
+                "queued for too long" => {
+                    Arc::make_mut(&mut f.dispatcher.config).queue_timeout = Duration::ZERO;
+                    f.dispatcher.fail_overdue_requests();
+                }
+                "lost with its task" => {
+                    f.dispatcher.handle_connect_task_panicked(BackendId(0), 0);
+                }
+                "queued at the shutdown" => {}
+                "in flight at the deadline" => f.dispatcher.handle_force_cancel_all(),
+                "retry waits at the deadline" => {
+                    f.complete(1, 1, CRASHED, 1);
+                    f.dispatcher.handle_force_cancel_all();
+                }
+                "duplicate id" => f.start(1, 2),
+                "empty text" => f.submit(1, 2, "s2", ""),
+                "stream limit" => {
+                    let ids = ["a", "b", "c", "d"].into_iter();
+                    ids.for_each(|id| f.submit(1, 2, id, "hi"));
+                }
+                "queue full" => (2..=66).for_each(|i| f.start(i, i)),
+                "after the shutdown" => f.start(2, 2),
+                "cancelled in the queue" => f.dispatcher.handle_cancel(key(2)),
+                "client gone, in flight" => f.dispatcher.handle_client_disconnected(ConnId(1)),
+                "client gone, in the queue" => f.dispatcher.handle_client_disconnected(ConnId(2)),
+                _ => f.dispatcher.handle_cancel(key(1)),
+            }
+            if ending.ends_with("then done") {
+                f.complete(1, 1, success(), 1);
+            }
+            let counted = |f: &Fixture| {
+                let requests = &f.dispatcher.metrics.requests_total;
+                ["success", "error", "cancelled", "retry"]
+                    .map(|status| requests.with_label_values(&[status]).get())
+            };
+            assert_eq!(counted(&f), counts, "{ending}");
+            assert_eq!(f.dispatcher.snapshot().active_streams, active, "{ending}");
+
+            // Whatever is left ends with its client, and nothing ends twice.
+            for conn in f.conns.keys().chain(f.conns.keys()) {
+                f.dispatcher.handle_client_disconnected(ConnId(*conn));
+            }
+            let ended = counted(&f)[..3].iter().sum::<u64>();
+            assert_eq!(ended, f.starts, "{ending}: all");
+            assert_eq!(f.dispatcher.snapshot().active_streams, 0, "{ending}: all");
+        }
     }
 
     #[tokio::test]
@@ -3311,7 +3369,8 @@ mod warm_slot_tests {
             let health = mux.health().await;
             assert_eq!((health.active_streams, health.queue_depth), (0, 0));
             let errors = mux.metrics.requests_total.with_label_values(&["error"]);
-            assert_eq!(errors.get(), n);
+            // The other one is the `start` that `sync` has rejected.
+            assert_eq!(errors.get(), 2 * n);
         }
         assert_backs_off(&mux.backends[0]).await;
         assert_eq!(mux.health().await.backends[0].circuit, "closed");
