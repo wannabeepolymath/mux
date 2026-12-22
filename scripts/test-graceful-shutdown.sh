@@ -66,7 +66,7 @@ run_case() {  # run_case CASE SHUTDOWN_TIMEOUT_SECS EXPECTED_STATUS
     wait_ports "$mux_pid" 15 "$MUX_PORT" "$METRICS_PORT" || { fail "$1" "the mux did not start"; return; }
 
     # In the background so that a signal interrupts `wait`.
-    MUX_PID=$mux_pid "$PY" "$ROOT/scripts/shutdown_test.py" "$1" "ws://127.0.0.1:$MUX_PORT/v1/ws/speech" &
+    MUX_PID=$mux_pid "$PY" "$ROOT/scripts/shutdown_test.py" "$1" "ws://127.0.0.1:$MUX_PORT/v1/ws/speech" "$2" &
     wait $! || client=$?
 
     while kill -0 "$mux_pid" 2>/dev/null && (( t++ < 25 )); do sleep 0.2; done

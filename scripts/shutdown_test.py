@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+import time
 
 try:
     import websockets
@@ -22,8 +23,14 @@ LONG_TEXT = "The quick brown fox jumps over the lazy dog. " * 8
 # Between two signals, and before the effect of one is checked.
 PAUSE = 0.3
 
+# The part of the shutdown timeout that a stream the deadline cuts short must have been given.
+# A loaded machine only makes its end later, never earlier, so this can be close to 1. The rest
+# is for the clocks and timers of two processes.
+MIN_OF_TIMEOUT = 0.9
+
 # The signals to send, how each stream ends, in this order, and how many seconds the
-# multiplexer may take after the last signal until it has closed the connection.
+# multiplexer may take until it has closed the connection. They count from PAUSE after the last
+# signal, in clean-drain from when the late stream was sent.
 CASES = {
     "clean-drain": ([signal.SIGTERM], [("late", "error"), ("running", "done")], 10),
     "idle": ([signal.SIGINT], [], 5),
@@ -39,32 +46,49 @@ async def start(ws, stream_id: str) -> None:
     }))
 
 
-async def read_to_close(ws, ends: list) -> int:
-    """Adds how each stream ends to `ends`. Returns the code of the Close frame, or None if
-    the connection ended without one."""
+def kind(msg):
+    """The stream and type of a text message, or "audio"."""
+    if not isinstance(msg, str):
+        return "audio"
+    msg = json.loads(msg)
+    return msg.get("stream_id"), msg.get("type")
+
+
+async def read_to_close(ws, texts: list) -> tuple:
+    """Adds the kind of each text message to `texts`: after the first audio, only the end of a
+    stream has one. Returns the code of the Close frame, or None if the connection ended
+    without one, and when the last text came."""
+    last = None
     try:
         while True:
             msg = await ws.recv()
             if isinstance(msg, str):
-                msg = json.loads(msg)
-                if msg["type"] in ("done", "error"):
-                    ends.append((msg["stream_id"], msg["type"]))
+                last = time.monotonic()
+                texts.append(kind(msg))
     except websockets.ConnectionClosed as e:
-        return e.rcvd.code if e.rcvd else None
+        return e.rcvd.code if e.rcvd else None, last
 
 
-async def run_case(case: str, url: str, mux_pid: int) -> str:
+async def run_case(case: str, url: str, mux_pid: int, timeout: float) -> str:
     """Returns what is wrong, or an empty string."""
     signals, expected_ends, limit = CASES[case]
     async with websockets.connect(url) as ws:
         if expected_ends:
             await start(ws, "running")
             # Audio shows that a backend has it.
-            while isinstance(msg := await ws.recv(), str):
-                if json.loads(msg)["type"] != "queued":
-                    return f"before the signal: {msg}"
+            for expected in (("running", "queued"), "audio"):
+                msg = await ws.recv()
+                if kind(msg) != expected:
+                    came = msg if isinstance(msg, str) else "audio"
+                    return f"before the signal: {came}, expected: {expected}"
 
-        for sig in signals:
+        texts = []
+        reader = asyncio.create_task(read_to_close(ws, texts))
+        for n, sig in enumerate(signals, 1):
+            if texts or reader.done():
+                return (f"the stream did not run until signal {n}: texts: {texts}, "
+                        f"connection closed: {reader.done()}")
+            signalled = time.monotonic()
             os.kill(mux_pid, sig)
             await asyncio.sleep(PAUSE)
 
@@ -76,21 +100,23 @@ async def run_case(case: str, url: str, mux_pid: int) -> str:
                 pass
             await start(ws, "late")
 
-        ends = []
         try:
-            code = await asyncio.wait_for(read_to_close(ws, ends), limit)
+            code, ended = await asyncio.wait_for(reader, limit)
         except asyncio.TimeoutError:
-            return f"connection still open {limit} s after the signal; streams ended: {ends}"
-        if ends != expected_ends:
-            return f"streams ended: {ends}, expected: {expected_ends}"
+            return f"connection still open {limit} s after the signal; texts: {texts}"
+        if texts != expected_ends:
+            return f"texts: {texts}, expected: {expected_ends}"
+        if case == "deadline" and ended - signalled < MIN_OF_TIMEOUT * timeout:
+            return (f"stream ended {ended - signalled:.2f} s after the signal, "
+                    f"expected at least {MIN_OF_TIMEOUT} of the timeout of {timeout} s")
         if code != GOING_AWAY:
             return f"close code {code}, expected {GOING_AWAY}"
         return ""
 
 
-async def main(case: str, url: str, mux_pid: int) -> int:
+async def main(case: str, url: str, mux_pid: int, timeout: float) -> int:
     try:
-        wrong = await asyncio.wait_for(run_case(case, url, mux_pid), 30)
+        wrong = await asyncio.wait_for(run_case(case, url, mux_pid, timeout), 30)
     except (OSError, asyncio.TimeoutError, websockets.WebSocketException) as e:
         wrong = repr(e)
     if wrong:
@@ -103,8 +129,9 @@ if __name__ == "__main__":
         description="Shut the multiplexer down and check what a client sees.")
     parser.add_argument("case", choices=CASES)
     parser.add_argument("url", help="Multiplexer WebSocket URL")
+    parser.add_argument("timeout", type=float, help="Its --shutdown-timeout-secs")
     args = parser.parse_args()
     if not os.environ.get("MUX_PID"):
         print("MUX_PID not set; run via scripts/test-graceful-shutdown.sh")
         sys.exit(2)
-    sys.exit(asyncio.run(main(args.case, args.url, int(os.environ["MUX_PID"]))))
+    sys.exit(asyncio.run(main(args.case, args.url, int(os.environ["MUX_PID"]), args.timeout)))
