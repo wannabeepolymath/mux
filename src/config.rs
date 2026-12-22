@@ -85,7 +85,7 @@ pub struct CliArgs {
     pub port: u16,
 
     /// TCP port for the health/metrics HTTP server: 1 to 65535, or 0 for any
-    /// free one. Must differ from --port
+    /// free one. Must differ from --port unless both are 0
     #[arg(long, default_value = "9001")]
     pub metrics_port: u16,
 
@@ -133,9 +133,9 @@ pub struct CliArgs {
     #[arg(long, default_value = "3")]
     pub max_retries: u32,
 
-    /// Connection drain timeout in ms: 0 (no drain) to 86400000. Bounded
-    /// read-to-EOF window after the terminal frame so the multiplexer ends as the
-    /// passive TCP closer.
+    /// Connection drain timeout in ms: 0 (no waiting for the drain) to 86400000.
+    /// Bounded read-to-EOF window after the terminal frame so the multiplexer ends
+    /// as the passive TCP closer.
     #[arg(long, default_value = "100", value_parser = clap::value_parser!(u64).range(..=1000 * DAY))]
     pub drain_timeout_ms: u64,
 
@@ -386,7 +386,9 @@ mod tests {
             let help = help.split("\n      --").next().unwrap();
             let range = match max {
                 _ if max >= u32::MAX.into() => format!("{min} or more"),
-                _ if flag == "--drain-timeout-ms" => format!("0 (no drain) to {max}"),
+                _ if flag == "--drain-timeout-ms" => {
+                    format!("0 (no waiting for the drain) to {max}")
+                }
                 _ => format!("{min} to {max}"),
             };
             let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -416,6 +418,14 @@ mod tests {
         }
         let error = parse(&["--backends", "127.0.0.1:9100", "--bind", "localhost"]).unwrap_err();
         assert!(error.contains("--bind"), "{error}");
+    }
+
+    #[test]
+    fn help_says_when_the_ports_may_be_equal() {
+        let help = CliArgs::command().render_long_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let rule = "Must differ from --port unless both are 0";
+        assert!(help.contains(rule), "{help}");
     }
 
     #[test]
