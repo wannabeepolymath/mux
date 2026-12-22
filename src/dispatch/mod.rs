@@ -153,7 +153,7 @@ impl Dispatcher {
             .backend_addrs
             .iter()
             .enumerate()
-            .map(|(i, &addr)| BackendConn::new(BackendId(i), addr, config.circuit_threshold))
+            .map(|(i, a)| BackendConn::new(BackendId(i), a.clone(), config.circuit_threshold))
             .collect();
 
         for backend in &backends {
@@ -1025,7 +1025,7 @@ impl Dispatcher {
         let epoch = backend.epoch;
         let dispatch_tx = self.dispatch_tx.clone();
         let task = connect::connect_task(
-            backend.addr,
+            backend.addr.clone(),
             backend_id,
             epoch,
             backend.reconnect_attempt,

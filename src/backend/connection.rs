@@ -1,10 +1,10 @@
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::config::BackendAddr;
 use crate::dispatch::PendingRequest;
 use crate::types::BackendId;
 
@@ -55,7 +55,7 @@ pub const MIN_READY_TIME: Duration = Duration::from_secs(1);
 /// Represents a single backend worker and all its associated metadata.
 pub struct BackendConn {
     pub id: BackendId,
-    pub addr: SocketAddr,
+    pub addr: BackendAddr,
     pub state: BackendState,
     pub circuit: CircuitBreaker,
     pub scoring: BackendScoring,
@@ -76,7 +76,7 @@ pub struct BackendConn {
 }
 
 impl BackendConn {
-    pub fn new(id: BackendId, addr: SocketAddr, circuit_threshold: u32) -> Self {
+    pub fn new(id: BackendId, addr: BackendAddr, circuit_threshold: u32) -> Self {
         Self {
             id,
             addr,

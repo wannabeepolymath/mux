@@ -34,10 +34,11 @@ pub const WAIT: Duration = Duration::from_secs(10);
 /// The hang and queue timeouts are longer than `WAIT`: a test whose backend is
 /// silent or missing cannot be rescued by them.
 pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
+    let named = |addr: SocketAddr| addr.to_string().parse().unwrap();
     Arc::new(Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         metrics_addr: "127.0.0.1:0".parse().unwrap(),
-        backend_addrs,
+        backend_addrs: backend_addrs.into_iter().map(named).collect(),
         hang_timeout: 6 * WAIT,
         circuit_threshold: 3,
         circuit_cooldown: Duration::from_secs(1),

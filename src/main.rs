@@ -35,14 +35,7 @@ async fn bind_listeners(config: &Config) -> Result<(TcpListener, TcpListener), S
 
 #[tokio::main]
 async fn main() {
-    let args = CliArgs::parse();
-    let config = match Config::from_cli(args) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("configuration error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let config = Config::from_cli(CliArgs::parse()).unwrap_or_else(|e| e.exit());
 
     tracing_subscriber::fmt()
         .with_env_filter(

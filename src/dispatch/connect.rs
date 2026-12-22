@@ -1,5 +1,4 @@
 use std::hash::{BuildHasher, RandomState};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::DispatchEvent;
 use crate::backend::{BackendWs, ConnectionLoss, SlotJob, clip};
-use crate::config::Config;
+use crate::config::{BackendAddr, Config};
 use crate::forward::{self, ForwardOutcome, ForwardResult};
 use crate::metrics::Metrics;
 use crate::types::BackendId;
@@ -78,8 +77,9 @@ const MAX_WRITE_BUFFER: usize = 17 << 20;
 /// `server.rs`: audio that does not fit there with its tag ends that connection.
 const MAX_MESSAGE: usize = 16 << 20;
 
-/// Open a WebSocket connection to a backend.
-async fn open(addr: SocketAddr) -> Result<BackendWs, WsError> {
+/// Open a WebSocket connection to a backend. A name is looked up each time, and
+/// every address it has is tried.
+async fn open(addr: &BackendAddr) -> Result<BackendWs, WsError> {
     let url = format!("ws://{addr}/v1/ws/speech");
     // No Nagle, for low TTFC.
     let config = WebSocketConfig::default()
@@ -100,7 +100,7 @@ async fn open(addr: SocketAddr) -> Result<BackendWs, WsError> {
 /// `epoch` is echoed in every report about the connection but `StreamCompleted`,
 /// which needs none: the dispatcher does not replace a connection before that.
 pub async fn connect_task(
-    addr: SocketAddr,
+    addr: BackendAddr,
     backend_id: BackendId,
     epoch: u64,
     attempt: u32,
@@ -113,7 +113,7 @@ pub async fn connect_task(
         tokio::time::sleep(backoff).await;
     }
 
-    let error = match tokio::time::timeout(config.connect_timeout, open(addr)).await {
+    let error = match tokio::time::timeout(config.connect_timeout, open(&addr)).await {
         Ok(Ok(mut ws)) => {
             let settle = tokio::time::timeout(SETTLE_WINDOW, watch_idle(&mut ws));
             let Ok(loss) = settle.await else {
@@ -265,7 +265,10 @@ mod tests {
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::backend::state::BackendState;
     use crate::dispatch::{Dispatcher, PendingRequest};
-    use crate::test_support::{WAIT, config, request, routed_request, waiting_audio};
+    use crate::test_support::{
+        Mux, OnAccept, TestClient, WAIT, config, request, routed_request, spawn_scripted_backend,
+        waiting_audio,
+    };
     use futures_util::SinkExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -277,7 +280,8 @@ mod tests {
     /// A connection opened as `connect_task` does, and the backend's end of it.
     async fn connection() -> (BackendWs, WebSocketStream<TcpStream>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (ws, backend) = tokio::join!(open(listener.local_addr().unwrap()), async {
+        let addr = listener.local_addr().unwrap().to_string().parse().unwrap();
+        let (ws, backend) = tokio::join!(open(&addr), async {
             let (tcp, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(tcp).await.unwrap()
         });
@@ -636,7 +640,8 @@ mod tests {
             let config = config(vec![addr]);
             let metrics = Arc::new(Metrics::new().unwrap());
             let (tx, mut rx) = mpsc::channel(8);
-            let connect = connect_task(addr, BackendId(0), 7, 0, config, metrics, tx);
+            let name = addr.to_string().parse().unwrap();
+            let connect = connect_task(name, BackendId(0), 7, 0, config, metrics, tx);
             tokio::join!(connect, backend);
             let Some(DispatchEvent::ConnectionLost { loss, .. }) = rx.recv().await else {
                 panic!("announced, {message:?}");
@@ -723,6 +728,73 @@ mod tests {
                 b >= Duration::from_millis(187) && b <= Duration::from_millis(313),
                 "attempt 2 backoff {b:?} outside [187, 313]",
             );
+        }
+    }
+
+    /// The scripted backend listens on 127.0.0.1 only, and `localhost` may be
+    /// `::1` first.
+    #[tokio::test]
+    async fn backend_given_by_name_is_resolved_and_shown_by_that_name() {
+        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let name = format!("LocalHost:{}", backend.addr.port());
+        let named = |c: &mut Config| c.backend_addrs = vec![name.parse().unwrap()];
+        let mux = Mux::over_with(vec![backend], named).await;
+        mux.all_ready().await;
+        assert_eq!(mux.health().await.backends[0].addr, name);
+        let states = &mux.metrics.backend_state;
+        assert_eq!(states.with_label_values(&[&name, "ready"]).get(), 1);
+
+        let mut client = TestClient::connect(mux.addr).await;
+        client.start("s1", "one two").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+    }
+
+    /// Whether the name is unknown or its lookup takes too long.
+    #[tokio::test]
+    async fn name_that_does_not_resolve_is_a_failed_connect() {
+        let mut config = config(Vec::new());
+        Arc::make_mut(&mut config).backend_addrs = vec!["nosuch.invalid:9100".parse().unwrap()];
+        let mut d = Dispatcher::new(config, Arc::new(Metrics::new().unwrap()));
+        d.spawn_connect(BackendId(0));
+        for failures in 1..=2 {
+            let lost = tokio::time::timeout(WAIT, d.dispatch_rx.recv()).await;
+            let Some(DispatchEvent::ConnectionLost { epoch, loss, .. }) = lost.unwrap() else {
+                panic!("not reported as lost");
+            };
+            assert!(matches!(loss, ConnectionLoss::Failed(_)), "{loss:?}");
+            d.handle_connection_lost(BackendId(0), epoch, loss, false);
+            let b = &d.backends[0];
+            assert_eq!(b.state, BackendState::Connecting);
+            assert_eq!(b.reconnect_attempt, failures, "no backoff");
+            assert_eq!(b.circuit.state(), CircuitState::Closed);
+        }
+    }
+
+    /// The three settings that may be 0: a free backend serves, and a request
+    /// that would have to wait for one ends at once.
+    #[tokio::test]
+    async fn no_retries_no_queueing_and_no_drain_still_serve() {
+        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
+        let mux = Mux::over_with(vec![backend], |c| {
+            c.max_retries = 0;
+            c.queue_timeout = Duration::ZERO;
+            c.drain_timeout = Duration::ZERO;
+        })
+        .await;
+        let mut client = TestClient::connect(mux.addr).await;
+        for gate in ["a", "b", "c"] {
+            mux.all_ready().await;
+            let text = format!("until:{gate} word");
+            client.start("s1", &text).await;
+            mux.started(&text).await;
+            client.start("s2", "two").await;
+            let s2 = client.finish(1).await.remove("s2").unwrap();
+            let message = s2.terminal["message"].as_str().unwrap();
+            assert!(message.contains("not dispatched"), "{message}");
+            mux.release(gate);
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
         }
     }
 }

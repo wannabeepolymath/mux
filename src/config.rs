@@ -1,7 +1,51 @@
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
+
+/// Where a backend listens: `host:port`, as the operator wrote it. A name is
+/// looked up at each connect, so it need not resolve at startup.
+#[derive(Debug, Clone)]
+pub struct BackendAddr(String);
+
+impl FromStr for BackendAddr {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let valid = s.rsplit_once(':').is_some_and(|(host, port)| {
+            // The digits are checked because `parse` takes a sign.
+            let port_ok = port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0);
+            let v6 = host.strip_prefix('[').and_then(|ip| ip.strip_suffix(']'));
+            port_ok && v6.map_or(is_name_or_ipv4(host), |ip| ip.parse::<Ipv6Addr>().is_ok())
+        });
+        valid.then(|| Self(s.to_owned())).ok_or(
+            "expected host:port, where host is a DNS name, an IPv4 address or an IPv6 \
+             address in brackets, and port is 1 to 65535",
+        )
+    }
+}
+
+impl fmt::Display for BackendAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn is_name_or_ipv4(host: &str) -> bool {
+    let in_label = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let mut labels = host.strip_suffix('.').unwrap_or(host).split('.');
+    // No top-level domain is a number: that is an address, or a mistyped one.
+    let numeric = |label: &str| label.bytes().all(|b| b.is_ascii_digit());
+    labels
+        .clone()
+        .all(|label| !label.is_empty() && label.bytes().all(in_label))
+        && (!labels.next_back().is_some_and(numeric) || host.parse::<Ipv4Addr>().is_ok())
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "tts-multiplexer", about = "Chaos-resilient TTS streaming multiplexer")]
@@ -14,9 +58,11 @@ pub struct CliArgs {
     #[arg(long, default_value = "9001")]
     pub metrics_port: u16,
 
-    /// Backend addresses (host:port), comma-separated
+    /// Backends as host:port, comma-separated, at least one and none twice. The
+    /// host is a DNS name, looked up at each connect, an IPv4 address or an IPv6
+    /// address in brackets; the port is 1 to 65535
     #[arg(long, value_delimiter = ',', required = true)]
-    pub backends: Vec<String>,
+    pub backends: Vec<BackendAddr>,
 
     /// Hang detection timeout in seconds
     #[arg(long, default_value = "5")]
@@ -75,7 +121,7 @@ pub struct CliArgs {
 pub struct Config {
     pub listen_addr: SocketAddr,
     pub metrics_addr: SocketAddr,
-    pub backend_addrs: Vec<SocketAddr>,
+    pub backend_addrs: Vec<BackendAddr>,
     pub hang_timeout: Duration,
     pub circuit_threshold: u32,
     pub circuit_cooldown: Duration,
@@ -91,20 +137,20 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_cli(args: CliArgs) -> Result<Self, String> {
-        let backend_addrs: Result<Vec<SocketAddr>, _> = args
-            .backends
-            .iter()
-            .map(|s| {
-                s.parse::<SocketAddr>()
-                    .map_err(|e| format!("invalid backend address '{}': {}", s, e))
-            })
-            .collect();
+    /// Checks what clap cannot check flag by flag, and reports it as clap does.
+    pub fn from_cli(args: CliArgs) -> Result<Self, clap::Error> {
+        let refused = |why| Err(CliArgs::command().error(ErrorKind::ValueValidation, why));
+        for (i, BackendAddr(addr)) in args.backends.iter().enumerate() {
+            let mut earlier = args.backends[..i].iter();
+            if earlier.any(|other| other.0.eq_ignore_ascii_case(addr)) {
+                return refused(format!("'{addr}' is given twice in --backends"));
+            }
+        }
 
         Ok(Self {
             listen_addr: SocketAddr::from(([0, 0, 0, 0], args.port)),
             metrics_addr: SocketAddr::from(([0, 0, 0, 0], args.metrics_port)),
-            backend_addrs: backend_addrs?,
+            backend_addrs: args.backends,
             hang_timeout: Duration::from_secs(args.hang_timeout_secs),
             circuit_threshold: args.circuit_threshold,
             circuit_cooldown: Duration::from_secs(args.circuit_cooldown_secs),
@@ -144,5 +190,95 @@ mod tests {
         }
         let none = required.iter().chain(&["--max-connections", "0"]);
         assert!(CliArgs::try_parse_from(none).is_err());
+    }
+
+    /// What the service makes of a command line, or what it prints instead.
+    fn parse(flags: &[&str]) -> Result<Config, String> {
+        let args = CliArgs::try_parse_from(["tts-multiplexer"].iter().chain(flags));
+        args.and_then(Config::from_cli).map_err(|e| {
+            assert_eq!(e.exit_code(), 2);
+            e.to_string()
+        })
+    }
+
+    fn backends(list: &str) -> Result<Vec<String>, String> {
+        let config = parse(&["--backends", list])?;
+        Ok(config.backend_addrs.iter().map(|a| a.to_string()).collect())
+    }
+
+    /// Those of `run-all.sh` and `scripts/test-graceful-shutdown.sh`.
+    #[test]
+    fn command_lines_of_the_scripts_are_accepted() {
+        let eight = (9100..9108).map(|port| format!("127.0.0.1:{port}"));
+        let eight = eight.collect::<Vec<_>>().join(",");
+        let three = "127.0.0.1:9100,127.0.0.1:9101,127.0.0.1:9102";
+        for (metrics_port, list, more) in [
+            ("9001", &eight[..], &[][..]),
+            ("9199", three, &["--shutdown-timeout-secs", "30"]),
+        ] {
+            let ports = ["--port", "9000", "--metrics-port", metrics_port];
+            let config = parse(&[&ports[..], &["--backends", list], more].concat()).unwrap();
+            assert_eq!(config.listen_addr.to_string(), "0.0.0.0:9000");
+            let metrics_addr = format!("0.0.0.0:{metrics_port}");
+            assert_eq!(config.metrics_addr.to_string(), metrics_addr);
+            assert_eq!(backends(list).unwrap().join(","), list);
+        }
+    }
+
+    #[test]
+    fn backend_is_a_name_or_an_address_with_a_port() {
+        for list in [
+            "localhost:9100,localhost:9101",
+            "127.0.0.1:9100",
+            "[::1]:9100",
+            "tts-0.workers.svc.cluster.local.:9100,GPU_1:65535,10-0-0-1.example:1",
+            // Not the same text: whether it is the same worker, only DNS knows.
+            "localhost:9100,127.0.0.1:9100",
+        ] {
+            assert_eq!(backends(list).unwrap().join(","), list);
+        }
+        assert_eq!(backends("a:1, b:2 ").unwrap(), ["a:1", "b:2"]);
+
+        for entry in [
+            "",
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            ":9100",
+            ".:9100",
+            "a..b:9100",
+            "localhost:",
+            "localhost:0",
+            "localhost:+1",
+            "localhost:65536",
+            "::1:9100",
+            "[]:9100",
+            "[localhost]:9100",
+            "127.0.0.256:9100",
+            "10.0.1:9100",
+            "http://localhost:9100",
+            "user@localhost:9100",
+            "local host:9100",
+        ] {
+            let error = backends(&format!("good:1,{entry}")).expect_err(entry);
+            assert!(error.contains("--backends"), "{error}");
+            assert!(error.contains(&format!("'{entry}'")), "{error}");
+        }
+        assert!(parse(&[]).unwrap_err().contains("--backends"));
+    }
+
+    #[test]
+    fn same_backend_twice_is_refused() {
+        for (list, twice) in [
+            ("127.0.0.1:9100,127.0.0.1:9100", "127.0.0.1:9100"),
+            ("localhost:9100,b:1, LocalHost:9100", "LocalHost:9100"),
+            ("[::a]:9100,[::A]:9100", "[::A]:9100"),
+        ] {
+            let error = backends(list).expect_err(list);
+            assert!(error.contains("--backends"), "{error}");
+            assert!(error.contains(&format!("'{twice}'")), "{error}");
+        }
+        let two_flags = ["--backends", "a:1", "--backends", "a:1"];
+        assert!(parse(&two_flags).is_err());
     }
 }
