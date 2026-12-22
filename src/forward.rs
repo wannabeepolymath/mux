@@ -22,7 +22,9 @@ const SAMPLE_RATE: f64 = 24_000.0;
 #[derive(Debug)]
 pub enum ForwardOutcome {
     Success {
+        /// From the end of the write of `start` to the first chunk.
         ttfc: Duration,
+        first_chunk_at: Instant,
         audio_duration: f64,
     },
     /// The backend cannot have begun the request: the connection was gone
@@ -168,7 +170,7 @@ async fn do_forward(
     }
 
     let request_start = Instant::now();
-    let mut first_chunk_time: Option<Instant> = None;
+    let mut first_chunk_at: Option<Instant> = None;
     let mut audio_bytes = 0;
     let mut queued = false;
     // Only audio moves it: a stuck worker's connection may still send Pings.
@@ -211,7 +213,7 @@ async fn do_forward(
                                 break ForwardOutcome::MalformedResponse(reason);
                             }
                             hung_at = tokio::time::Instant::now() + hang_timeout;
-                            first_chunk_time.get_or_insert_with(Instant::now);
+                            first_chunk_at.get_or_insert_with(Instant::now);
                             audio_bytes += data.len();
                             // Discarded, or stopped since the select looked.
                             if cancel_rx.borrow().is_some() || cancel_rx.has_changed().is_err() {
@@ -232,13 +234,14 @@ async fn do_forward(
                             match backend_msg {
                                 BackendMessage::Queued => queued = true,
                                 BackendMessage::Done { audio_duration } => {
-                                    let Some(first_chunk_time) = first_chunk_time else {
+                                    let Some(first_chunk_at) = first_chunk_at else {
                                         let reason = "done without audio".into();
                                         break ForwardOutcome::MalformedResponse(reason);
                                     };
                                     let samples = (audio_bytes / SAMPLE_BYTES) as f64;
                                     break ForwardOutcome::Success {
-                                        ttfc: first_chunk_time.duration_since(request_start),
+                                        ttfc: first_chunk_at.duration_since(request_start),
+                                        first_chunk_at,
                                         audio_duration: audio_duration
                                             .unwrap_or(samples / SAMPLE_RATE),
                                     };
@@ -1076,6 +1079,7 @@ mod tests {
                 let ForwardOutcome::Success {
                     ttfc,
                     audio_duration,
+                    ..
                 } = outcome
                 else {
                     panic!("{label}, discarded={discarded}: {outcome:?}");

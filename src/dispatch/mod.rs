@@ -350,10 +350,12 @@ impl Dispatcher {
         match &result.outcome {
             ForwardOutcome::Success {
                 ttfc,
+                first_chunk_at,
                 audio_duration,
             } => {
                 if wanted {
-                    self.metrics.ttfc_seconds.observe(ttfc.as_secs_f64());
+                    let waited = first_chunk_at.duration_since(result.created_at);
+                    self.metrics.ttfc_seconds.observe(waited.as_secs_f64());
                     self.count_ended("success", 1);
                 }
 
@@ -1568,6 +1570,7 @@ mod identity_tests {
     fn success() -> ForwardOutcome {
         ForwardOutcome::Success {
             ttfc: std::time::Duration::from_millis(1),
+            first_chunk_at: Instant::now(),
             audio_duration: 1.0,
         }
     }
@@ -2316,6 +2319,7 @@ mod warm_slot_tests {
         assert!(job.request.tried_backends.is_empty());
         let success = ForwardOutcome::Success {
             ttfc: MS,
+            first_chunk_at: Instant::now(),
             audio_duration: 1.0,
         };
         complete(&mut d, 1, job, success);
@@ -3491,6 +3495,7 @@ mod warm_slot_tests {
     fn success() -> ForwardOutcome {
         ForwardOutcome::Success {
             ttfc: MS,
+            first_chunk_at: Instant::now(),
             audio_duration: 1.0,
         }
     }
@@ -3735,6 +3740,7 @@ mod warm_slot_tests {
         let shown = |d: &Dispatcher| d.snapshot().backends[0].ttfc_ewma_ms;
         let served = |ms: u32, audio_duration| ForwardOutcome::Success {
             ttfc: ms * MS,
+            first_chunk_at: Instant::now(),
             audio_duration,
         };
         let failures = [
@@ -4285,7 +4291,9 @@ mod queue_wait_tests {
 #[cfg(test)]
 mod metrics_tests {
     use super::*;
-    use crate::test_support::{TwoInFlight, success};
+    use crate::test_support::{
+        Mux, OnAccept, TestClient, TwoInFlight, spawn_scripted_backend, success,
+    };
 
     /// The attempt of a request that was cancelled goes on, and its task may even
     /// be lost in the shutdown.
@@ -4307,5 +4315,40 @@ mod metrics_tests {
         assert_eq!(active(&mux).await, (1, 1));
         mux.end(1, success());
         assert_eq!(active(&mux).await, (0, 0));
+    }
+
+    /// The only backend is busy at first, and then fails the request once.
+    #[tokio::test]
+    async fn ttfc_is_what_the_client_waited_and_the_score_what_the_attempt_took() {
+        const IN_QUEUE: Duration = Duration::from_secs(1);
+        let script = |n| match n {
+            1 => OnAccept::ErrorAfter(1, "CUDA out of memory"),
+            _ => OnAccept::Serve,
+        };
+        let mux = Mux::over(vec![spawn_scripted_backend(script).await]).await;
+        let mut other = TestClient::connect(mux.addr).await;
+        other.start("s1", "a until:go").await;
+        mux.started("a until:go").await;
+
+        let mut client = TestClient::connect(mux.addr).await;
+        let sent = Instant::now();
+        client.start("s1", "b b").await;
+        client.expect_text("queued").await;
+        tokio::time::sleep(IN_QUEUE).await;
+        mux.release("go");
+        other.finish(1).await;
+        let ttfc = &mux.metrics.ttfc_seconds;
+        assert_eq!(ttfc.get_sample_count(), 1);
+        let others = ttfc.get_sample_sum();
+
+        assert_eq!(client.finish(1).await["s1"].terminal["type"], "done");
+        let took = sent.elapsed();
+        let retries = mux.metrics.requests_total.with_label_values(&["retry"]);
+        assert_eq!((ttfc.get_sample_count(), retries.get()), (2, 1));
+        let seen = Duration::from_secs_f64(ttfc.get_sample_sum() - others);
+        assert!(seen >= IN_QUEUE && seen < took, "{seen:?} of {took:?}");
+        // Two samples of about 20 ms. The wait would add 0.3 of itself.
+        let score = mux.health().await.backends[0].ttfc_ewma_ms;
+        assert!(score > 0.0 && score < 300.0, "{score}");
     }
 }

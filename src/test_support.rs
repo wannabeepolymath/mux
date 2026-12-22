@@ -190,6 +190,7 @@ pub fn announce(
 pub fn success() -> ForwardOutcome {
     ForwardOutcome::Success {
         ttfc: Duration::from_millis(1),
+        first_chunk_at: Instant::now(),
         audio_duration: 1.0,
     }
 }

@@ -14,7 +14,8 @@ pub struct Metrics {
     /// that. "retry" counts each new attempt after a failed one, in addition.
     pub requests_total: IntCounterVec,
 
-    /// Time-to-first-chunk for successful streams, in seconds.
+    /// From the arrival of a request that succeeded to the first chunk of the
+    /// attempt that did, in seconds: with its wait and its failed attempts.
     pub ttfc_seconds: Histogram,
 
     /// Multiplexer's per-chunk forwarding overhead, in seconds.
@@ -69,8 +70,11 @@ impl Metrics {
         registry.register(Box::new(requests_total.clone()))?;
 
         let ttfc_seconds = Histogram::with_opts(
-            HistogramOpts::new("mux_ttfc_seconds", "Time-to-first-chunk in seconds")
-                .buckets(vec![0.1, 0.25, 0.5, 1.0, 2.5, 5.0]),
+            HistogramOpts::new(
+                "mux_ttfc_seconds",
+                "Time from a request to its first chunk in seconds, with its wait and retries",
+            )
+            .buckets(vec![0.1, 0.25, 0.5, 1.0, 2.5, 5.0]),
         )?;
         registry.register(Box::new(ttfc_seconds.clone()))?;
 
