@@ -13,7 +13,7 @@ const DAY: u64 = 86_400;
 
 /// Where a backend listens: `host:port`, as the operator wrote it. A name is
 /// looked up at each connect, so it need not resolve at startup.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BackendAddr(String);
 
 impl FromStr for BackendAddr {
@@ -56,6 +56,12 @@ impl BackendAddr {
 impl fmt::Display for BackendAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for BackendAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
     }
 }
 
@@ -324,6 +330,15 @@ mod tests {
             assert!(error.contains(&format!("'{entry}'")), "{error}");
         }
         assert!(parse(&[]).unwrap_err().contains("--backends"));
+    }
+
+    /// The startup line shows the whole configuration like this.
+    #[test]
+    fn backends_are_shown_as_they_were_written() {
+        let config = parse(&["--backends", "127.0.0.1:9100,TTS.local.:09101"]).unwrap();
+        let shown = format!("{config:?}");
+        let expected = r#"backend_addrs: ["127.0.0.1:9100", "TTS.local.:09101"]"#;
+        assert!(shown.contains(expected), "{shown}");
     }
 
     #[test]
