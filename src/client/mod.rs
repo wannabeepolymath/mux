@@ -1,12 +1,13 @@
 mod buffer;
 pub mod router;
 
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval_at, timeout, timeout_at};
@@ -61,17 +62,40 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Handle a single client WebSocket connection, until it ends or `finish` tells
-/// it to: what waits for the client is still written then.
+/// it to: what waits for the client is still written then. However it ends, by a
+/// panic too, it is no longer counted and the dispatcher is told.
 pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     ws: WebSocketStream<S>,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
     config: Arc<Config>,
     metrics: Arc<Metrics>,
     client_addr: std::net::SocketAddr,
-    mut finish: watch::Receiver<()>,
+    finish: watch::Receiver<()>,
 ) {
     metrics.active_connections.inc();
     let conn_id = ConnId::next();
+    let (tx, counted) = (dispatch_tx.clone(), metrics.clone());
+    let served = serve_client(ws, tx, config, metrics, client_addr, finish, conn_id);
+    // Nothing it leaves behind is used again but the channels.
+    let served = AssertUnwindSafe(served).catch_unwind().await;
+    counted.active_connections.dec();
+    if served.is_err() {
+        tracing::error!(client = %client_addr, "client task panicked");
+        // Again, if it was told before the panic: that changes nothing.
+        let gone = DispatchEvent::ClientDisconnected(conn_id);
+        let _ = dispatch_tx.send(gone).await;
+    }
+}
+
+async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    ws: WebSocketStream<S>,
+    dispatch_tx: mpsc::Sender<DispatchEvent>,
+    config: Arc<Config>,
+    metrics: Arc<Metrics>,
+    client_addr: std::net::SocketAddr,
+    mut finish: watch::Receiver<()>,
+    conn_id: ConnId,
+) {
     let (mut ws_sink, mut ws_stream) = ws.split();
 
     let router = BinaryRouter::new(config.client_buffer_bytes);
@@ -239,7 +263,6 @@ pub async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         dispatch_tx.send(DispatchEvent::ClientDisconnected(conn_id)),
         timeout(CLOSE_TIMEOUT, close),
     );
-    metrics.active_connections.dec();
     tracing::debug!(client = %client_addr, "client handler finished");
 }
 
@@ -295,10 +318,12 @@ async fn client_writer<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::{FutureExt, Sink};
+    use futures_util::Sink;
     use std::future::pending;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, DuplexStream};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::oneshot;
@@ -346,6 +371,74 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// A socket that panics when it is read, once the test says so.
+    struct Trap(DuplexStream, Arc<AtomicUsize>);
+
+    impl AsyncRead for Trap {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            assert_eq!(self.1.load(Ordering::Relaxed), 0, "sprung");
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Trap {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn panic_reports_the_disconnect_and_is_not_counted_as_a_connection() {
+        let sprung = Arc::new(AtomicUsize::new(0));
+        let (client, server) = tokio::io::duplex(1 << 14);
+        let (mut client, ws) = tokio::join!(
+            WebSocketStream::from_raw_socket(client, Role::Client, None),
+            WebSocketStream::from_raw_socket(Trap(server, sprung.clone()), Role::Server, None)
+        );
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel(16);
+        let config = crate::test_support::config(Vec::new());
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (finish_tx, finish) = watch::channel(());
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let handler = handle_client(ws, dispatch_tx, config, metrics.clone(), addr, finish);
+        let handler = tokio::spawn(handler);
+        let start = r#"{"type":"start","stream_id":"s1","text":"hi"}"#;
+        client.send(Message::text(start)).await.unwrap();
+        let Some(DispatchEvent::NewRequest(req)) = dispatch_rx.recv().await else {
+            panic!("expected the request");
+        };
+        assert_eq!(metrics.active_connections.get(), 1);
+
+        sprung.store(1, Ordering::Relaxed);
+        client.send(Message::text(start)).await.unwrap();
+        let event = timeout(WAIT, dispatch_rx.recv()).await.unwrap();
+        let Some(DispatchEvent::ClientDisconnected(conn_id)) = event else {
+            panic!("no disconnect after a panic");
+        };
+        assert_eq!(conn_id, req.conn_id);
+        assert!(timeout(WAIT, dispatch_rx.recv()).await.unwrap().is_none());
+        assert!(handler.await.is_ok());
+        assert_eq!(metrics.active_connections.get(), 0);
+        assert_eq!(finish_tx.receiver_count(), 0);
     }
 
     /// Queue a chunk that was read from the backend just now.
