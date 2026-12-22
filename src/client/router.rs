@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use tokio::sync::Notify;
@@ -111,6 +111,12 @@ impl BinaryRouter {
         })
     }
 
+    /// Also if the client's task panicked while it had the lock: the dispatcher
+    /// must outlive that, and only ends the streams of this connection then.
+    fn lock(&self) -> MutexGuard<'_, RouterState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Block until at least one unit of work is available; return it.
     /// Returns `None` once the channel is closed AND every queue is drained.
     pub async fn next_work(self: &Arc<Self>) -> Option<WriteWork> {
@@ -119,7 +125,7 @@ impl BinaryRouter {
             tokio::pin!(notified);
 
             {
-                let mut s = self.state.lock().expect("router mutex poisoned");
+                let mut s = self.lock();
                 if let Some(t) = s.text.pop_front() {
                     s.waiting -= 1;
                     self.taken.notify_one();
@@ -161,7 +167,7 @@ impl BinaryRouter {
     /// Take no more frames, but still hand out those that wait.
     pub fn close(self: &Arc<Self>) {
         {
-            let mut s = self.state.lock().expect("router mutex poisoned");
+            let mut s = self.lock();
             s.closed = true;
         }
         self.notify.notify_one();
@@ -169,7 +175,7 @@ impl BinaryRouter {
 
     /// Close without sending what still waits: the connection ends.
     pub fn abandon(&self) {
-        let unlogged = self.state.lock().expect("router mutex poisoned").abandon();
+        let unlogged = self.lock().abandon();
         self.notify.notify_one();
         unlogged.iter().for_each(|(id, dropped)| log_drops(id, *dropped));
     }
@@ -181,7 +187,7 @@ impl BinaryRouter {
         loop {
             let taken = self.taken.notified();
             let waiting = {
-                let s = self.state.lock().expect("router mutex poisoned");
+                let s = self.lock();
                 s.waiting
             };
             if waiting < PAUSE_READING {
@@ -200,7 +206,7 @@ impl ClientChannel {
     /// Count a frame that is not audio, for the caller to add. `None` if there
     /// is no client to send it to, or it is given up because of this frame.
     fn count_frame(&self) -> Option<MutexGuard<'_, RouterState>> {
-        let mut s = self.router.state.lock().expect("router mutex poisoned");
+        let mut s = self.router.lock();
         if s.closed {
             return None;
         }
@@ -240,7 +246,7 @@ impl ClientChannel {
     /// End the stream's current request without a terminal frame: its unsent
     /// frames are dropped and later chunks from it are ignored.
     pub fn discard(&self, stream_id: &StreamId) {
-        let mut guard = self.router.state.lock().expect("router mutex poisoned");
+        let mut guard = self.router.lock();
         let s = &mut *guard;
         let Some(buf) = s.streams.get_mut(stream_id) else {
             return;
@@ -272,7 +278,7 @@ impl ClientChannel {
         let dropped;
         let mut unlogged = 0;
         {
-            let mut s = self.router.state.lock().expect("router mutex poisoned");
+            let mut s = self.router.lock();
             if s.closed {
                 return;
             }
@@ -715,5 +721,33 @@ mod tests {
             end(&r, &c, &sid);
             assert_eq!(*lines.lock().unwrap(), vec![true; expected]);
         }
+    }
+
+    /// The task of the client panicked, and the dispatcher does not know yet.
+    #[tokio::test]
+    async fn panic_under_the_lock_does_not_reach_the_dispatcher() {
+        let (r, c) = mk();
+        let sid = open(&r, &c, "s1").await;
+        let task = r.clone();
+        let task = tokio::spawn(async move {
+            let _locked = task.state.lock().unwrap();
+            panic!("under the lock");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(r.state.is_poisoned());
+
+        c.push_chunk(&sid, REQ, Bytes::from_static(b"a"), Instant::now());
+        c.push_terminal(&sid, "done".into());
+        c.push_text("error".into());
+        let other = StreamId::from("s2");
+        c.open(&other, REQ, "ack".into());
+        c.discard(&other);
+        r.room().await;
+        assert!(matches!(r.next_work().await, Some(WriteWork::Text(t)) if t == "error"));
+        assert!(matches!(r.next_work().await, Some(WriteWork::Chunk(_))));
+        assert!(matches!(r.next_work().await, Some(WriteWork::Terminal(_))));
+        r.abandon();
+        r.close();
+        assert!(r.next_work().await.is_none());
     }
 }
