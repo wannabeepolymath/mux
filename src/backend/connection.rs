@@ -28,13 +28,15 @@ pub struct SlotJob {
     pub cancel_rx: watch::Receiver<Option<tokio::time::Instant>>,
 }
 
-/// Why a connection was lost before a request was sent on it.
+/// Why a connection was lost before the backend can have begun a request on it.
 #[derive(Debug, Clone)]
 pub enum ConnectionLoss {
-    /// The connect failed, or the backend refused or misbehaved: back off.
+    /// The connect failed, or the backend refused, misbehaved or did not take the
+    /// `start` in time: back off.
     Failed(String),
     /// Closed by the backend after it was announced ready, normally by its idle
-    /// policy: reconnect at once, unless that came within `MIN_READY_TIME`.
+    /// policy, or the write of the `start` failed: reconnect at once, unless that
+    /// came within `MIN_READY_TIME`.
     Closed(String),
 }
 
