@@ -868,15 +868,14 @@ impl Dispatcher {
             in_flight.channel.discard(&stream_id);
             self.discard(request_id, in_flight);
             tracing::debug!(stream = ?stream_id.0, "cancelling in-flight stream");
-            return;
-        }
-
-        // Otherwise it is in the queue.
-        if let Some(req) = self.queue.remove_first(|r| r.request_id == request_id) {
+        } else if let Some(req) = self.queue.remove_first(|r| r.request_id == request_id) {
+            // Otherwise it is in the queue.
             req.channel.discard(&stream_id);
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::debug!(stream = ?stream_id.0, "cancelled queued request");
         }
+        // A retry may have waited for the backend that now drains.
+        self.try_dispatch();
     }
 
     /// Drop everything the connection still has queued or in flight. Nobody takes
@@ -897,6 +896,8 @@ impl Dispatcher {
             self.discard(request_id, in_flight);
         }
         tracing::debug!(released, "client disconnected, streams released");
+        // As after a cancel.
+        self.try_dispatch();
     }
 
     /// Attempt to match queued requests with available backends.
@@ -2651,6 +2652,29 @@ mod warm_slot_tests {
         let job = announce(&mut d, 1).try_recv().expect("not served");
         assert_eq!(job.request.request_id, retry);
         assert_eq!(d.queue.len(), 0);
+    }
+
+    /// The wait is over when the other backend loses its first request to its
+    /// client: no event follows that would send the retry to the free backend.
+    #[tokio::test]
+    async fn retry_stops_waiting_when_the_request_on_the_untried_backend_goes() {
+        for by_disconnect in [false, true] {
+            let mut d = dispatcher(2);
+            let mut occupied = announce(&mut d, 1);
+            d.handle_new_request(retry_after_backend_0());
+            let occupying = occupied.try_recv().unwrap().request.key();
+            let mut tried = announce(&mut d, 0);
+            let retry = retry_after_backend_0();
+            let id = retry.request_id;
+            d.handle_new_request(retry);
+            assert!(tried.try_recv().is_err(), "did not wait");
+            match by_disconnect {
+                true => d.handle_client_disconnected(occupying.0),
+                false => d.handle_cancel(occupying),
+            }
+            let job = tried.try_recv().expect("waits on");
+            assert_eq!(job.request.request_id, id, "disconnect: {by_disconnect}");
+        }
     }
 
     /// A new request that backend 0 takes, and fails.
