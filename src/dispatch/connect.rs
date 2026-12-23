@@ -848,7 +848,11 @@ mod tests {
             let Some(DispatchEvent::ConnectionLost { epoch, loss, .. }) = lost.unwrap() else {
                 panic!("not reported as lost");
             };
-            assert!(matches!(loss, ConnectionLoss::Failed(_)), "{loss:?}");
+            let ConnectionLoss::Failed(error) = &loss else {
+                panic!("not a failed connect: {loss:?}");
+            };
+            let reasons = ["failed to lookup address", "connect timeout", "earlier lookup"];
+            assert!(reasons.iter().any(|r| error.contains(r)), "{error}");
             d.handle_connection_lost(BackendId(0), epoch, loss, false);
             let b = &d.backends[0];
             assert_eq!(b.state, BackendState::Connecting);
@@ -973,11 +977,15 @@ mod tests {
 
     /// No retries, no drain and no queue timeout: a free backend serves, and a
     /// request that would have to wait for one ends at once. (The command line
-    /// takes no queue timeout below 1 s, see `MAX_WAITING` in the router.)
+    /// takes no queue timeout below 1 s, see `MAX_WAITING` in the router.) The
+    /// backend fails the last request, which gets no second attempt.
     #[tokio::test]
     async fn no_retries_no_queueing_and_no_drain_still_serve() {
-        let backend = spawn_scripted_backend(|_| OnAccept::Serve).await;
-        let mux = Mux::over_with(vec![backend], |c| {
+        let script = |n| match n {
+            3 => OnAccept::ErrorAfter(1, "GPU on fire"),
+            _ => OnAccept::Serve,
+        };
+        let mux = Mux::over_with(vec![spawn_scripted_backend(script).await], |c| {
             c.max_retries = 0;
             c.queue_timeout = Duration::ZERO;
             c.drain_timeout = Duration::ZERO;
@@ -997,5 +1005,13 @@ mod tests {
             let s1 = client.finish(1).await.remove("s1").unwrap();
             assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
         }
+        mux.all_ready().await;
+        client.start("s1", "one").await;
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        let message = &s1.terminal["message"];
+        assert_eq!(message, "backend unavailable after 0 retries");
+        assert_eq!(mux.backends[0].seen.lock().unwrap().starts, 4);
+        let retries = mux.metrics.requests_total.with_label_values(&["retry"]);
+        assert_eq!(retries.get(), 0);
     }
 }

@@ -611,7 +611,7 @@ mod tests {
         let mut greedy = TestClient::connect(mux.addr).await;
         let mut other = TestClient::connect(mux.addr).await;
         for i in 0..6 {
-            greedy.start("s1", &format!("until:go{i}")).await;
+            greedy.start("s1", &format!("until:go{i} a")).await;
             greedy.expect_text("queued").await;
             greedy.cancel("s1").await;
         }
@@ -646,7 +646,10 @@ mod tests {
         mux.wait_for(|h| h.backends.iter().filter(|b| b.state == "ready").count() == 3)
             .await;
         assert_eq!(states(&mux).await[0], "draining");
-        assert_eq!(mux.health().await.active_streams, 0);
+        let health = mux.health().await;
+        assert_eq!(health.active_streams, 0);
+        let errors = health.backends.iter().map(|b| b.error_rate);
+        assert_eq!(errors.sum::<f64>(), 0.0, "an attempt failed");
     }
 
     #[tokio::test]
@@ -1432,6 +1435,8 @@ mod tests {
     async fn text_of_a_client_is_logged_escaped_and_at_debug() {
         let (logs, _guard) = Logs::capture();
         let mux = spawn_mux(1).await;
+        mux.all_ready().await;
+        let before = logs.lines("").len();
         let mut c = TestClient::connect(mux.addr).await;
         for id in ["a\n\u{1b}[31mb", "plain"] {
             c.start(id, "one").await;
@@ -1448,9 +1453,8 @@ mod tests {
             assert!(!named.is_empty(), "{:#?}", logs.lines(""));
         }
         assert_eq!(logs.lines(r"un\nknown").len(), 1);
-        for line in logs.lines("") {
-            let ours = line.contains(" INFO ") && !line.contains("client=");
-            assert!(line.contains(" DEBUG ") || ours, "{line}");
+        for line in &logs.lines("")[before..] {
+            assert!(line.contains(" DEBUG "), "{line}");
         }
     }
 }

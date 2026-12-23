@@ -340,8 +340,11 @@ mod tests {
         let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
         let (finish_tx, _) = watch::channel(());
         let shutdown = run_shutdown(phase_tx, finish_tx, dispatch_tx, DEADLINE, ready(()));
+        let begin = Instant::now();
         let end = tokio::time::timeout(WAIT, shutdown).await;
-        assert_eq!(exit_status(&end.expect("still waits")), 1);
+        let why = "the drain was cut short by a second signal";
+        assert_eq!(end.expect("still waits"), Err(why.to_owned()));
+        assert_eq!(begin.elapsed(), FLUSH_TIME);
         // The accept loop has to end all the same.
         assert_eq!(*phase_rx.borrow(), ShutdownPhase::Draining);
     }

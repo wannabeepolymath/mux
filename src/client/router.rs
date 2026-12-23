@@ -640,7 +640,8 @@ mod tests {
         assert_eq!(drain(&r).await, ["rejected", "ack", "ccc", "done"]);
     }
 
-    /// However a stream ends, its log lines add up to what the metric counted.
+    /// However a stream ends, its log lines add up to what the metric counted. The
+    /// other one drops a chunk within the same second, and has a line of its own.
     #[tokio::test(start_paused = true)]
     async fn drops_are_logged_once_a_second_and_at_the_end_of_the_stream() {
         type End = fn(&Arc<BinaryRouter>, &ClientChannel, &StreamId);
@@ -676,15 +677,17 @@ mod tests {
             tokio::time::advance(Duration::from_millis(999)).await;
             push(&slow, 1);
             assert_eq!(logs.counts("WARN", "dropped"), [1]);
+            push(&other, 1);
+            assert_eq!(logs.lines(r#"stream="other""#).len(), 1);
             tokio::time::advance(Duration::from_millis(2)).await;
             push(&slow, 1);
-            assert_eq!(logs.counts("WARN", "dropped"), [1, 6]);
+            assert_eq!(logs.counts("WARN", "dropped"), [1, 1, 6]);
             push(&slow, 2);
             end(&r, &c, &slow);
-            assert_eq!(logs.counts("WARN", "dropped"), [1, 6, 2]);
+            assert_eq!(logs.counts("WARN", "dropped"), [1, 1, 6, 2]);
             r.abandon();
-            assert_eq!(logs.counts("WARN", "dropped"), [1, 6, 2]);
-            assert_eq!(m.backpressure_drops_total.get(), 9);
+            assert_eq!(logs.counts("WARN", "dropped"), [1, 1, 6, 2]);
+            assert_eq!(m.backpressure_drops_total.get(), 10);
             assert_eq!(logs.lines(r#"stream="slow""#).len(), 3);
         }
     }

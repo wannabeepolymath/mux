@@ -248,7 +248,8 @@ pub enum OnAccept {
     /// or restarting.
     Refuse(&'static str),
     /// Answer the `start` with this many frames of a normal answer (`queued`,
-    /// then one chunk "chunk"), then with this `error` message, and close.
+    /// then one chunk "chunk"), then with this `error` message, and close. If its
+    /// text begins with "until:x", the error waits for gate x.
     ErrorAfter(usize, &'static str),
 }
 
@@ -298,9 +299,10 @@ impl FakeBackend {
 /// Backend that treats its n-th connection (from 0) as `script(n)` says. It
 /// answers a `start` with one binary chunk per word of its text (the chunk is
 /// the word itself), 20 ms apart, then `done` with the word count as
-/// `audio_duration`, then closes. The text "hang" gets no answer. Two words
-/// are not audio: "until:x" waits for the test to release gate x, and "done"
-/// sends the `done` there, so that what follows delays only the close.
+/// `audio_duration`, then closes. The text "hang" gets no answer. Three words
+/// are not audio: "until:x" waits for the test to release gate x, "done" sends
+/// the `done` there, so that what follows delays only the close, and "close"
+/// closes there, without a `done`.
 pub async fn spawn_scripted_backend(
     script: impl Fn(usize) -> OnAccept + Send + 'static,
 ) -> FakeBackend {
@@ -373,10 +375,18 @@ async fn serve_one_request(
             ws.send(Message::text(error.to_string())).await.ok()?;
             ws.close(None).await.ok()?;
         }
+        OnAccept::CloseIdleAfter(Duration::ZERO) => {
+            seen.lock().unwrap().closed_idle.push(Instant::now());
+            ws.close(None).await.ok()?;
+        }
         _ => {}
     }
+    ping.tick().await;
 
-    let mut closed = matches!(on_accept, OnAccept::Refuse(_));
+    let mut closed = matches!(
+        on_accept,
+        OnAccept::Refuse(_) | OnAccept::CloseIdleAfter(Duration::ZERO)
+    );
     let text = loop {
         let msg = tokio::select! {
             msg = ws.next() => msg?.ok()?,
@@ -417,6 +427,9 @@ async fn serve_one_request(
         for frame in answer.into_iter().take(frames) {
             ws.send(frame).await.ok()?;
         }
+        if let Some(gate) = text.split(' ').next()?.strip_prefix("until:") {
+            gate_opened(&seen, gate).await;
+        }
         let error = json!({"type": "error", "message": message});
         ws.send(Message::text(error.to_string())).await.ok()?;
         return ws.close(None).await.ok();
@@ -432,6 +445,8 @@ async fn serve_one_request(
                     return None;
                 }
             }
+        } else if word == "close" {
+            break;
         } else if word != "done" {
             tokio::time::sleep(Duration::from_millis(20)).await;
             ws.send(chunk_of(word)).await.ok()?;

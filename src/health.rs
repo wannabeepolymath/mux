@@ -221,33 +221,44 @@ mod tests {
         for status in ["success", "error", "cancelled", "retry"] {
             expected.push(format!("mux_requests_total{{status=\"{status}\"}} 0"));
         }
-        for le in ["0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf"] {
-            expected.push(format!("mux_ttfc_seconds_bucket{{le=\"{le}\"}} 0"));
-        }
-        for le in ["0.0001", "0.1", "0.5", "2.5"] {
-            expected.push(format!("mux_chunk_forward_seconds_bucket{{le=\"{le}\"}} 0"));
+        let ttfc = &["0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf"][..];
+        let forward = &[
+            "0.0001", "0.0005", "0.001", "0.002", "0.005", "0.01", "0.025", "0.1", "0.5", "2.5",
+            "+Inf",
+        ];
+        for (name, buckets) in [("ttfc", ttfc), ("chunk_forward", forward)] {
+            for le in buckets {
+                expected.push(format!("mux_{name}_seconds_bucket{{le=\"{le}\"}} 0"));
+            }
+            expected.push(format!("mux_{name}_seconds_sum 0"));
+            expected.push(format!("mux_{name}_seconds_count 0"));
         }
         for name in [
             "queue_depth",
             "active_streams",
+            "active_connections",
+            "backpressure_drops_total",
             "shutdown_force_cancelled_total",
         ] {
             expected.push(format!("mux_{name} 0"));
         }
         for addr in addrs {
-            for state in ["ready", "busy", "circuit_open", "connecting", "draining"] {
+            for (state, value) in [
+                ("ready", 0),
+                ("busy", 0),
+                ("circuit_open", 0),
+                ("connecting", 0),
+                ("draining", 0),
+                ("disconnected", 1),
+            ] {
                 let labels = format!("backend=\"{addr}\",state=\"{state}\"");
-                expected.push(format!("mux_backend_state{{{labels}}} 0"));
+                expected.push(format!("mux_backend_state{{{labels}}} {value}"));
             }
         }
-        for line in &expected {
-            assert!(text.lines().any(|l| l == line), "no {line:?} in\n{text}");
-        }
-        let count = |start| text.lines().filter(|l| l.starts_with(start)).count();
-        assert_eq!(
-            (count("mux_ttfc_seconds_bucket"), count("mux_requests")),
-            (7, 4)
-        );
+        expected.sort();
+        let mut series: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        series.sort();
+        assert_eq!(series, expected);
 
         let help = "# HELP mux_shutdown_force_cancelled_total ";
         let help = text.lines().find(|l| l.starts_with(help));

@@ -2364,11 +2364,11 @@ mod warm_slot_tests {
         assert_eq!(d.backends[0].state, BackendState::Disconnected);
 
         // The dead slot's own report crossed with the dispatch.
-        d.handle_connection_lost(BackendId(0), 1, closed(), false);
+        lose(&mut d, closed());
         assert_eq!(d.backends[0].state, BackendState::Connecting);
         assert_eq!(d.backends[0].epoch, 2, "not reconnected");
         assert_clean(&d, 0);
-        d.handle_connection_lost(BackendId(0), 1, closed(), false);
+        d.handle_connection_lost(BackendId(0), 1, closed(), true);
         assert_eq!(d.backends[0].epoch, 2, "reconnected twice");
     }
 
@@ -2383,7 +2383,7 @@ mod warm_slot_tests {
         d.handle_new_request(request_with_retries(3));
 
         let lost_at = Instant::now();
-        d.handle_connection_lost(BackendId(0), 1, failed(), false);
+        lose(&mut d, failed());
         assert_eq!(d.backends[0].state, BackendState::Connecting);
         assert_eq!(d.backends[0].reconnect_attempt, 1);
         assert_eq!(d.backends[0].circuit.consecutive_failures(), 0);
@@ -2418,7 +2418,7 @@ mod warm_slot_tests {
             let (dead, _) = oneshot::channel();
             d.handle_connection_established(BackendId(0), epoch, dead);
             d.backends[0].ready_since = Instant::now().checked_sub(MIN_READY_TIME);
-            d.handle_connection_lost(BackendId(0), epoch, closed(), false);
+            lose(d, closed());
         }
     }
 
@@ -2999,11 +2999,11 @@ mod warm_slot_tests {
     async fn stale_reports_change_nothing() {
         let mut d = dispatcher(1);
         let _first = announce(&mut d, 0);
-        d.handle_connection_lost(BackendId(0), 1, closed(), false);
+        lose(&mut d, closed());
         assert_eq!(d.backends[0].epoch, 2);
 
         // The first connection again, while its replacement is connecting.
-        d.handle_connection_lost(BackendId(0), 1, failed(), false);
+        d.handle_connection_lost(BackendId(0), 1, failed(), true);
         let (old_slot, mut old_rx) = oneshot::channel();
         d.handle_connection_established(BackendId(0), 1, old_slot);
         let dropped = oneshot::error::TryRecvError::Closed;
@@ -3012,14 +3012,14 @@ mod warm_slot_tests {
 
         // While the replacement is ready.
         let mut second = announce(&mut d, 0);
-        d.handle_connection_lost(BackendId(0), 1, failed(), false);
+        d.handle_connection_lost(BackendId(0), 1, failed(), true);
         assert_eq!(d.backends[0].state, BackendState::Ready);
 
         // While it is busy, for the old connection and for its own.
         d.handle_new_request(request_with_retries(3));
         assert!(second.try_recv().is_ok());
         for epoch in [1, 2] {
-            d.handle_connection_lost(BackendId(0), epoch, failed(), false);
+            d.handle_connection_lost(BackendId(0), epoch, failed(), true);
             assert_eq!(d.backends[0].state, BackendState::Busy);
         }
         assert_eq!((d.backends[0].epoch, d.in_flight.len()), (2, 1));
@@ -3034,8 +3034,7 @@ mod warm_slot_tests {
             let mut d = dispatcher(1);
             for attempt in 1..=FAILED_CONNECTS_TO_OPEN {
                 let _job_rx = announce_now(&mut d, 0);
-                let epoch = d.backends[0].epoch;
-                d.handle_connection_lost(BackendId(0), epoch, loss(), false);
+                lose(&mut d, loss());
                 assert_eq!(d.backends[0].reconnect_attempt, attempt, "{:?}", loss());
                 let (circuit, state) = match attempt {
                     FAILED_CONNECTS_TO_OPEN => (CircuitState::Open, BackendState::Disconnected),
@@ -3057,7 +3056,7 @@ mod warm_slot_tests {
             let mut d = dispatcher(1);
             d.backends[0].reconnect_attempt = 3;
             let _job_rx = announce(&mut d, 0);
-            d.handle_connection_lost(BackendId(0), 1, loss, false);
+            lose(&mut d, loss);
             assert_eq!(d.backends[0].reconnect_attempt, attempt);
             assert_eq!(d.backends[0].state, BackendState::Connecting);
         }
@@ -3571,10 +3570,16 @@ mod warm_slot_tests {
         assert_eq!(shown(d), (circuit.to_owned(), vec![state.to_owned()]));
     }
 
-    /// The connect that is running, or the idle connection, is lost.
+    /// The connect that is running, or the idle connection, is lost. That one is
+    /// drained then, also if a hand-off has already found it dead.
     fn lose(d: &mut Dispatcher, loss: ConnectionLoss) {
         let epoch = d.backends[0].epoch;
-        d.handle_connection_lost(BackendId(0), epoch, loss, false);
+        let established = d.backends[0].state != BackendState::Connecting;
+        d.handle_connection_lost(BackendId(0), epoch, loss, established);
+        if established {
+            assert_eq!(d.backends[0].state, BackendState::Draining);
+            d.handle_drain_ended(BackendId(0), epoch);
+        }
     }
 
     /// Run a request on a connection that is announced now.
@@ -3969,33 +3974,39 @@ mod warm_slot_tests {
 
     #[tokio::test]
     async fn recovery_nobody_waits_for_changes_nothing() {
-        type Setup = fn(&mut Dispatcher);
+        // Returns the other end of the connection, if there is one.
+        type Setup = fn(&mut Dispatcher) -> Option<oneshot::Receiver<SlotJob>>;
         let setups: [(&str, Setup); 6] = [
             // Cannot happen: an open circuit takes no request.
             ("open, not disconnected", |d| {
                 half_open(d);
                 lose(d, failed());
                 d.backends[0].state = BackendState::Busy;
+                None
             }),
-            ("closed, connecting", |_| {}),
+            ("closed, connecting", |_| None),
             ("closed, dead slot not reported yet", |d| {
                 d.handle_new_request(request_with_retries(3));
                 announce_dead(d);
+                None
             }),
-            ("half-open, probe running", half_open),
+            ("half-open, probe running", |d| {
+                half_open(d);
+                None
+            }),
             ("half-open, ready", |d| {
                 half_open(d);
-                std::mem::forget(announce_now(d, 0));
+                Some(announce_now(d, 0))
             }),
             ("half-open, busy", |d| {
                 half_open(d);
                 d.handle_new_request(request_with_retries(3));
-                std::mem::forget(announce_now(d, 0));
+                Some(announce_now(d, 0))
             }),
         ];
         for (label, setup) in setups {
             let mut d = dispatcher(1);
-            setup(&mut d);
+            let _job_rx = setup(&mut d);
             d.backends[0].reconnect_attempt = 2;
             let now = |d: &Dispatcher| {
                 let b = &d.backends[0];
@@ -4395,12 +4406,13 @@ mod metrics_tests {
         assert_eq!(active(&mux).await, (0, 0));
     }
 
-    /// The only backend is busy at first, and then fails the request once.
+    /// The only backend is busy at first, and then fails the request once, some
+    /// time after a first chunk.
     #[tokio::test]
     async fn ttfc_is_what_the_client_waited_and_the_score_what_the_attempt_took() {
-        const IN_QUEUE: Duration = Duration::from_secs(1);
+        const PAUSE: Duration = Duration::from_millis(300);
         let script = |n| match n {
-            1 => OnAccept::ErrorAfter(1, "CUDA out of memory"),
+            1 => OnAccept::ErrorAfter(2, "CUDA out of memory"),
             _ => OnAccept::Serve,
         };
         let mux = Mux::over(vec![spawn_scripted_backend(script).await]).await;
@@ -4410,24 +4422,36 @@ mod metrics_tests {
 
         let mut client = TestClient::connect(mux.addr).await;
         let sent = Instant::now();
-        client.start("s1", "b b").await;
+        client.start("s1", "until:fail b").await;
         client.expect_text("queued").await;
-        tokio::time::sleep(IN_QUEUE).await;
+        let queued = Instant::now();
+        tokio::time::sleep(PAUSE).await;
         mux.release("go");
         other.finish(1).await;
         let ttfc = &mux.metrics.ttfc_seconds;
         assert_eq!(ttfc.get_sample_count(), 1);
         let others = ttfc.get_sample_sum();
+        let others_score = mux.health().await.backends[0].ttfc_ewma_ms;
+        mux.started("until:fail b").await;
+        tokio::time::sleep(PAUSE).await;
+        mux.release("fail");
 
-        assert_eq!(client.finish(1).await["s1"].terminal["type"], "done");
-        let took = sent.elapsed();
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        let ended = Instant::now();
+        assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+        assert_eq!(s1.words, ["chunk", "b"]);
         let retries = mux.metrics.requests_total.with_label_values(&["retry"]);
         assert_eq!((ttfc.get_sample_count(), retries.get()), (2, 1));
+        // The connection for the second attempt, made after the first had failed.
+        let retried = mux.backends[0].seen.lock().unwrap().accepted[2];
         let seen = Duration::from_secs_f64(ttfc.get_sample_sum() - others);
-        assert!(seen >= IN_QUEUE && seen < took, "{seen:?} of {took:?}");
-        // Two samples of about 20 ms. The wait would add 0.3 of itself.
+        let bounds = retried - queued..ended - sent;
+        assert!(bounds.contains(&seen), "{seen:?}, not in {bounds:?}");
+        // The newest sample counts 0.3. The backend takes 20 ms for a chunk.
         let score = mux.health().await.backends[0].ttfc_ewma_ms;
-        assert!(score > 0.0 && score < 300.0, "{score}");
+        let attempt = (score - 0.7 * others_score) / 0.3;
+        let bounds = 19.9..(ended - retried).as_secs_f64() * 1000.0 + 0.1;
+        assert!(bounds.contains(&attempt), "{attempt} ms, not in {bounds:?}");
     }
 }
 
@@ -4476,19 +4500,27 @@ mod log_tests {
 
     #[tokio::test]
     async fn failed_attempt_is_one_warning_and_backends_are_named_by_address() {
+        const NEVER: Duration = Duration::from_secs(60);
         let failing = |n| match n {
             0 => OnAccept::ErrorAfter(1, "GPU\non fire"),
             _ => OnAccept::Serve,
         };
-        for (text, reason) in [("hang", r#""hung""#), ("one", r#""error: GPU\non fire""#)] {
+        let failed = |reason| vec![r#"stream="s1""#, "retries_left=0", reason];
+        for (text, hang_timeout, fields) in [
+            ("hang", Duration::from_millis(200), failed(r#"reason="hung""#)),
+            ("one", NEVER, failed(r#"reason="error: GPU\non fire""#)),
+            ("close", NEVER, failed(r#"reason="crashed""#)),
+            // It overflows the clock, so the task panics once the `start` is sent.
+            ("two", Duration::MAX, vec![r#"error="connect task panicked""#]),
+        ] {
             let (logs, _guard) = Logs::capture();
             let backend = match text {
-                "hang" => spawn_scripted_backend(|_| OnAccept::Serve).await,
-                _ => spawn_scripted_backend(failing).await,
+                "one" => spawn_scripted_backend(failing).await,
+                _ => spawn_scripted_backend(|_| OnAccept::Serve).await,
             };
             let mux = Mux::over_with(vec![backend], |c| {
                 c.max_retries = 0;
-                c.hang_timeout = Duration::from_millis(200);
+                c.hang_timeout = hang_timeout;
             });
             let mux = mux.await;
             let mut client = TestClient::connect(mux.addr).await;
@@ -4499,7 +4531,7 @@ mod log_tests {
 
             let warnings = logs.lines(" WARN ");
             assert_eq!(warnings.len(), 1, "{warnings:#?}");
-            for field in [r#"stream="s1""#, "retries_left=0", &format!("reason={reason}")] {
+            for field in fields {
                 assert!(warnings[0].contains(field), "{field}: {warnings:?}");
             }
             let addr = format!("addr={}", mux.backends[0].addr);

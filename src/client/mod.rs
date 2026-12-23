@@ -514,7 +514,12 @@ mod tests {
         /// take the Close frame. Returns how long it took.
         async fn given_up(&mut self) -> Duration {
             let since = tokio::time::Instant::now();
-            while self.dispatch_rx.try_recv().is_err() {
+            loop {
+                match self.dispatch_rx.try_recv() {
+                    Ok(DispatchEvent::ClientDisconnected(_)) => break,
+                    Err(TryRecvError::Empty) => {}
+                    _ => panic!("something else than the disconnect"),
+                }
                 assert!(since.elapsed() < 2 * IDLE_TIMEOUT, "never given up");
                 pass(1).await;
             }
@@ -593,7 +598,8 @@ mod tests {
         }
 
         fn assert_open(&mut self) {
-            assert!(self.dispatch_rx.try_recv().is_err(), "given up");
+            let event = self.dispatch_rx.try_recv();
+            assert!(matches!(event, Err(TryRecvError::Empty)), "given up");
             assert!(!self.handler.is_finished());
         }
     }
@@ -1111,7 +1117,9 @@ mod tests {
         settle().await;
         conn.assert_open_after_force_cancel();
         req.channel.push_terminal(&req.stream_id, "error".into());
-        while conn.dispatch_rx.try_recv().is_ok() {}
+        let query = conn.dispatch_rx.try_recv();
+        assert!(matches!(query, Ok(DispatchEvent::QueryHealth(_))));
+        drop(query);
         // The acknowledgment and the error.
         assert_eq!(conn.rest(&mut client).await, (2, Some(CloseCode::Away)));
         settle().await;
