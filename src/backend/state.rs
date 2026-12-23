@@ -6,24 +6,26 @@
 /// FIN before our own drop sends ours).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendState {
-    /// Connect handshake (TCP+WS) or the settle window after it in progress.
+    /// Backoff, connect (lookup+TCP+WS) or the settle window after it in progress.
     Connecting,
     /// Warm connection in the slot, idle, eligible for dispatch.
     Ready,
     /// Forwarding task is using the connection.
     Busy,
-    /// Forwarding task is draining the close handshake (passive-close window),
-    /// or discarding the output of an attempt that was given up.
+    /// The connection is being drained (passive-close window), after a request or
+    /// because it was lost while idle or at the hand-off of one; or the output of
+    /// an attempt that was given up is being discarded.
     ///
-    /// The first is set by the attempt's `StreamCompleted`, if that says that a
-    /// drain follows. Cleared (→ `Disconnected`) when the matching `DrainEnded`
-    /// arrives. The drain itself runs inside the task that owns the connection —
-    /// see `forward::drain_close`. An attempt without one (hung, stopped, or its
-    /// connection lost before the end of `start`) goes to `Disconnected` directly.
+    /// The first is set by the `StreamCompleted` or `ConnectionLost`, if that says
+    /// that a drain follows. Cleared (→ `Disconnected`) when the matching
+    /// `DrainEnded` arrives. The drain itself runs inside the task that owns the
+    /// connection — see `forward::drain_close`. An attempt without one (hung,
+    /// stopped, or its connection lost during the write of `start`) goes to
+    /// `Disconnected` directly.
     Draining,
     /// No connection, no in-flight connect. Transient — should immediately
     /// be followed by spawning a connect task (unless circuit is open). After a
-    /// hand-off to a dead connection, that waits for its `ConnectionLost`.
+    /// hand-off to a dead connection, that waits for the report of its loss.
     Disconnected,
 }
 
