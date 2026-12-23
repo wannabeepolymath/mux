@@ -937,12 +937,20 @@ mod tests {
             let lines = logs.lines("invalid stream_id");
             assert_eq!(lines.len(), before + 1, "{lines:?}");
             let line = &lines[before];
-            assert!(line.contains(" DEBUG ") && line.len() < 1000, "{line:.2000}");
+            assert!(
+                line.contains(" DEBUG ") && line.len() < 1000,
+                "{line:.2000}"
+            );
             assert!(line.contains(&format!("stream=\"{shown}")), "{line}");
             assert!(line.contains(&format!("got {}", id.len())), "{line}");
         }
         // It never was a request. The longest id that can be used is one.
-        let count = |status| mux.metrics.requests_total.with_label_values(&[status]).get();
+        let count = |status| {
+            mux.metrics
+                .requests_total
+                .with_label_values(&[status])
+                .get()
+        };
         assert_eq!((count("error"), count("success")), (0, 0));
         let longest = "x".repeat(255);
         c.start(&longest, "a").await;
@@ -1030,7 +1038,8 @@ mod tests {
         c.send(r#"{"type":"start","stream_id":"s1","text":"c","priority":1,"priority":2}"#)
             .await;
         assert_done(&c.finish(1).await["s1"], "c", 1);
-        c.send(r#"{"type":"close","stream_id":"a","stream_id":"b"}"#).await;
+        c.send(r#"{"type":"close","stream_id":"a","stream_id":"b"}"#)
+            .await;
         assert_eq!(c.close_code().await, Some(1000));
     }
 
@@ -1264,7 +1273,10 @@ mod tests {
             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
         let second = Duration::from_secs(1);
-        for (delay, answered) in [(HANDSHAKE_TIMEOUT - second, true), (HANDSHAKE_TIMEOUT, false)] {
+        for (delay, answered) in [
+            (HANDSHAKE_TIMEOUT - second, true),
+            (HANDSHAKE_TIMEOUT, false),
+        ] {
             let (tcp, _) = first_run_after(delay, request.as_bytes()).await;
             let mut answer = [0; 12];
             let read = tcp.try_read(&mut answer).unwrap_or(0);
@@ -1396,7 +1408,8 @@ mod tests {
             let never = std::future::pending();
             let shutdown = run_shutdown(phase_tx, finish_tx, dispatch_tx, Duration::ZERO, never);
             let (end, ()) = tokio::join!(shutdown, async {
-                let Some(DispatchEvent::BeginShutdown { done_tx }) = dispatch_rx.recv().await else {
+                let Some(DispatchEvent::BeginShutdown { done_tx }) = dispatch_rx.recv().await
+                else {
                     panic!("expected the shutdown");
                 };
                 done_tx.send(()).unwrap();
@@ -1415,7 +1428,9 @@ mod tests {
         // Whether the loop sees the client or the shutdown first is up to chance.
         for _ in 0..32 {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let _client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
             let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
             let metrics = Arc::new(Metrics::new().unwrap());
             let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);

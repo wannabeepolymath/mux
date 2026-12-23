@@ -178,7 +178,9 @@ impl BinaryRouter {
     pub fn abandon(&self) {
         let unlogged = self.lock().abandon();
         self.notify.notify_one();
-        unlogged.iter().for_each(|(id, dropped)| log_drops(id, *dropped));
+        unlogged
+            .iter()
+            .for_each(|(id, dropped)| log_drops(id, *dropped));
     }
 
     /// Wait until the client may cause more frames. Its messages are handled
@@ -217,7 +219,9 @@ impl ClientChannel {
             drop(s);
             self.router.notify.notify_one();
             tracing::debug!("client does not read its replies: closing the connection");
-            unlogged.iter().for_each(|(id, dropped)| log_drops(id, *dropped));
+            unlogged
+                .iter()
+                .for_each(|(id, dropped)| log_drops(id, *dropped));
             return None;
         }
         Some(s)
@@ -701,7 +705,10 @@ mod tests {
             (|_, c, sid| c.discard(sid), 2),
             (|r, _, _| r.abandon(), 2),
             // One more line says that the client is given up.
-            (|_, c, _| (0..MAX_WAITING).for_each(|n| c.push_text(n.to_string())), 3),
+            (
+                |_, c, _| (0..MAX_WAITING).for_each(|n| c.push_text(n.to_string())),
+                3,
+            ),
         ];
         let (_logs, _guard) = Logs::capture();
         for (end, expected) in ends {
@@ -713,7 +720,10 @@ mod tests {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::DEBUG)
                 .with_writer(move || {
-                    written.lock().unwrap().push(router.state.try_lock().is_ok());
+                    written
+                        .lock()
+                        .unwrap()
+                        .push(router.state.try_lock().is_ok());
                     std::io::sink()
                 })
                 .finish();

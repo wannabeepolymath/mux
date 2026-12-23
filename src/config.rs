@@ -80,7 +80,10 @@ fn is_name_or_ipv4(host: &str) -> bool {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "tts-multiplexer", about = "Chaos-resilient TTS streaming multiplexer")]
+#[command(
+    name = "tts-multiplexer",
+    about = "Chaos-resilient TTS streaming multiplexer"
+)]
 pub struct CliArgs {
     /// IP address that both ports listen on. 127.0.0.1 keeps them on this machine
     #[arg(long, default_value = "0.0.0.0")]

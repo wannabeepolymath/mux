@@ -95,9 +95,7 @@ mod tests {
     #[test]
     fn parse_error() {
         let msg = BackendMessage::from_text(r#"{"type":"error","message":"Worker busy"}"#);
-        assert!(
-            matches!(msg, BackendMessage::Error { message } if message == "Worker busy")
-        );
+        assert!(matches!(msg, BackendMessage::Error { message } if message == "Worker busy"));
     }
 
     #[test]
@@ -134,7 +132,12 @@ mod tests {
             let done = parse(
                 r#"{"type": "done", "audio_duration": 1.6, "total_time": 0.9, "rtf": 1.78, "total_bytes": 76800}"#,
             );
-            assert!(matches!(done, BackendMessage::Done { audio_duration: Some(1.6) }));
+            assert!(matches!(
+                done,
+                BackendMessage::Done {
+                    audio_duration: Some(1.6)
+                }
+            ));
             let busy = "Worker busy \u{2014} one request at a time";
             let error = parse(
                 r#"{"type": "error", "message": "Worker busy \u2014 one request at a time"}"#,

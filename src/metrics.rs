@@ -209,8 +209,8 @@ impl Metrics {
 mod tests {
     use super::*;
     use crate::backend::state::BackendState;
-    use crate::types::BackendId;
     use crate::test_support::WAIT;
+    use crate::types::BackendId;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{TryRecvError, channel};
@@ -256,7 +256,10 @@ mod tests {
             };
             let (since, mut during, mut seen) = (Instant::now(), 0, BTreeSet::new());
             while during < ENOUGH {
-                assert!(since.elapsed() < WAIT, "changed during {during} scrapes only");
+                assert!(
+                    since.elapsed() < WAIT,
+                    "changed during {during} scrapes only"
+                );
                 let before = changes.load(Ordering::Relaxed);
                 let on = shown();
                 during += usize::from(changes.load(Ordering::Relaxed) != before);

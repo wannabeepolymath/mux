@@ -1215,7 +1215,11 @@ mod drain_tests {
                 free_returns: 0,
             };
             dispatcher.live.insert(req.key(), req.request_id);
-            dispatcher.queue.push_back(req).ok().expect("queue not full");
+            dispatcher
+                .queue
+                .push_back(req)
+                .ok()
+                .expect("queue not full");
         }
 
         let (done_tx, mut done_rx) = oneshot::channel();
@@ -1227,13 +1231,11 @@ mod drain_tests {
 
         // Each request got exactly one error terminal frame on its stream.
         let mut terminals: Vec<String> = Vec::new();
-        while let Some(work) = tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            router.next_work(),
-        )
-        .await
-        .ok()
-        .flatten()
+        while let Some(work) =
+            tokio::time::timeout(std::time::Duration::from_millis(10), router.next_work())
+                .await
+                .ok()
+                .flatten()
         {
             if let WriteWork::Terminal(t) = work {
                 terminals.push(t);
@@ -1283,13 +1285,11 @@ mod drain_tests {
 
         // Each stream got one error terminal frame mentioning the deadline.
         let mut terminals = Vec::new();
-        while let Some(work) = tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            router.next_work(),
-        )
-        .await
-        .ok()
-        .flatten()
+        while let Some(work) =
+            tokio::time::timeout(std::time::Duration::from_millis(10), router.next_work())
+                .await
+                .ok()
+                .flatten()
         {
             if let WriteWork::Terminal(t) = work {
                 terminals.push(t);
@@ -1340,13 +1340,11 @@ mod drain_tests {
 
         // Client got exactly one error terminal frame.
         let mut terminals = Vec::new();
-        while let Some(work) = tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            router.next_work(),
-        )
-        .await
-        .ok()
-        .flatten()
+        while let Some(work) =
+            tokio::time::timeout(std::time::Duration::from_millis(10), router.next_work())
+                .await
+                .ok()
+                .flatten()
         {
             if let WriteWork::Terminal(t) = work {
                 terminals.push(t);
@@ -2114,7 +2112,10 @@ mod identity_tests {
         assert_eq!(f.dispatcher.queue.len(), 1);
         let retry = f.dispatcher.queue.peek_at(0).unwrap();
         assert_eq!((retry.conn_id, retry.request_id), (ConnId(1), RequestId(1)));
-        assert!(!f.dispatcher.drained(&mut done_rx), "a retry is still queued");
+        assert!(
+            !f.dispatcher.drained(&mut done_rx),
+            "a retry is still queued"
+        );
 
         f.dispatcher.handle_client_disconnected(ConnId(1));
         assert_eq!(f.dispatcher.queue.len(), 0);
@@ -2128,8 +2129,8 @@ mod warm_slot_tests {
     use super::*;
     use crate::backend::circuit::CircuitBreaker;
     use crate::test_support::{
-        FakeBackend, Logs, Mux, OnAccept, Seen, TestClient, WAIT, busy_until, hold_clock,
-        settle, spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
+        FakeBackend, Logs, Mux, OnAccept, Seen, TestClient, WAIT, busy_until, hold_clock, settle,
+        spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
     };
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -2928,7 +2929,10 @@ mod warm_slot_tests {
     /// dispatcher in the other.
     #[tokio::test]
     async fn returned_request_keeps_the_place_it_was_admitted_to() {
-        for outcome in [ForwardOutcome::SlotLost(closed()), ForwardOutcome::BackendCrashed] {
+        for outcome in [
+            ForwardOutcome::SlotLost(closed()),
+            ForwardOutcome::BackendCrashed,
+        ] {
             let mut d = dispatcher(1);
             let mut job_rx = announce(&mut d, 0);
             let [second, first, third] = [3; 3].map(request_with_retries);
@@ -4168,7 +4172,10 @@ mod warm_slot_tests {
         let mux = Mux::over(vec![backend]).await;
         let connects = |n| move |seen: &Seen| seen.accepted.len() >= n;
         mux.backends[0].wait_for(connects(3)).await;
-        assert!(!logs.lines("before start: {").is_empty(), "refusal not logged");
+        assert!(
+            !logs.lines("before start: {").is_empty(),
+            "refusal not logged"
+        );
         assert!(logs.lines("").iter().all(|line| line.len() < 1000));
     }
 }
@@ -4476,7 +4483,12 @@ mod log_tests {
 
         for (conn_id, id, text, reason) in [
             (same, "s1", "hello", "already active"),
-            (same, "s\n2", "hello", "stream limit exceeded (1 per connection)"),
+            (
+                same,
+                "s\n2",
+                "hello",
+                "stream limit exceeded (1 per connection)",
+            ),
             (other, "s\n3", "", "Missing 'text' field"),
             (other, "s\n4", "hello", "queue full (1/1)"),
             (other, "s\n5", "hello", "server shutting down"),
@@ -4507,11 +4519,19 @@ mod log_tests {
         };
         let failed = |reason| vec![r#"stream="s1""#, "retries_left=0", reason];
         for (text, hang_timeout, fields) in [
-            ("hang", Duration::from_millis(200), failed(r#"reason="hung""#)),
+            (
+                "hang",
+                Duration::from_millis(200),
+                failed(r#"reason="hung""#),
+            ),
             ("one", NEVER, failed(r#"reason="error: GPU\non fire""#)),
             ("close", NEVER, failed(r#"reason="crashed""#)),
             // It overflows the clock, so the task panics once the `start` is sent.
-            ("two", Duration::MAX, vec![r#"error="connect task panicked""#]),
+            (
+                "two",
+                Duration::MAX,
+                vec![r#"error="connect task panicked""#],
+            ),
         ] {
             let (logs, _guard) = Logs::capture();
             let backend = match text {

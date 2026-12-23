@@ -851,7 +851,11 @@ mod tests {
             let ConnectionLoss::Failed(error) = &loss else {
                 panic!("not a failed connect: {loss:?}");
             };
-            let reasons = ["failed to lookup address", "connect timeout", "earlier lookup"];
+            let reasons = [
+                "failed to lookup address",
+                "connect timeout",
+                "earlier lookup",
+            ];
             assert!(reasons.iter().any(|r| error.contains(r)), "{error}");
             d.handle_connection_lost(BackendId(0), epoch, loss, false);
             let b = &d.backends[0];

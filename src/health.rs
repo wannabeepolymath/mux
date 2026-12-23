@@ -109,7 +109,11 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
     let metric_families = state.metrics.registry.gather();
     let mut buffer = Vec::new();
     if let Err(e) = encoder.encode(&metric_families, &mut buffer) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!("encode error: {e}")).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("encode error: {e}"),
+        )
+            .into_response();
     }
 
     (

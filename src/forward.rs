@@ -171,7 +171,10 @@ async fn do_forward(
         }
         Err(_) => {
             let error = format!("send start: not taken in {hang_timeout:?}");
-            return (ForwardOutcome::SlotLost(ConnectionLoss::Failed(error)), false);
+            return (
+                ForwardOutcome::SlotLost(ConnectionLoss::Failed(error)),
+                false,
+            );
         }
     }
 
@@ -311,10 +314,7 @@ pub async fn active_close(ws: &mut BackendWs, drain_timeout: Duration) {
 /// Drain reads to EOF (or timeout) so the peer's FIN arrives before our drop
 /// sends ours — making us the passive TCP closer.
 pub async fn drain_close(ws: &mut BackendWs, deadline: Duration) {
-    let _ = tokio::time::timeout(deadline, async {
-        while ws.next().await.is_some() {}
-    })
-    .await;
+    let _ = tokio::time::timeout(deadline, async { while ws.next().await.is_some() {} }).await;
 }
 
 #[cfg(test)]
