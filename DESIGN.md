@@ -1,378 +1,584 @@
-# TTS Multiplexer — Design
+# TTS Multiplexer: Design
 
-This document explains the multiplexer's concurrency model, the state machines it
-maintains, and the tradeoffs behind those choices. The implementation lives in
-`src/`; cross-references below are to specific files and line ranges.
+This document describes how the multiplexer works and why it is built that way: its tasks, its state
+machines, what it does when a backend or a client misbehaves, and what it costs. The requirements
+are in `assignment/README.md`. How to build and run the service is in `README.md`. Constants and
+functions are named here as they are in `src/`.
 
 ## 1. Goals and non-goals
 
-The multiplexer sits between WebSocket clients and a pool of single-slot GPU TTS
-workers. It must:
+The multiplexer sits between WebSocket clients and a pool of TTS workers that each serve one request
+at a time. It must:
 
-- Carry **multiple concurrent streams per client connection** (binary frames
-  tagged with stream IDs).
-- Survive backends that crash mid-stream, hang, send garbage, refuse
-  connections, or run slowly.
-- Reconnect to backends eagerly so a warm WebSocket is ready when the next
-  dispatch happens.
-- Route adaptively: prefer faster, healthier backends.
-- Stay bounded in memory under hostile load — never OOM.
+- carry several concurrent streams on one client connection, with binary frames that are tagged with
+  the stream id;
+- survive backends that crash in the middle of a stream, hang, send garbage, refuse connections or
+  run slowly;
+- keep a warm connection to every backend, so that a request does not wait for a connect;
+- prefer the backends that are fast and reliable;
+- keep its memory bounded, whatever clients and backends do.
 
-Out of scope (per the assignment): TLS, auth, horizontal scaling, persistence,
-modifying the backend protocol.
+Not goals, as the assignment says: TLS, authentication, horizontal scaling, persistence, changes to
+the backend protocol.
 
 ## 2. Architecture at a glance
 
 ```
-                 ┌─────────────────────────────────────────────────┐
-                 │                  client TCP                     │
-                 │            (one task per accepted conn)         │
-                 └───┬───────────────────────────────┬─────────────┘
-                     │ reader: parse client JSON     │ writer: drain ClientEvent
-                     │                               │ (bounded mpsc, cap 4096)
-                     │                               ▲
-                     ▼                               │ Text / Binary
-                ┌──────────────────────────────────────┐
-                │           Dispatcher actor           │
-                │  (single task, owns all mutable      │
-                │   backend + queue state)             │
-                └───┬───────────────────────────────┬──┘
-                    │ spawn forward task             │ spawn connect task
-                    ▼                                ▼
-            ┌──────────────────┐            ┌──────────────────┐
-            │ per-stream       │            │ per-backend      │
-            │ forward task     │            │ connect task     │
-            │ (owns one warm   │            │ (TCP + WS open,  │
-            │  ws while busy)  │            │  reports back)   │
-            └────────┬─────────┘            └────────┬─────────┘
-                     │ ConnectionEstablished | StreamCompleted | ConnectionFailed | …
-                     └────────────► back to Dispatcher via mpsc
+   client TCP connections                       GET /health, /metrics
+            │                                             │
+            ▼                                             ▼
+ ┌─────────────────────────┐                     ┌─────────────────┐
+ │ client task             │                     │ HTTP server     │
+ │ (one per connection)    │                     └────────┬────────┘
+ │                         │ NewRequest, CancelStream,    │ QueryHealth
+ │  reader ────────────────┼─ ClientDisconnected ─┐       │
+ │                         │                      ▼       ▼
+ │                         │   queued, done,  ┌───────────────────────┐
+ │  writer ◄── router ◄────┼── error ─────────┤ dispatcher            │
+ │               ▲         │                  │ (one task: queue,     │
+ └───────────────┼─────────┘                  │  backends, circuits)  │
+                 │                            └───┬───────────────▲───┘
+                 │ audio                 SlotJob  │               │ ConnectionEstablished,
+                 │                                ▼               │ ConnectionLost,
+                 │                       ┌────────────────────────┴───┐ StreamCompleted,
+                 └───────────────────────┤ connection task            │ DrainEnded
+                                         │ (one per connection)       │
+                                         └─────────────┬──────────────┘
+                                                       ▼
+                                                backend worker
 ```
 
-The whole thing is **one tokio runtime with a single-actor dispatcher**. Hot
-state — the queue, all `BackendConn` records, the in-flight cancellation
-handles — is owned by `Dispatcher` and never shared. Every other task talks to
-it via the `DispatchEvent` mpsc channel.
+The **dispatcher** is an actor: a single task that owns the queue, the record of every backend
+(`BackendConn`) and the handles of the attempts in flight. Everybody else talks to it through one
+bounded channel of `DispatchEvent`s (256 entries). Audio does not pass through it: the task that
+owns the backend connection puts each chunk directly into the router of the client connection.
 
-### Why an actor, not `Arc<Mutex<…>>`
+### Why an actor and not `Arc<Mutex<…>>`
 
-Two reasons. First, the dispatcher's job is inherently sequential: pick a
-backend, transition its state from `Ready` to `Busy`, take the warm
-`WebSocketStream` out of the slot, spawn the forward task. A mutex would
-serialise the same decisions through a lock anyway, with the added risk of
-holding it across `.await` points. Second, the events the dispatcher consumes
-(`NewRequest`, `StreamCompleted`, `ConnectionEstablished`, `CancelStream`,
-`QueryHealth`) all want to mutate the same state atomically. Treating them as
-messages on one queue made the invariants — especially the
-`conn.is_some() ⇔ state == Ready` one (see §3.1) — trivial to enforce, because
-nobody else can ever observe an intermediate state.
-
-The cost is that the dispatcher is a single point of contention. In practice
-it does very little per event (state transitions, channel sends, spawning
-tasks); profiling shows it doesn't show up as a hotspot.
+The decisions are sequential by nature: choose a backend, mark it busy, hand the request over. A
+lock would serialise the same work and add the risk of holding it across an `.await`. With one
+owner, nobody can see a half-made change, and events of one client are judged in the order in which
+it sent them. The cost is that all decisions share one task; each is a small amount of work without
+I/O.
 
 ## 3. State machines
 
-### 3.1 Backend connection state (`src/backend/state.rs`)
+### 3.1 Backend connection (`src/backend/state.rs`)
 
 ```
-                ┌─ initial
-                ▼
-        ┌─ Disconnected ◄─────────────────────────┐
-        │     │ (spawn_connect)                   │
-        │     ▼                                   │
-        │  Connecting ───► (connect failed) ──────┤
-        │     │                                   │
-        │     │ ConnectionEstablished             │
-        │     ▼                                   │
-        │   Ready ◄──── (forward task returns)    │
-        │     │                                   │
-        │     │ take_for_dispatch                 │
-        │     ▼                                   │
-        └─► Busy ────────────────────────────────►┘
-                  (terminal outcome → Disconnected,
-                   then spawn_reconnect_if_circuit_allows)
+          spawn_connect            ConnectionEstablished
+ Disconnected ─────────► Connecting ─────────► Ready
+     ▲  ▲  ▲                 │                 │   │
+     │  │  └─────────────────┘                 │   │ request handed over
+     │  │     connect failed                   │   ▼
+     │  │                                      │  Busy
+     │  └──────────────────────────────────────┼───┤ hung, stopped, or `start`
+     │                                         │   │ could not be written
+     │ DrainEnded              lost while idle │   │ any other end, lost at the
+     │                                         ▼   ▼ hand-off, or client gone
+     └──────────────────────────────────────── Draining
 ```
 
-Invariant: **`conn.is_some()` iff `state == Ready`.** The warm
-`WebSocketStream` is held in the `BackendConn::conn: Option<BackendWs>` slot
-only while the backend is `Ready`. The transition from `Ready → Busy` and the
-`.take()` of the slot happen atomically inside
-`BackendConn::take_for_dispatch()` so this invariant is never transiently
-violated. There's a `debug_assert!` (`backend/connection.rs:72-79`) that
-catches violations in debug builds.
+| State | Meaning |
+|---|---|
+| `Connecting` | Backoff, name lookup, TCP connect, WebSocket handshake, or the settle window after it. |
+| `Ready` | A warm connection waits for a request. |
+| `Busy` | An attempt runs whose client still waits for it. |
+| `Draining` | The old connection is being read to its end. Or the client of the attempt is gone and the rest of the output is being discarded. |
+| `Disconnected` | No connection. Passed through at once on the way to `Connecting`, unless the circuit is open. |
 
-`Draining` is documented in `state.rs` and listed in the enum but is currently
-`#[allow(dead_code)]` — the drain of the close handshake (`forward::drain_close`)
-happens inside the spawned forward task, by which point ownership of the
-connection has already moved out of the dispatcher, so there's no `BackendConn`
-slot to flip into `Draining`. Surfacing it would require a separate
-`DrainStarted`/`DrainEnded` event from the forward task. The variant is left in
-place so the state vocabulary in the codebase still matches the assignment
-spec; this is the one place where the implementation diverges from the spec's
-literal state set, and the divergence is intentional and contained.
+A connection that is lost while idle, or found lost when a request is handed to it, also goes
+through `Draining`. A backend that has not finished with its old connection refuses a new one as
+busy, and a refused connect costs a backoff. If the task had already given the connection up at the
+hand-off, the backend is `Disconnected` until the `ConnectionLost` arrives, and `Draining` after
+that.
 
-### 3.2 Circuit breaker (`src/backend/circuit.rs`)
+**The result comes first, the drain second.** When an attempt ends, its task sends `StreamCompleted`
+immediately. The result carries a flag, `draining`, that says whether the connection is still to be
+read to its end. The client gets its `done` or `error`, and a retry goes back into the queue,
+without waiting for that. The backend stays `Draining` until the task sends `DrainEnded`, and only
+that lets it reconnect. `ConnectionLost` works the same way for a connection without a request.
+
+**Invariant:** `conn.is_some()` if and only if the state is `Ready`. `conn` is the warm slot: the
+sending end of a oneshot channel to the task that owns the socket. `BackendConn::take_for_dispatch`
+changes the state and takes the slot in one step, and `assert_invariants` checks the rule in debug
+builds.
+
+**Epochs.** Each connect gets a new number, `BackendConn::epoch`, and its reports carry it, except
+`StreamCompleted`: a connection is not replaced before that. The dispatcher ignores a report about a
+connection that it has already replaced.
+
+### 3.2 The life of one backend connection (`src/dispatch/connect.rs`)
+
+`connect_task` owns a connection from the first connect attempt until the socket is closed. There is
+always somebody who reads the socket.
+
+1. **Backoff.** `backoff_for_attempt` waits 0, 100, 250, 500, 1000, 2000 and then 5000 ms, each with
+   ±25% jitter, depending on the number of failed connects in a row. After a request that the
+   backend began, that number is 0.
+2. **Connect.** A backend given by name is looked up at every connect. The addresses are tried in
+   the order of the resolver until one completes the handshake. Lookup, TCP connect and handshake
+   share one limit, `--connect-timeout-secs`.
+3. **Settle window.** The new connection is watched for 10 ms (`SETTLE_WINDOW`) before it is
+   announced. A worker that is busy or restarting completes the handshake, then sends an `error` and
+   closes. The window catches that before a request is spent on it. A connection lost here counts as
+   a failed connect.
+4. **Idle.** `run_slot` sends `ConnectionEstablished` with the slot and then reads the connection
+   until a request arrives (`watch_idle`). Reading is what answers the Pings of the backend and what
+   notices a close. Anything other than a Ping, a Pong or an ordinary close is a failure, as are
+   more than 20 control frames in one second (`MAX_IDLE_FRAMES`).
+5. **Hand-off.** Before the task writes `start`, it looks at the frames that have already arrived
+   (`visible_loss`). If they show that the connection is lost, the request goes back untouched. If
+   the task has already given the connection up, the dispatcher's send fails and the request stays
+   with the dispatcher.
+6. **Attempt.** `forward::run_forwarding` runs the one request (section 4).
+7. **Report and drain.** `StreamCompleted` or `ConnectionLost`, then the drain, then `DrainEnded`.
+
+An idle connection that the backend closes after it was ready for at least 1 s (`MIN_READY_TIME`) is
+ordinary recycling: the backend is reconnected at once. A close before that counts as a failed
+connect, or a backend that turns every connection away would be reconnected in a tight loop.
+
+If the task panics, the dispatcher gets `ConnectTaskPanicked`. The request that was on the
+connection is lost with it and ends with an `error`, and the panic counts as a failed connect.
+
+### 3.3 Circuit breaker (`src/backend/circuit.rs`)
 
 ```
-        Closed ──(N consecutive failures)──► Open
-          ▲                                    │
-          │                                    │ cooldown elapsed → can_attempt() trips
-          │ record_success                     ▼
-          └──────────────── HalfOpen ─────────►
-                              │
-                              └── failure → Open
+          3 failed requests in a row, or
+          7 failed connects in a row
+   Closed ───────────────────────────────► Open
+     ▲                                     │  ▲
+     │                            cooldown │  │ the probing connect fails, or
+     │ a request succeeds             over ▼  │ a request fails, or 7 failed
+     └────────────────────────────────── HalfOpen    connects in a row
 ```
 
-`can_attempt()` is the single read used by `BackendConn::is_available()` and
-by `Dispatcher::spawn_reconnect_if_circuit_allows`. It has a side effect —
-when called in `Open` after the cooldown has elapsed, it transitions to
-`HalfOpen` — which makes it cheap to "ask whether we're allowed in" without
-needing a separate clock check anywhere else.
+There are two separate counts, because they mean different things.
 
-The half-open path doesn't probe with a separate `GET /health` request to the
-backend; it simply lets the next reconnect attempt go through, and the
-WebSocket handshake itself serves as the probe. If the handshake fails or the
-backend serves an immediate error, `record_failure()` re-opens the circuit and
-the next cooldown timer is scheduled. This is a conscious shortcut — adding a
-distinct probe protocol would mean defining one for a backend whose only
-contract is `/v1/ws/speech`. The cost is that a backend whose WS handshake
-succeeds but whose first real request fails will burn one circuit-recovery
-attempt; the metrics make that visible.
+**Failed requests** open the circuit at `--circuit-threshold` in a row (default 3). A failed request
+is one that the backend began and did not complete: it closed the connection without `done`, hung,
+sent something malformed, or sent an `error` after `queued`. A request that came back unbegun too
+often counts as well (section 5). Attempts whose client is gone count like any others, unless the
+multiplexer itself stopped them. One success resets the count.
 
-When the circuit opens, the dispatcher additionally **schedules a
-`BackendRecovered` timer** (`dispatch/mod.rs:748-757`) so a backend that's
-been sitting in `Open` with no other traffic still gets a reconnect attempt
-after the cooldown elapses. Without this, an idle backend whose circuit just
-opened would stay `Disconnected` indefinitely.
+**Failed connects** open the circuit at 7 in a row (`FAILED_CONNECTS_TO_OPEN`): the first connect
+after the longest backoff. A failed connect is a connect that is refused or times out, a connection
+lost in the settle window or within 1 s of being ready, any misbehaviour on an idle connection, an
+`error` as the first answer to `start`, and a `start` that the backend does not take within the hang
+timeout. They have a threshold of their own because a backend that restarts refuses several quick
+connects. The backoff steps, 6 to 11 s in sum with the jitter, ride that out. The count starts again
+when a connection has taken a `start` that the backend began, or was ready for 1 s.
 
-### 3.3 Per-stream lifecycle on a client connection
+While the circuit is open, the backend gets no connect and no request. A timer that starts when the
+circuit opens ends the cooldown (`--circuit-cooldown-secs`, default 30 s), so an idle backend
+recovers without any traffic.
+
+After the cooldown the circuit is half-open and **one trial** follows. The backend is connected at
+once. If that connect fails, the circuit opens again. If it succeeds, the backend gets the next
+suitable request ahead of all others, and that request decides: success closes the circuit, failure
+opens it. The backend has only one connection, so only one request is at risk. A request without
+retries left is not chosen for this purpose.
+
+The connect is the health check that the assignment asks for. The backend protocol has no other one:
+its only endpoint is `/v1/ws/speech`.
+
+### 3.4 A stream, as its client sees it
 
 ```
-        client sends `start` ─► active_count++ (cap 4)
-        Dispatcher: queued → dispatched → forward task spawned
-                                              │
-                       cancel ◄───────────────┤
-                                              ▼
-                      done|error|cancelled → active_count--
+ start ──► rejected: error
+   │
+   └─► queued ──► audio … ──► done
+          │          │  └───► error      (retries used up, shutdown)
+          │          └──────► (nothing)  (cancel, or the client left)
+          └─────────────────► error      (queue timeout, shutdown)
 ```
 
-The per-connection `active_count: Arc<AtomicUsize>` is the gate for the
-"4 concurrent streams per connection" rule. The counter is decremented in the
-dispatcher's `handle_stream_completed` for every terminal outcome, including
-cancel and client-gone, so a misbehaving stream can't leak a slot.
+The dispatcher keeps every live stream in one map, `live`, from connection and stream id to an
+internal request id. The map enforces the stream limit and rejects a second `start` for a live id. A
+cancel ends the stream at once, so the client can use the id again immediately, even while the
+backend still works on the old attempt. Frames of that attempt are recognised by the request id and
+dropped.
 
 ## 4. Request lifecycle
 
-1. **Client `start`** lands in `client::handle_client`. Active-count check
-   passes, a `PendingRequest` is built (including `retries_remaining`,
-   `created_at`, and an empty `tried_backends: Vec<BackendId>`) and forwarded
-   to the dispatcher via `DispatchEvent::NewRequest`.
-2. **Dispatcher enqueues** (`BoundedQueue::push_back`). If the queue is full
-   (default 64), the request is rejected with an error to the client and
-   `active_count` is decremented. The `queued` ack is sent regardless of the
-   eventual dispatch outcome — clients can rely on receiving it.
-3. **`try_dispatch`** walks the queue from head to tail. For each request it
-   asks `find_best_backend(exclude = req.tried_backends)` — the exclusion list
-   prevents bouncing the same request onto a backend that just failed it.
-   Walking the queue (not just the head) ensures a request whose exclusion
-   list rules out every idle backend doesn't block requests behind it.
-4. **`dispatch_to`** atomically takes the warm slot via `take_for_dispatch`
-   (which transitions `Ready → Busy`), wires up an in-flight cancel oneshot,
-   and spawns the forward task.
-5. **Forward task** (`forward::run_forwarding`) sends `start` to the backend,
-   reads frames with a `hang_timeout`, forwards binary chunks tagged with the
-   stream ID, and resolves into a `ForwardOutcome`. The terminal outcome is
-   sent back as `DispatchEvent::StreamCompleted`.
-6. **Dispatcher records outcome**: updates `BackendScoring`, the circuit
-   breaker, and the backend state; on retryable outcomes (crash/hang/malformed/
-   error) it pushes the request back to the **front** of the queue with
-   `retries_remaining - 1` and the failing backend appended to `tried_backends`.
-   After exhausting retries it sends an `error` text frame to the client
-   ("backend unavailable after N retries") and decrements `active_count`.
-7. **Eager reconnect**: regardless of outcome, the slot transitions to
-   `Disconnected` and `spawn_reconnect_if_circuit_allows` immediately starts a
-   new connect task so the next dispatch finds a warm slot.
+1. **Arrival.** The client reader parses `start`, notes the time of arrival, and sends `NewRequest`
+   to the dispatcher.
+2. **Admission** (`handle_new_request`). The dispatcher rejects, in this order: a duplicate of a
+   live stream id, any request during a shutdown, one over `--max-streams-per-conn`, an empty
+   `text`, and one that finds `--max-queue-depth` requests in the queue. Only a request that enters
+   the queue is answered with `queued`.
+3. **Dispatch** (`try_dispatch`). The queue is scanned from its head after every event that can free
+   a backend. A request that may not use any available backend is skipped and does not block those
+   behind it. That is a retry that waits for another backend (section 5), or a request whose
+   connection already occupies `--max-streams-per-conn` backends, cancelled attempts included.
+   Otherwise a client could occupy the whole pool by starting and cancelling.
+4. **Attempt** (`do_forward`). The task writes `start`, reads the answer, tags every audio frame
+   with the stream id and puts it into the client's router.
+5. **End.** `handle_stream_completed` updates score and circuit, then sends `done`, queues a retry,
+   or sends `error`.
+6. **Reconnect.** The backend is reconnected as soon as its old connection is drained.
 
-## 5. Passive-close protocol
+A request that waits in the queue for `--queue-timeout-secs` (default 30 s) ends with an `error`.
+The time counts from when it last entered the queue, so each retry has a wait of its own.
 
-This is the most failure-mode-sensitive piece of the design.
+The `done` that the client gets is made by the multiplexer. `audio_duration` is the backend's value
+or, if that is missing or makes no sense, computed from the audio bytes. `total_time` runs from the
+arrival of the `start`, with the wait and the retries, and `rtf` is the quotient of the two.
 
-The backend closes the connection after every successful response. If the
-multiplexer is the **active TCP closer** (sends FIN first), the mux-side socket
-sits in `TIME_WAIT` for ~30s, occupying an ephemeral port. Under sustained load
-that's how you hit `EADDRNOTAVAIL`: with 8 backends and ~3-second cycles, you
-churn ~10k ports/minute and exhaust the 16k-port ephemeral range within minutes.
+### What a backend may send
 
-`forward.rs` is structured to ensure the **backend** sends FIN first in the
-happy path:
+The expected answer is `queued`, audio, `done`, and then a close. An attempt fails if the backend
 
-- After receiving `{"type":"done"}` we **don't drop the WS yet**; we call
-  `drain_close(ws, drain_timeout)` which reads until EOF or the timeout (default
-  100ms). Once the backend's FIN arrives, the next `ws.next().await` returns
-  `None`, our drop sends FIN-ACK, and we're the passive closer.
-- For paths where the peer never sends FIN (hang, cancel, client-gone) we take
-  the active-close cost on purpose — `active_close` sends a WS Close frame
-  (capped at 50ms) then drains. These paths are rare.
+- sends audio before `queued`;
+- sends a binary frame with an odd number of bytes (samples have 2 bytes);
+- sends `done` before any audio;
+- sends text that is not a JSON object with a known `type`;
+- sends a message larger than 16 MiB (`MAX_MESSAGE` in `connect.rs`), which the WebSocket library
+  reports as an error on the connection;
+- closes the connection before `done`;
+- sends an `error` after `queued`;
+- sends no audio for `--hang-timeout-secs` (default 5 s).
 
-The verification doc (`docs/superpowers/results/2026-05-02-chaos-fix-verification.md`)
-shows mux-side `TIME_WAIT` dropping from ~16k to ~6 under load after this was
-implemented, and zero `EADDRNOTAVAIL` log lines in the 500-request chaos run.
+An `error` before `queued` is different: the backend refused the request and never began it (section
+5). Empty binary frames are ignored. A `done` is accepted whatever its other fields hold, because
+all the audio has arrived by then.
 
-## 6. Adaptive routing
+The hang timeout starts when `start` is written, and only audio restarts it. Pings or repeated
+`queued` messages from a stuck worker do not. Audio that has already arrived when the time is up
+still counts.
 
-`BackendScoring` (`src/backend/scoring.rs`) maintains:
+## 5. Retries
 
-- **TTFC EWMA**, α = 0.3. First observation seeds the EWMA directly (otherwise
-  the initial value would be 70% of the first measurement, which biases low).
-  Failed attempts also feed the EWMA with a `hang_timeout`-shaped penalty so a
-  flaky backend's score reflects real cost.
-- **Sliding-window error rate** over the last 20 requests (`VecDeque<bool>`).
-- **Lifetime `total_requests`** counter (for /health).
+**Charged.** A failed request uses one of the `--max-retries` retries (default 3, so 4 attempts).
+The backend is noted in `tried_backends`. When no retry is left, the client gets
+`backend unavailable after 3 retries`, with the configured number.
 
-`find_best_backend` runs two passes (`dispatch/mod.rs:650-705`):
+**Free.** A request that the backend cannot have begun comes back without a charge: the connection
+was already lost at the hand-off, `start` could not be written completely, or the backend answered
+it with an `error` before `queued`. It is free 3 times per request (`MAX_FREE_RETURNS`). After that,
+each such return costs a retry and counts as a failed request of the backend. Otherwise a `start`
+that nobody accepts would go round forever.
 
-1. Prefer the backend with the **lowest TTFC EWMA** among those with `error_rate < 30%`,
-   a closed/half-open circuit, and a warm slot.
-2. If every candidate fails the 30% gate (which happens under heavy chaos),
-   re-run the same comparison without the error-rate filter so requests are
-   never permanently undispatchable.
+**Place in the queue.** A request that comes back goes ahead of everything that was admitted after
+it (`requeue`), and not simply to the head. The order of arrival is therefore kept. It may exceed
+the queue limit, because it was already admitted. The excess is at most the number of backends.
 
-Round-robin tie-break via `next_backend_idx` prevents all traffic from hammering
-backend 0 when scores are equal (e.g. on startup before any TTFC has been recorded).
+**Which backend.** A retry prefers a backend that it has not failed on. If only backends that it has
+failed on are available, it still waits as long as another one is *in rotation*
+(`BackendConn::is_in_rotation`), which means:
 
-## 7. Backpressure (drop-oldest, per-stream)
+- `Ready` or `Busy`, with a circuit that is not open; or
+- `Draining` or `Connecting` after a request that succeeded, with a closed circuit and no failed
+  connect since.
 
-The egress path per client connection is a **per-stream byte-bounded buffer
-with drop-oldest semantics**, implemented in `src/client/buffer.rs` and
-`src/client/router.rs`.
+The second case covers the short gap that follows every request. As soon as anything fails there,
+the backend is out of rotation and the retry takes what is available. Without this rule, a backend
+that fails quickly is quickly available again and could use up all the retries of a request while a
+healthy backend finishes a long stream. The queue timeout limits the wait.
 
-**Components.**
-- `StreamBuffer` — a `VecDeque<StreamEvent>` capped at `cap_bytes`
-  (default 256KB, configurable via `--client-buffer-bytes`). `push_chunk`
-  drops the oldest `Chunk` events until the new one fits (or until no Chunks
-  remain, in which case the new chunk is admitted alone — we don't lose data
-  we've already promised to deliver). `Terminal` events (`done`/`error` JSON)
-  are never dropped and don't count against the byte cap.
-- `BinaryRouter` — per-client: a `std::sync::Mutex<RouterState>` plus a
-  `tokio::sync::Notify`. `RouterState` holds the per-stream `StreamBuffer`s,
-  a `drain_order` VecDeque for fair round-robin across streams, and a
-  generic `text` VecDeque for non-stream-scoped frames (`queued` ack,
-  queue-full / stream-limit errors).
-- `ClientChannel` — cheap-clone handle (`Arc<BinaryRouter> + Arc<Metrics>`).
-  Plumbed through `PendingRequest` and `ForwardResult` so the dispatcher
-  and forward tasks can push without holding a long-lived reference.
+## 6. The end of a backend connection
 
-**Why `std::sync::Mutex`, not `tokio::sync::Mutex`.** No critical section
-spans an `.await`; the mutex is held for microseconds (pop one event, drop
-lock, do the I/O outside the lock). Tokio's own docs recommend `std::sync::Mutex`
-in exactly this shape — it avoids the cooperative-yield overhead of the async
-mutex on the hot path. An earlier iteration that used `tokio::sync::Mutex`
-showed a measurable throughput regression under chaos; switching restored it.
+The backend closes the connection after each request. The side that closes a TCP connection first
+keeps its port in `TIME_WAIT` for a while. If that were the multiplexer, each request would leave a
+local port unusable for that time, and under sustained load the ports could run out. So it lets the
+backend close first:
 
-**Ordering invariant: terminal text after final chunks.** Stream-scoped text
-frames (`done`, `error`) are pushed into the same per-stream `StreamBuffer`
-via `push_terminal`, not into the generic text queue. FIFO pop order
-guarantees the client receives all buffered chunks for stream S before S's
-terminal text. Non-stream text (`queued` ack, generic errors) bypasses the
-per-stream buffer entirely.
+- After the last message, `drain_close` reads until the backend closes, for at most
+  `--drain-timeout-ms` (default 100 ms). Then the socket is dropped.
+- With a value of 0 there is no wait, and the multiplexer usually closes first.
 
-**Producer/consumer.** Forward tasks call `channel.push_chunk(stream_id, bytes)`
-— a non-blocking, drop-oldest push. They never park on the client. The
-backend is read at line rate, which releases the backend slot back to the
-pool as soon as the backend finishes producing. The dedicated writer task
-loops on `router.next_work().await`: register interest via `Notify::notified()`,
-acquire the lock, pop one event, drop the lock, write to the WS sink.
+There is no drain when there is nothing to wait for: the backend hangs, the attempt was stopped, or
+`start` could not be written. The socket is then dropped at once. A warm connection that the
+dispatcher does not want is closed with a Close frame, for which it has 50 ms, and then drained
+(`active_close`).
 
-**Observability.** `mux_backpressure_drops_total` counts dropped chunks
-lifetime. Each push that drops at least one chunk emits a `WARN`-level
-tracing event with `stream_id` and `dropped` count.
+**An attempt whose client is gone** goes on. The protocol has no cancellation: a worker keeps
+generating, and it refuses connects as busy until it is done. The assignment therefore asks to drain
+and discard the rest of the output (`assignment/README.md`, line 130). The task keeps reading and
+discards the audio, the backend shows as `Draining`, and the way the attempt ends counts for the
+backend. If the backend has not finished one hang timeout after the cancel, the connection is
+dropped.
 
-**Tradeoff.** Drop-oldest sacrifices completeness under sustained slow
-consumers (the client misses the front of the audio) in exchange for
-*never parking the forward task*. That matters under chaos: a parked
-forward task holds a `Busy` backend slot, so blocking backpressure caps
-aggregate throughput. The bounded ring also caps memory at
-`cap_bytes × max_streams_per_conn × active_connections` — for defaults
-that's 256KB × 4 × N clients.
+## 7. Adaptive routing
 
-## 8. Concurrency model summary
+`BackendScoring` keeps for each backend:
 
-| Task | Spawned when | Owns | Talks to |
+- an average of the time from the written `start` to the first chunk (TTFC), as an EWMA with α =
+  0.3, over successful attempts only. The first sample is taken as it is. A failure has no such time
+  and does not enter it;
+- the error rate over the last 20 results.
+
+`find_best_backend` compares the available backends by these criteria, in this order, and the first
+difference decides:
+
+1. The request has not failed on it.
+2. Its circuit is half-open, and the request has a retry left.
+3. It does not fail often: fewer than 5 results, or an error rate below 30%.
+4. The lower TTFC average. A backend without a sample has 0 and comes first, so that it gets one.
+5. Round-robin, starting after the backend that was used last.
+
+The error rate is a preference and not a filter. When every backend fails often, the criterion makes
+no difference and requests are still served. It needs five results because one early failure would
+otherwise be a rate of 100% and keep the backend out of light traffic for good.
+
+## 8. Clients
+
+### 8.1 One task per connection (`src/client/mod.rs`)
+
+The accept loop spawns a task that performs the handshake and then runs a reader and a writer side
+by side. The reader turns messages into events for the dispatcher. The writer takes frames from the
+router and writes them. The task ends when either ends, or when the shutdown tells it to. However it
+ends, by a panic too, the dispatcher gets `ClientDisconnected` and releases the streams of the
+connection.
+
+**Messages.** A message that cannot be used is answered with an `error` whose `stream_id` is empty,
+and the connection stays open. That covers text that is not a JSON object, missing or repeated keys,
+binary frames, and stream ids that are empty or longer than 255 bytes (the length prefix has one
+byte). The `stream_id` is empty because clients take an error that names a live stream for the end
+of that stream. The text names the stream if it can. A duplicate `start` is answered in the same
+way. A rejection that concerns only the new stream carries its id. A `cancel` gets no answer: the
+unsent frames of that stream are dropped, its `queued` included.
+
+**Limits** (constants in `src/client/mod.rs` and `src/server.rs`):
+
+| Limit | Value | When it is reached |
+|---|---|---|
+| Connections (`--max-connections`) | 1024 | closed after the accept, before the handshake |
+| Handshake, from the accept | 10 s | closed |
+| Size of a message | 1 MiB | Close code 1009 |
+| Write of one frame | 30 s | Close code 1008 |
+| Silence (a Ping is sent every 30 s) | 75 s | Close code 1008 |
+| Reading paused | 30 s | Close code 1008 |
+| Waiting frames that are not audio | 512 | Close code 1008 |
+| Close handshake | 1 s | the socket is dropped |
+
+The silence counts from the last message, Pong or completed write. A slow client reaches a Ping only
+after the audio ahead of it, so a write that completes counts as a sign of life. The write limit is
+generous for the same reason: a client that reads at half the speed of playback stays well within
+it.
+
+**Close codes.** 1000: the client closed the connection, by the `close` message or by a Close frame.
+1001: the service ends. 1002: the client broke the WebSocket protocol. 1008: the client was given up
+at one of the limits above. 1009: a message was too large. After its Close frame the multiplexer
+reads on until the client closes, within the 1 s. A socket that is closed with unread input is
+reset, and the client could miss the code.
+
+### 8.2 The router: bounded buffers (`src/client/router.rs`, `buffer.rs`)
+
+**Audio** waits in one buffer per stream, limited to `--client-buffer-bytes` (default 256 KiB). When
+a chunk does not fit, the oldest chunks of that stream are dropped. The task that reads the backend
+never waits for a client, so a slow client cannot hold a backend. The cost is that such a client
+misses parts of the audio.
+
+**`queued`, `done` and `error`** are never dropped. They wait in the same buffer as the audio of
+their stream, so each stream arrives in the order in which it was produced, and `done` comes after
+the last chunk. The writer takes one frame from each stream in turn. Frames that name no stream go
+first.
+
+Because these frames cannot be dropped, their number is bounded in two steps:
+
+- From **64** waiting frames on (`PAUSE_READING`), no more messages of this client are read. Its
+  replies are the only thing that can grow, and they grow only with its messages.
+- At **512** (`MAX_WAITING`), the client is given up. A client that reads cannot get there. When its
+  last message is read, at most 63 frames wait. Up to 257 earlier messages are still on their way
+  through the dispatcher (256 in the channel, one in hand), and each of the 258 is answered with one
+  frame at most. In addition, one ending each is possible for the live streams, for as many started
+  by the earlier messages, and for one started by the last. That makes 63 + 258 + 4 + 4 + 1 = 330
+  with the default of 4 streams per connection, and 450 with the maximum of 64.
+
+**Locking.** The router is a `std::sync::Mutex` and a `Notify`. No critical section contains an
+`.await` or writes a log line, so the lock is held only for a few queue operations. The dispatcher
+takes this lock too, which is why a panic under it does not poison it for others.
+
+## 9. Concurrency model summary
+
+| Task | Spawned | Owns | Talks to |
 |---|---|---|---|
-| Dispatcher | startup | All `BackendConn` records, queue, in-flight cancel handles | All other tasks (via mpsc) |
-| Client reader | client TCP accept | client WS reader half | Dispatcher (events), writer (close signal) |
-| Client writer | client TCP accept | client WS writer half | Drains `BinaryRouter` via `next_work()` |
-| Forward task | per dispatch | one warm `BackendWs` | Client writer (binary+text), Dispatcher (`StreamCompleted`) |
-| Connect task | per (re)connect | nothing persistent | Dispatcher (`ConnectionEstablished` / `ConnectionFailed`) |
-| Circuit cooldown timer | circuit just opened | nothing | Dispatcher (`BackendRecovered`) |
-| HTTP server | startup | nothing | Dispatcher (`QueryHealth`) |
+| Dispatcher | at startup | queue, backend records, circuits, handles of the attempts | everybody, through its channel; the routers |
+| Connection task | per connect of a backend | the backend socket, from connect to close | dispatcher; the router of the client it serves |
+| Client task | per accepted connection | the client socket, its router | dispatcher |
+| Accept loop | at startup | the listener | spawns client tasks |
+| HTTP server | at startup | its listener | dispatcher (`QueryHealth`), metrics |
+| Cooldown timer | when a circuit opens | nothing | dispatcher (`BackendRecovered`) |
+| Name lookup | per connect to a name | one permit per backend | connection task |
+| `main` | the process | signals, the order of the shutdown | dispatcher, accept loop, client tasks |
 
-No `Arc<Mutex<…>>` exists in hot paths. Shared state is either immutable
-configuration (`Arc<Config>`) or atomic counters (`active_count`,
-prometheus metrics).
+`main` watches the dispatcher, the accept loop and the HTTP server (`supervise`). If one of them
+ends while the service runs, by a panic for example, the process exits with status 1. It would be of
+no use without it, and whoever supervises it can restart it. A panic in a client task or a
+connection task costs only that connection.
 
-## 9. Operational surface
+## 10. Operational surface
 
-- **`/health`** — JSON snapshot with backend state, scoring, circuit, queue
-  depth, active streams/connections.
-- **`/metrics`** — Prometheus text format. Required metrics: `mux_requests_total{status}`,
-  `mux_ttfc_seconds` (histogram, spec buckets), `mux_queue_depth`,
-  `mux_active_streams`, `mux_backend_state{backend,state}`,
-  `mux_chunk_forward_seconds`. Plus `mux_active_connections`.
-- **Tracing** — `tracing_subscriber` with `RUST_LOG` env filter, default `info`.
-  Per-stream debug logging keys on `stream_id` and `backend_id`.
+### 10.1 `GET /health`
 
-## 10. Tradeoffs and known limitations
+| Status | HTTP code | When |
+|---|---|---|
+| `ok` | 200 | the circuit of at least one backend is not open |
+| `unavailable` | 503 | the circuit of every backend is open |
+| `draining` | 503 | a shutdown has begun; the body holds only the status |
 
-1. **Chaos survival rate.** The repo's most recent verification run
-   (`docs/superpowers/results/2026-05-02-chaos-fix-verification.md`) measured
-   **83.5%** end-to-end success at 200 reqs / 16 concurrency, against the
-   spec's 95% target. The doc breaks down why: each backend cycle under chaos
-   averages ~3.6s (1× hang-budget per 5% hang event, 3× normal duration per
-   15% slow event), so 8 backends ceiling at ~2.2 req/s aggregate. At
-   concurrency 16, the queue accumulates faster than it drains and tail
-   requests time out in the test client's 30s window. Closing the gap would
-   require relaxing the one-request-per-backend constraint (which the spec
-   prohibits) or shortening the slow-chaos cycle, neither of which is in the
-   multiplexer's hands. Worth re-measuring on the current `main`.
+`ok` does not say that a backend is connected, only that one may be tried. The body has the fields
+that the assignment names. `state` is the connection state and `circuit` is `closed`, `open` or
+`half_open`. `active_streams` counts the attempts whose client still waits, without the queue.
+`error_rate` is shown from the first result on. `total_requests` counts the attempts that ended with
+a result for the backend, so a retry counts once for each backend it ran on. If the dispatcher does
+not answer the query within 2 s, the answer is 503 with a plain text.
 
-2. **`Draining` state.** Wired in commit 50d6588 — the forward task fires
-   `DispatchEvent::DrainStarted` immediately before `drain_close` /
-   `active_close`, and the dispatcher flips `Busy → Draining` until the
-   matching `StreamCompleted` arrives. Graceful shutdown's drain-complete
-   condition (§3.1) treats `Busy | Draining` as "still in use" so the
-   process doesn't exit while a forward task is mid-passive-close.
+### 10.2 `GET /metrics`
 
-3. **No backend `/health` probe in half-open.** See §3.2. The WS handshake is
-   the probe.
+| Metric | What it measures |
+|---|---|
+| `mux_requests_total{status}` | Each `start` that reached the dispatcher, counted once by how it ended: `success`, `error` (rejections too) or `cancelled` (by a `cancel` or because the client left). `retry` counts in addition each time a failed request is queued again; free returns do not count. Messages that the client reader refuses are no requests. |
+| `mux_ttfc_seconds` | Histogram, successful requests only: from the arrival of `start` at the multiplexer to the first chunk read from the backend that completed it. Includes the wait in the queue and failed attempts. |
+| `mux_chunk_forward_seconds` | Histogram: from the read of a chunk from the backend to the end of its write to the client. Includes the wait behind a slow client. Dropped chunks do not count. |
+| `mux_queue_depth` | Requests in the queue. |
+| `mux_active_streams` | Attempts in flight whose client still waits. |
+| `mux_backend_state{backend,state}` | 1 for the current state of each backend, 0 for the others: `connecting`, `ready`, `busy`, `draining`, `disconnected`, `circuit_open`. |
+| `mux_active_connections` | Client connections after their handshake. |
+| `mux_backpressure_drops_total` | Audio chunks dropped for slow clients. |
+| `mux_shutdown_force_cancelled_total` | Requests that a shutdown ended at its deadline or at a second signal. |
 
-4. **Graceful shutdown.** SIGINT/SIGTERM trigger a bounded drain
-   (`--shutdown-timeout-secs`, default 30s). The accept loop closes
-   immediately and the listener is dropped (freeing the port). Queued
-   requests are flushed with `error` frames; in-flight streams finish or
-   are force-cancelled at the deadline (with a 500ms client-writer grace
-   window so error frames flush). `/health` returns 503 with
-   `{"status":"draining"}` during the drain so an upstream LB can pull the
-   instance from rotation. See
-   `docs/superpowers/specs/2026-05-19-graceful-shutdown-design.md`.
+`mux_ttfc_seconds` is what a client experiences. The TTFC average in `/health` is what a backend
+does: it starts at the written `start` and has no wait in it.
 
-5. **Default circuit cooldown.** `config.rs` defaults to **1s**, the spec
-   says **30s**. Operationally a 1s cooldown is friendlier under transient
-   network blips (faster recovery) but doesn't honor the spec literal. Easy
-   to change at the CLI; default should be aligned to 30s.
+### 10.3 Log
 
-6. **WebSocket path is not enforced.** The server accepts upgrades on any path,
-   not strictly `/v1/ws/speech`. The mock backend the multiplexer talks to
-   also doesn't enforce the path. Hardening would be a one-liner in `server.rs`
-   to inspect the HTTP request URI before calling `accept_async`.
+The log goes to standard output. `RUST_LOG` sets the filter; the default is `info`.
 
-## 11. Testing
+- **INFO**: the startup line `TTS Multiplexer starting` with every setting, the listeners, the steps
+  of a shutdown, and the circuit lines: `circuit opened`,
+  `circuit half-open: cooldown over, probing`, `circuit closed: the backend is back`.
+- **WARN**: a failed attempt, a failed connect, a request that waited too long, the dropped chunks
+  of a slow client, refused connections, a drain that was cut short.
+- **ERROR**: a panic of a client task, failed accepts, a listener that cannot be opened, an exit
+  with a failure.
+- **DEBUG**: what one client does (connects, unusable messages, rejected starts, cancels, why it was
+  given up) and the normal course of requests and connections. This is on purpose: otherwise any
+  client could fill the log at the default level.
 
-- 34 unit tests in `cargo test --release` cover: protocol parsing/encoding,
-  bounded queue, circuit breaker transitions, EWMA convergence, sliding window
-  eviction, reconnect backoff schedule and jitter bounds.
-- Integration suites are the Python harness in `assignment/test_client.py`
-  (correctness, multiplex, slow-consumer, soak, kill-backend, compare, chaos).
-- `perf/` contains a soak/load harness with checked-in CSVs and charts from
-  several runs (`perf/runs/2026-05-09-*`, `perf/runs/2026-05-10-phase1-vs-phase2`).
+Lines that can come at any rate are limited to one per second and say how many events they stand
+for: drops (per stream), refused connections, failed accepts. What a peer chose, such as stream ids
+and error texts, is written escaped, so it cannot forge a line or control a terminal. At most 256
+bytes of a backend's text are kept (`MAX_DETAIL_BYTES`). Lines about a backend carry its address as
+it was given on the command line.
+
+### 10.4 Shutdown (`src/shutdown.rs`)
+
+The first SIGINT or SIGTERM starts it:
+
+1. **Refuse.** The dispatcher is told first: it ends the queued requests with `server shutting down`
+   and rejects every later `start` in the same way. Then `/health` changes to `draining`, and the
+   accept loop closes its listener, which frees the port. Whoever sees the shutdown can rely on new
+   requests being refused.
+2. **Drain.** Requests in flight go on, with their retries. Connected clients stay connected. The
+   drain is complete when the queue is empty and no backend is `Busy`. A `Draining` backend does not
+   hold it up, because no client waits for it. Attempts whose client is gone are stopped.
+3. **Force-cancel**, only if `--shutdown-timeout-secs` (default 30 s) or a second signal comes
+   first. Every request that is left ends with `server shutting down: deadline exceeded`.
+4. **Close.** Each client connection writes out what still waits for it and closes with code 1001.
+   The time for that is what is left of the timeout, and at least 500 ms (`FLUSH_TIME`). After a
+   second signal it is 500 ms.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | The drain was completed and every client connection was closed. |
+| 1 | Anything else: the drain was cut short, client connections were still open, a listener could not be opened, or one of the main tasks ended. |
+| 2 | The command line was refused. |
+
+The last log line gives the reason for status 1. Whoever stops the process should allow it
+`--shutdown-timeout-secs` plus about 1 s: up to 500 ms for the force-cancel and 500 ms for the
+clients.
+
+## 11. Trade-offs and known limitations
+
+**Backends and circuits**
+
+1. **An open circuit stays open for the whole cooldown.** There is one trial after
+   `--circuit-cooldown-secs`, 30 s by default as the assignment says, and none before. That keeps
+   traffic away from a broken worker. The cost is that a worker that recovers after a second is
+   still missing for the rest of the cooldown.
+2. **An attempt whose client is gone keeps its backend** until the backend is done, or for one hang
+   timeout after the cancel. Cutting the connection would not free the worker (section 6). The cost
+   is that a cancel does not give capacity back at once.
+3. **The settle window adds 10 ms to every new backend connection.** Normally that costs a request
+   nothing: the backend reconnects right after the last request, and a new request finds a warm
+   connection. Only when requests wait in the queue for exactly this backend does it add 10 ms
+   between two of them.
+4. **Backends given by name.** The name is looked up at every connect, so a change in DNS is
+   followed without a restart. A lookup cannot be interrupted, so each backend has at most one
+   running. While one stalls, further connects of that backend fail at once and back off. The same
+   worker given twice is refused at startup if it is the same name or address in another spelling,
+   but `localhost:9100` and `127.0.0.1:9100` are not recognised as one. The worker would then get
+   two connections, and refuse one as busy while it serves the other.
+5. **An address that accepts TCP and then stays silent uses up the whole connect timeout.** All
+   addresses of a name share `--connect-timeout-secs`, and they are tried one after the other. The
+   addresses behind the silent one are then not tried in that connect. The reason is that one limit
+   covers the whole connect, so its duration is known.
+
+**Requests**
+
+6. **The default queue timeout equals the patience of the acceptance harness.** Both are 30 s
+   (`timeout` of `send_single_request` in `assignment/test_client.py`). A request that uses up its
+   wait gets an `error`, but the harness has counted it as timed out by then. The timeout is there
+   so that no request waits forever. If clients are to see that error in time,
+   `--queue-timeout-secs` has to be lower than their own limit.
+7. **A retry starts the audio again.** The client gets the audio of the new attempt from its start,
+   after whatever it already got from the failed one, and no message marks the change. The
+   assignment allows it (`assignment/README.md`, line 48): "it's OK to restart from the beginning
+   (the client handles the discontinuity)". Holding audio back until an attempt has succeeded would
+   avoid it, at the price of the latency that streaming is for.
+8. **Unknown fields are accepted and ignored**, also when repeated. The harness sends `priority`,
+   for example, and the queue is a FIFO as the assignment asks. A key that the message uses may
+   appear only once: with two values it is not clear which one the client means. The cost is that a
+   misspelt optional key goes unnoticed.
+
+**Clients and memory**
+
+9. **Memory for one client connection.** Audio of finished streams waits together with that of live
+   ones, so the bound is 72 stream buffers with the default settings: 63 with a finished stream, 4
+   live ones, 4 that messages already read may start, and one for the last message. At 256 KiB each
+   that is 18 MiB per connection. With `--max-streams-per-conn 64` it is 192 buffers, or 48 MiB. A
+   single chunk that is larger than a buffer is held alone instead of being dropped, so with very
+   large chunks (a backend may send up to 16 MiB) the bound is one chunk per buffer. All connections
+   together can reach this times `--max-connections`. That flag and `--client-buffer-bytes` lower
+   it.
+10. **`--queue-timeout-secs` cannot be 0 and `--max-streams-per-conn` cannot exceed 64.** The bound
+    of 512 waiting frames relies on both (section 8.2). With a timeout of 0 every `start` could be
+    answered twice, and with many more streams a client that reads its replies could be given up.
+11. **A Close frame is not seen while reading is paused.** The same holds for a `cancel` or a
+    `close` message. The connection and its streams then live on until the client takes its replies
+    or the 30 s of `PAUSE_LIMIT` are over. Reading on would need another bound for what is read.
+
+**Operation**
+
+12. **`/health` is a readiness probe.** It answers 503 when every circuit is open and while
+    draining, which tells a load balancer to send traffic elsewhere. As a liveness probe it would be
+    wrong: it would restart a process that works because its backends do not, or kill it in the
+    middle of a drain. An open port or `/metrics` suits that better.
+13. **At force-cancel the dispatcher has 500 ms to answer** (`FLUSH_TIME`, `cut_short`). If it
+    hangs, the shutdown goes on without it, and clients are told to finish without the
+    `deadline exceeded` error: they see only the Close frame with 1001. The process has to end even
+    if one of its tasks does not work.
+14. **`mux_backend_state` shows `circuit_open` in place of the connection state** while a circuit is
+    open, as the assignment names it. Whether that backend is still draining is visible only in
+    `/health`, which shows both.
+15. **Signals are those of Unix.** On Windows the code listens for Ctrl-C only, so there is no
+    graceful end by SIGTERM. The scripts need `bash`.
+16. **`RUST_LOG=trace` logs every WebSocket frame.** The lines come from the WebSocket library. They
+    contain the texts of clients and the audio, are not escaped, and are many.
+    `RUST_LOG=tts_multiplexer=trace` leaves them out.
+17. **The path of a client connection is not checked.** The server accepts a WebSocket handshake on
+    any path, not only on `/v1/ws/speech`.
+
+## 12. Testing
+
+- **Unit and integration tests** (`cargo test`) are in the modules that they test. Those that need a
+  peer use an in-process backend or client on a free local port (`src/test_support.rs`), and many of
+  those about timeouts run on tokio's paused clock.
+- **The acceptance harness** (`assignment/test_client.py`) runs against the real binary and the mock
+  backends: correctness, multiplexing, chaos, slow consumer, soak, backend removal, and overhead.
+- **`scripts/test-graceful-shutdown.sh`** checks four shutdowns of the real binary, with what the
+  client sees and the exit status.
+
+<!-- MEASURED-RESULTS -->
