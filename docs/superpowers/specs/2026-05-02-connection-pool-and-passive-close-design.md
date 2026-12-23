@@ -1,3 +1,6 @@
+> **Historical document.** This records the plan of 2026-05-02. The code has changed since;
+> `DESIGN.md` describes the present state.
+
 # Connection Pool with Passive-Close Discipline — Design
 
 **Date:** 2026-05-02

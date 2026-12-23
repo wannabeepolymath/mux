@@ -1,3 +1,6 @@
+> **Historical document.** This records the plan of 2026-05-19. The code has changed since;
+> `DESIGN.md` describes the present state.
+
 # Graceful Shutdown — Design
 
 Status: approved-pending-spec-review
@@ -24,8 +27,8 @@ close is driven by the in-flight stream's natural end or by the deadline).
 
 ## 2. Out-of-band context
 
-The multiplexer is intended to replace nginx in the sesame deployment
-(`../sesame_final_v1/`, see `ARCHITECTURE.md`). That target runs under
+The multiplexer is intended to replace nginx in the sesame deployment.
+That target runs under
 `docker compose` with `restart: unless-stopped`. The default `docker stop`
 grace period is 10 s — shorter than our 30 s shutdown timeout. The compose
 file the deployment generator emits must set `stop_grace_period: 35s` on the

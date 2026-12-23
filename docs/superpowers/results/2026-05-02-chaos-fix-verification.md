@@ -1,3 +1,6 @@
+> **Historical document.** This records the result of 2026-05-02. The code has changed since;
+> `DESIGN.md` describes the present state.
+
 # Connection-Pool Refactor — Empirical Verification
 
 **Date:** 2026-05-02
