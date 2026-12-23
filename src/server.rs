@@ -1022,6 +1022,13 @@ mod tests {
         c.send(r#"{"text":"b","priority":10,"speaker_id":0,"stream_id":"s1","type":"start"}"#)
             .await;
         assert_done(&c.finish(1).await["s1"], "b", 1);
+
+        // A key that the message does not use may be repeated.
+        c.send(r#"{"type":"start","stream_id":"s1","text":"c","priority":1,"priority":2}"#)
+            .await;
+        assert_done(&c.finish(1).await["s1"], "c", 1);
+        c.send(r#"{"type":"close","stream_id":"a","stream_id":"b"}"#).await;
+        assert_eq!(c.close_code().await, Some(1000));
     }
 
     #[tokio::test]

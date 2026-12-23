@@ -5,7 +5,8 @@ use crate::backend::connection::{MAX_DETAIL_BYTES, clip};
 
 /// Messages sent from Client -> Multiplexer.
 ///
-/// Additional fields in the wire JSON (e.g. `priority`) are ignored.
+/// A key that the message uses may appear only once. One that it does not use
+/// (e.g. `priority`) is ignored, repeated or not.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
