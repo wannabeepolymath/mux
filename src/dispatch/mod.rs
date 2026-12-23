@@ -30,7 +30,7 @@ pub enum DispatchEvent {
     /// the connection still has to be drained, the result says so, and the backend
     /// is Draining until the `DrainEnded`. That is after every end but a hang (the
     /// server is asleep and won't FIN), a stopped attempt, and a connection lost
-    /// before the end of `start`.
+    /// during the write of `start`.
     StreamCompleted(ForwardResult),
     /// The drain that a `StreamCompleted` or `ConnectionLost` announced is over,
     /// and the connection closed: the backend can reconnect.
@@ -187,7 +187,8 @@ impl Dispatcher {
         self.dispatch_tx.clone()
     }
 
-    /// Run the dispatcher event loop. Blocks until shutdown or all senders drop.
+    /// Run the dispatcher event loop. It does not end by itself: the dispatcher
+    /// holds a sender too, and goes on after a shutdown until the process ends.
     pub async fn run(mut self) {
         // Kick off initial connect for every backend.
         for backend in &mut self.backends {
@@ -758,7 +759,8 @@ impl Dispatcher {
 
     /// Enter shutdown mode: flush pending queue with error frames and
     /// remember `done_tx` so we can fire it when the drain condition is met.
-    /// Attempts that are only being discarded are stopped, not waited for.
+    /// Attempts that are only being discarded are stopped, not waited for; one
+    /// that has just ended by itself still drains its connection first.
     fn handle_begin_shutdown(&mut self, done_tx: oneshot::Sender<()>) {
         if self.shutting_down {
             tracing::warn!("BeginShutdown received while already shutting down; ignoring");
@@ -787,8 +789,8 @@ impl Dispatcher {
 
     /// Fire `drain_done_tx` if (a) we are shutting down, (b) the queue is
     /// empty, and (c) no backend is Busy, as each one with a request in flight
-    /// is. The others do NOT block. No client waits for one that is Draining: the
-    /// result was reported before that, or the attempt was given up.
+    /// is. The others do NOT block. No client waits for one that is Draining: it had
+    /// no request, its result was reported before that, or the attempt was given up.
     fn maybe_signal_drain_complete(&mut self) {
         if !self.shutting_down {
             return;
@@ -807,7 +809,8 @@ impl Dispatcher {
     }
 
     /// Dropping the handles stops the attempts. Those that were only being
-    /// discarded were already stopped when the shutdown began.
+    /// discarded were already stopped when the shutdown began, or go on until the
+    /// process ends if its `BeginShutdown` never got here.
     fn handle_force_cancel_all(&mut self) {
         // The deadline may have come before the `BeginShutdown` got here.
         self.shutting_down = true;
@@ -872,8 +875,8 @@ impl Dispatcher {
         }
     }
 
-    /// Drop everything the connection still has queued or in flight. Its router
-    /// is closed, so there is nobody to send a frame to.
+    /// Drop everything the connection still has queued or in flight. Nobody takes
+    /// frames from its router any more, so none is sent.
     fn handle_client_disconnected(&mut self, conn_id: ConnId) {
         let before = self.live.len();
         self.live.retain(|(conn, _), _| *conn != conn_id);
@@ -926,7 +929,8 @@ impl Dispatcher {
 
             self.metrics.queue_depth.set(self.queue.len() as i64);
             if !self.dispatch_to(backend_id, req) {
-                // Back in the queue, one backend fewer: scan again from the head.
+                // One backend fewer, and it may be back in the queue: scan again
+                // from the head.
                 idx = 0;
             }
             // Otherwise the next element shifted into our slot.
@@ -934,7 +938,8 @@ impl Dispatcher {
     }
 
     /// Hand the request to the backend's warm connection. Returns false if that
-    /// was already gone; the request is then back in the queue.
+    /// was already gone; the request is then back in the queue, or has ended if it
+    /// came back too often and has no retries left.
     fn dispatch_to(&mut self, backend_id: BackendId, req: PendingRequest) -> bool {
         let slot = match self.backends[backend_id.0].take_for_dispatch() {
             Some(slot) => slot,
@@ -962,8 +967,8 @@ impl Dispatcher {
             cancel_rx,
         };
         if let Err(job) = slot.send(job) {
-            // Its ConnectionLost is on the way. Only that knows whether the
-            // backend refused, so it decides about the reconnect.
+            // Its ConnectionLost, or ConnectTaskPanicked, is on the way. Only that
+            // knows whether the backend refused, so it decides about the reconnect.
             let backend = &mut self.backends[backend_id.0];
             backend.state = BackendState::Disconnected;
             self.metrics.set_backend_state(backend);
