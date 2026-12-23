@@ -6,7 +6,8 @@
 /// FIN before our own drop sends ours).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendState {
-    /// Backoff, connect (lookup+TCP+WS) or the settle window after it in progress.
+    /// Backoff, connect (lookup+TCP+WS) or the settle window after it in progress,
+    /// or the drain of a connection that did not last through that window.
     Connecting,
     /// Warm connection in the slot, idle, eligible for dispatch.
     Ready,

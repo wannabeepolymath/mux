@@ -103,7 +103,7 @@ async def run_case(case: str, url: str, mux_pid: int, timeout: float) -> str:
         try:
             code, ended = await asyncio.wait_for(reader, limit)
         except asyncio.TimeoutError:
-            return f"connection still open {limit} s after the signal; texts: {texts}"
+            return f"connection still open after a wait of {limit} s; texts: {texts}"
         if texts != expected_ends:
             return f"texts: {texts}, expected: {expected_ends}"
         if case == "deadline" and ended - signalled < MIN_OF_TIMEOUT * timeout:

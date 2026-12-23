@@ -1,6 +1,6 @@
 //! Graceful-shutdown orchestration: signal handling, phase watch, and the
-//! sequence main runs after a signal is received. See
-//! `docs/superpowers/specs/2026-05-19-graceful-shutdown-design.md`.
+//! sequence main runs after a signal is received. See section 10.4 of
+//! `DESIGN.md`.
 
 use std::pin::pin;
 use std::time::Duration;

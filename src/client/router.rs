@@ -25,7 +25,7 @@ const PAUSE_READING: usize = 64;
 /// With this many waiting frames, not counting audio, a client is given up: it
 /// does not read them.
 ///
-/// A client that reads cannot get here. There is room for its last message when
+/// A client that reads does not get here while the dispatcher keeps up. There is room for its last message when
 /// at most 63 frames wait. The dispatcher may have 257 earlier ones ahead of it:
 /// 256 in its channel, one in hand. It answers each of the 258 with one frame at
 /// most. A stream ends without a message only by a terminal of its own: those of
@@ -34,9 +34,12 @@ const PAUSE_READING: usize = 64;
 /// 330 with the default limit of 4 streams, and 450 with 64, the highest that
 /// `--max-streams-per-conn` takes. (94 would be the last to stay below.)
 ///
-/// A queue timeout of 0 would break this: while no backend is free, every
-/// `start` would be answered twice, by its ack and by its error. That is why
-/// `--queue-timeout-secs` starts at 1.
+/// A queue timeout gives a `start` that no backend takes a second answer: its
+/// ack, and later its error. With a timeout of 0 that would be every `start`
+/// while no backend is free, which is why `--queue-timeout-secs` starts at 1.
+/// With a longer one the count holds unless the dispatcher stays behind its
+/// channel for that long and the writer of the client with it. Such a client
+/// is given up like one that does not read: the limit holds in any case.
 const MAX_WAITING: usize = 512;
 
 #[derive(Debug, Default)]
