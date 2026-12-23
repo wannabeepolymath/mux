@@ -399,7 +399,7 @@ mod tests {
         let refuse = OnAccept::Refuse("Worker unavailable (restarting)");
         let backend = spawn_scripted_backend(move |_| refuse).await;
         let limit = Duration::from_millis(100);
-        let mux = Mux::over_with(vec![backend], |c| c.queue_timeout = limit).await;
+        let mux = Mux::over_with(vec![backend], |c| c.queue_timeout = Some(limit)).await;
         let mut c = TestClient::connect(mux.addr).await;
         for n in 1..=2 {
             let sent = Instant::now();

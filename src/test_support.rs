@@ -43,7 +43,7 @@ pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
         circuit_threshold: 3,
         circuit_cooldown: Duration::from_secs(1),
         max_queue_depth: 64,
-        queue_timeout: 6 * WAIT,
+        queue_timeout: Some(6 * WAIT),
         max_streams_per_conn: 4,
         max_connections: 1024,
         max_retries: 3,

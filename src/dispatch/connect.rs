@@ -991,7 +991,7 @@ mod tests {
         };
         let mux = Mux::over_with(vec![spawn_scripted_backend(script).await], |c| {
             c.max_retries = 0;
-            c.queue_timeout = Duration::ZERO;
+            c.queue_timeout = Some(Duration::ZERO);
             c.drain_timeout = Duration::ZERO;
         })
         .await;

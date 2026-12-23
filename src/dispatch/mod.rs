@@ -208,9 +208,11 @@ impl Dispatcher {
             let active = self.in_flight.len() as i64;
             self.metrics.active_streams.set(active);
             let waited = self.queue.longest_wait();
-            let wait_left = waited.map_or(Duration::MAX, |waited| {
-                self.config.queue_timeout.saturating_sub(waited)
-            });
+            let wait_left = waited
+                .zip(self.config.queue_timeout)
+                .map_or(Duration::MAX, |(waited, limit)| {
+                    limit.saturating_sub(waited)
+                });
             let event = tokio::select! {
                 event = self.dispatch_rx.recv() => Some(event),
                 _ = tokio::time::sleep(wait_left) => None,
@@ -536,7 +538,9 @@ impl Dispatcher {
 
     /// End the requests that were not dispatched within the queue timeout.
     fn fail_overdue_requests(&mut self) {
-        let limit = self.config.queue_timeout;
+        let Some(limit) = self.config.queue_timeout else {
+            return;
+        };
         while let Some(request) = self.queue.remove_overdue(limit) {
             self.metrics.queue_depth.set(self.queue.len() as i64);
             tracing::warn!(stream = ?request.stream_id.0, ?limit, "queued for too long");
@@ -1415,7 +1419,7 @@ mod drain_tests {
         for way in ["cancelled", "disconnected", "overdue"] {
             for is_last in [true, false] {
                 let label = format!("{way}, last: {is_last}");
-                let mut mux = TwoInFlight::new(|c| c.queue_timeout = limit).await;
+                let mut mux = TwoInFlight::new(|c| c.queue_timeout = Some(limit)).await;
                 let (done_tx, mut done_rx) = oneshot::channel();
                 mux.send(DispatchEvent::BeginShutdown { done_tx });
                 mux.end(0, ForwardOutcome::BackendCrashed);
@@ -1874,7 +1878,7 @@ mod identity_tests {
                     f.complete(1, 1, CRASHED, 0);
                 }
                 "queued for too long" => {
-                    Arc::make_mut(&mut f.dispatcher.config).queue_timeout = Duration::ZERO;
+                    Arc::make_mut(&mut f.dispatcher.config).queue_timeout = Some(Duration::ZERO);
                     f.dispatcher.fail_overdue_requests();
                 }
                 "lost with its task" => {
@@ -4197,7 +4201,7 @@ mod queue_wait_tests {
 
     fn dispatcher(backends: usize) -> Dispatcher {
         let mut config = config(vec!["127.0.0.1:1".parse().unwrap(); backends]);
-        Arc::make_mut(&mut config).queue_timeout = LIMIT;
+        Arc::make_mut(&mut config).queue_timeout = Some(LIMIT);
         Dispatcher::new(config, Arc::new(Metrics::new().unwrap()))
     }
 
@@ -4246,6 +4250,28 @@ mod queue_wait_tests {
         }
     }
 
+    /// Without a limit a queued request stays queued: a day later it has its
+    /// ack and nothing else.
+    #[tokio::test(start_paused = true)]
+    async fn queued_request_waits_on_when_no_limit_is_set() {
+        let mut d = dispatcher(0);
+        Arc::make_mut(&mut d.config).queue_timeout = None;
+        let tx = d.sender();
+        tokio::spawn(d.run());
+        let (request, client) = watched();
+        tx.send(DispatchEvent::NewRequest(request))
+            .await
+            .ok()
+            .unwrap();
+        sleep(24 * 3600 * SECOND).await;
+        match client.next_work().await.expect("closed") {
+            WriteWork::Text(ack) => assert!(ack.contains("queued"), "{ack}"),
+            _ => panic!("more than the ack"),
+        }
+        let more = tokio::time::timeout(SECOND, client.next_work()).await;
+        assert!(more.is_err(), "the request ended");
+    }
+
     /// Backend 0 gets ready: the first event that `run` will see, if this comes
     /// before any other.
     fn announce(d: &Dispatcher) -> oneshot::Receiver<SlotJob> {
@@ -4280,7 +4306,7 @@ mod queue_wait_tests {
     #[tokio::test(start_paused = true)]
     async fn request_that_need_not_wait_is_served_whatever_the_limit() {
         let mut d = dispatcher(1);
-        Arc::make_mut(&mut d.config).queue_timeout = Duration::ZERO;
+        Arc::make_mut(&mut d.config).queue_timeout = Some(Duration::ZERO);
         let job_rx = announce(&d);
         let start = DispatchEvent::NewRequest(watched().0);
         d.dispatch_tx.try_send(start).ok().unwrap();
