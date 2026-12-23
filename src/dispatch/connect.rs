@@ -28,7 +28,8 @@ pub const FAILED_CONNECTS_TO_OPEN: u32 = 7;
 /// Compute the reconnect backoff for a given attempt number.
 ///
 /// Attempt 0 is the immediate first try (no delay). Subsequent attempts
-/// follow an exponential schedule with ±25% jitter, capped at 5s.
+/// follow an exponential schedule up to 5s, with ±25% jitter on top of that. The
+/// first that waits so long is also the last: if it fails, the circuit opens.
 pub fn backoff_for_attempt(attempt: u32) -> Duration {
     let center_ms = backoff_center_ms(attempt);
     let jitter_ms = jitter_pct(center_ms, 25);
