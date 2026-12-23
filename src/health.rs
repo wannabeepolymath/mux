@@ -82,25 +82,24 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             .into_response();
     }
 
+    // One limit for the way in and the answer: the channel of a dispatcher that
+    // is behind may be full.
     let (tx, rx) = oneshot::channel();
-    if state
-        .dispatch_tx
-        .send(DispatchEvent::QueryHealth(tx))
-        .await
-        .is_err()
-    {
-        return (StatusCode::SERVICE_UNAVAILABLE, "dispatcher gone").into_response();
-    }
-
-    match tokio::time::timeout(Duration::from_secs(2), rx).await {
-        Ok(Ok(snapshot)) => {
+    let query = async {
+        let sent = state.dispatch_tx.send(DispatchEvent::QueryHealth(tx)).await;
+        sent.ok()?;
+        rx.await.ok()
+    };
+    match tokio::time::timeout(Duration::from_secs(2), query).await {
+        Ok(Some(snapshot)) => {
             let code = match snapshot.status {
                 UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
                 _ => StatusCode::OK,
             };
             (code, Json(snapshot)).into_response()
         }
-        _ => (StatusCode::SERVICE_UNAVAILABLE, "health query timed out").into_response(),
+        Ok(None) => (StatusCode::SERVICE_UNAVAILABLE, "dispatcher gone").into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "health query timed out").into_response(),
     }
 }
 
@@ -161,6 +160,23 @@ mod tests {
         let (code, body) = get_health(ShutdownPhase::Draining, dispatch_tx).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, json!({"status": "draining"}));
+    }
+
+    /// A dispatcher that does not even take the query: its channel is full.
+    #[tokio::test(start_paused = true)]
+    async fn health_gives_up_on_a_dispatcher_whose_channel_is_full() {
+        let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
+        let filler = DispatchEvent::ForceCancelAll;
+        dispatch_tx.try_send(filler).ok().unwrap();
+        let state = AppState {
+            dispatch_tx,
+            metrics: Arc::new(Metrics::new().unwrap()),
+            phase_rx: watch::channel(ShutdownPhase::Running).1,
+        };
+        let begun = tokio::time::Instant::now();
+        let response = health_handler(State(state)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(begun.elapsed(), Duration::from_secs(2));
     }
 
     #[tokio::test]
