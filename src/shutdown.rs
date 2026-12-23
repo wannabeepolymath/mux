@@ -384,8 +384,10 @@ mod tests {
             let handle = task.abort_handle();
             let signal = async move {
                 stop_tx.send(()).unwrap();
+                let since = Instant::now();
                 // Without an await, so that `supervise` is not polled again.
                 while !handle.is_finished() {
+                    assert!(since.elapsed() < WAIT, "the task goes on");
                     std::thread::yield_now();
                 }
             };

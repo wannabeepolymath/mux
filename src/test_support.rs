@@ -67,8 +67,8 @@ pub fn hold_clock() {
     });
 }
 
-/// Let time pass on a clock held by `hold_clock`. After each second everybody
-/// gets to react to it, over the network too.
+/// Let time pass on a paused clock. After each second everybody gets to react to
+/// it, see `settle`.
 pub async fn pass(seconds: u64) {
     for _ in 0..seconds {
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -76,13 +76,22 @@ pub async fn pass(seconds: u64) {
     }
 }
 
-/// Let everybody handle what has been sent and what is due.
+/// Let everybody handle what has been sent within the process and what is due:
+/// each round lets every task that can go on do so. The kernel may take longer to
+/// deliver; what must have come over a socket is waited for with `busy_until`.
 pub async fn settle() {
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_micros(250));
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Wait without letting the runtime go idle. `WAIT` is real time here: the
+/// paused clock would never end a test that is stuck.
+pub async fn busy_until(mut reached: impl AsyncFnMut() -> bool) {
+    let since = Instant::now();
+    while !reached().await {
+        assert!(since.elapsed() < WAIT, "stuck");
+        tokio::task::yield_now().await;
     }
 }
 
@@ -353,7 +362,8 @@ async fn serve_one_request(
     });
     // A late ping does not make the next ones come faster.
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    ping.tick().await;
+    // Before anything is awaited: on the test's only thread, the multiplexer then
+    // sees the end of the handshake and the refusal together, however late.
     match on_accept {
         OnAccept::Flood => loop {
             ws.send(Message::Ping("flood".into())).await.ok()?;

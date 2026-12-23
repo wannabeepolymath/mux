@@ -2128,8 +2128,8 @@ mod warm_slot_tests {
     use super::*;
     use crate::backend::circuit::CircuitBreaker;
     use crate::test_support::{
-        FakeBackend, Logs, Mux, OnAccept, Seen, TestClient, WAIT, hold_clock, settle,
-        spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
+        FakeBackend, Logs, Mux, OnAccept, Seen, TestClient, WAIT, busy_until, hold_clock,
+        settle, spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
     };
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -3398,13 +3398,14 @@ mod warm_slot_tests {
         }
     }
 
-    /// On a clock held by `hold_clock`.
-    async fn wait_for_state(mux: &Mux, state: &str) {
-        let since = Instant::now();
-        while mux.health().await.backends[0].state != state {
-            assert!(since.elapsed() < WAIT, "not {state} in time");
+    /// On a clock held by `hold_clock`, which goes on by `step` at a time.
+    async fn wait_for_state(mux: &Mux, state: &str, step: Duration) {
+        busy_until(async || {
+            advance(step).await;
             settle().await;
-        }
+            mux.health().await.backends[0].state == state
+        })
+        .await;
     }
 
     /// The backoff counts from the end of the drain, not from the loss.
@@ -3413,34 +3414,32 @@ mod warm_slot_tests {
         const DRAIN: Duration = Duration::from_secs(5);
         hold_clock();
         let backend = spawn_lingering_backend().await;
-        let mux = Mux::over_with(vec![backend], |c| c.drain_timeout = DRAIN).await;
+        let mux = Mux::over_with(vec![backend], |c| {
+            c.drain_timeout = DRAIN;
+            // The clock goes on while the kernel delivers the handshake.
+            c.connect_timeout = 6 * WAIT;
+        })
+        .await;
         let accepted = || mux.backends[0].seen.lock().unwrap().accepted.len();
-        settle().await;
-        advance(20 * MS).await;
-        wait_for_state(&mux, "ready").await;
+        wait_for_state(&mux, "ready", MS).await;
 
         mux.release("lose");
         advance(MS).await;
-        wait_for_state(&mux, "draining").await;
+        wait_for_state(&mux, "draining", Duration::ZERO).await;
         advance(DRAIN - 2 * MS).await;
         settle().await;
         assert_eq!(mux.health().await.backends[0].state, "draining");
         assert_eq!(accepted(), 1, "connected before the end of the drain");
 
         advance(4 * MS).await;
-        wait_for_state(&mux, "connecting").await;
+        wait_for_state(&mux, "connecting", Duration::ZERO).await;
         advance(BACKOFFS[0] - 5 * MS).await;
         settle().await;
         assert_eq!(accepted(), 1, "no backoff after the drain");
         // The rest of the longest first backoff.
         advance(60 * MS).await;
-        let since = Instant::now();
-        while accepted() < 2 {
-            assert!(since.elapsed() < WAIT, "not reconnected in time");
-            settle().await;
-        }
-        advance(20 * MS).await;
-        wait_for_state(&mux, "ready").await;
+        busy_until(async || accepted() == 2).await;
+        wait_for_state(&mux, "ready", MS).await;
         assert_eq!(mux.health().await.backends[0].circuit, "closed");
         assert_no_penalty(&mux).await;
     }

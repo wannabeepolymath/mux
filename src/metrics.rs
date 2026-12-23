@@ -210,37 +210,60 @@ mod tests {
     use super::*;
     use crate::backend::state::BackendState;
     use crate::types::BackendId;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::test_support::WAIT;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{TryRecvError, channel};
+    use std::time::Instant;
 
-    /// Scrapes as fast as possible while the state changes as fast as possible.
+    /// Scrapes as fast as possible while the state changes as fast as possible,
+    /// until it has changed during enough of the scrapes.
     #[test]
     fn scrape_during_a_state_change_shows_exactly_one_state() {
+        const ENOUGH: usize = 200;
         let metrics = Metrics::new().unwrap();
         let mut backend = BackendConn::new(BackendId(0), "127.0.0.1:1".parse().unwrap(), 1);
+        backend.state = BackendState::Busy;
         metrics.set_backend_state(&backend);
-        let done = AtomicBool::new(false);
-        let odd = std::thread::scope(|threads| {
+        let changes = AtomicUsize::new(0);
+        // Dropped when the scrapes end, also by a panic.
+        let (scraping, scrapes_over) = channel::<()>();
+        std::thread::scope(|threads| {
             threads.spawn(|| {
+                let scrapes_over = scrapes_over;
                 let states = [BackendState::Ready, BackendState::Busy];
                 for state in states.into_iter().cycle() {
                     backend.state = state;
                     metrics.set_backend_state(&backend);
-                    if done.load(Ordering::Relaxed) {
+                    changes.fetch_add(1, Ordering::Relaxed);
+                    if scrapes_over.try_recv() == Err(TryRecvError::Disconnected) {
                         break;
                     }
                 }
             });
-            let shown = |_| {
+            let _scraping = scraping;
+            let shown = || {
                 let families = metrics.registry.gather();
                 let mut families = families.iter();
                 let states = families.find(|f| f.get_name() == "mux_backend_state");
                 let series = states.unwrap().get_metric().iter();
-                series.map(|m| m.get_gauge().get_value()).sum::<f64>()
+                let on = series.filter(|m| m.get_gauge().get_value() != 0.0);
+                let state = |m: &prometheus::proto::Metric| {
+                    let label = m.get_label().iter().find(|l| l.get_name() == "state");
+                    label.unwrap().get_value().to_owned()
+                };
+                on.map(state).collect::<Vec<_>>()
             };
-            let odd: Vec<_> = (0..20_000).map(shown).filter(|&on| on != 1.0).collect();
-            done.store(true, Ordering::Relaxed);
-            odd
+            let (since, mut during, mut seen) = (Instant::now(), 0, BTreeSet::new());
+            while during < ENOUGH {
+                assert!(since.elapsed() < WAIT, "changed during {during} scrapes only");
+                let before = changes.load(Ordering::Relaxed);
+                let on = shown();
+                during += usize::from(changes.load(Ordering::Relaxed) != before);
+                assert_eq!(on.len(), 1, "{on:?}, in scrape {during}");
+                seen.extend(on);
+            }
+            assert_eq!(Vec::from_iter(seen), ["busy", "ready"]);
         });
-        assert!(odd.is_empty(), "{} scrapes, e.g. {}", odd.len(), odd[0]);
     }
 }

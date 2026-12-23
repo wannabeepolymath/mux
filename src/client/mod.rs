@@ -333,7 +333,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use crate::shutdown::{ShutdownPhase, run_shutdown};
-    use crate::test_support::{WAIT, hold_clock, pass, settle};
+    use crate::test_support::{WAIT, pass, settle};
 
     /// The server's write side is shut down while the client stays connected
     /// and silent, so only the failed write can end the connection.
@@ -451,8 +451,8 @@ mod tests {
 
     type Client = WebSocketStream<DuplexStream>;
 
-    /// The multiplexer's end of a connection, on a clock that only the test
-    /// moves.
+    /// The multiplexer's end of a connection. All of it is in this process, so the
+    /// paused clock moves by itself only if nobody has anything left to do.
     struct Handled {
         /// Only for `shut_down`: the connection ends with the last real sender.
         dispatch_tx: mpsc::WeakSender<DispatchEvent>,
@@ -470,7 +470,6 @@ mod tests {
         }
 
         async fn connect_over(pipe: usize) -> (Self, Client) {
-            hold_clock();
             let (client, server) = tokio::io::duplex(pipe);
             let (client, ws) = tokio::join!(
                 WebSocketStream::from_raw_socket(client, Role::Client, None),
@@ -1068,24 +1067,33 @@ mod tests {
             let req = conn.start(&mut client).await;
             queue_frames(&req);
             let (drained, signal, shutdown) = conn.shut_down().await;
-            let (mut drained, mut signal) = (Some(drained), Some(signal));
-            for now in (0..end_at).step_by(100) {
-                if drained_at == Some(now) {
-                    drained.take().unwrap().send(()).unwrap();
+            let send_at = async |at: Option<u64>, mut tx: oneshot::Sender<()>| match at {
+                Some(at) => {
+                    tokio::time::sleep(Duration::from_millis(at)).await;
+                    tx.send(()).unwrap();
                 }
-                if signal_at == Some(now) {
-                    signal.take().unwrap().send(()).unwrap();
+                None => tx.closed().await,
+            };
+            // It handles the force-cancel, if there is one.
+            let dispatcher = async {
+                while let Some(event) = conn.dispatch_rx.recv().await {
+                    use DispatchEvent::{ForceCancelAll, QueryHealth};
+                    let expected = matches!(event, ForceCancelAll | QueryHealth(_));
+                    assert!(expected, "{label}: given up");
                 }
-                settle().await;
-                // The dispatcher handles the force-cancel, if there is one.
-                while conn.dispatch_rx.try_recv().is_ok() {}
-                settle().await;
-                assert!(!shutdown.is_finished(), "{label}: ended at {now}");
-                tokio::time::advance(Duration::from_millis(100)).await;
-            }
-            settle().await;
-            assert!(shutdown.is_finished(), "{label}: goes on");
-            let (end, _) = shutdown.await.unwrap();
+            };
+            let others = async {
+                tokio::join!(
+                    dispatcher,
+                    send_at(drained_at, drained),
+                    send_at(signal_at, signal)
+                )
+            };
+            let (end, took) = tokio::select! {
+                end = shutdown => end.unwrap(),
+                _ = others => panic!("{label}: the connection ended"),
+            };
+            assert_eq!(took, Duration::from_millis(end_at), "{label}");
             let why = end.unwrap_err();
             assert!(why.contains("still open: 1"), "{label}: {why}");
             assert_eq!(why.contains("cut short"), drained_at.is_none(), "{why}");

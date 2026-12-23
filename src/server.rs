@@ -191,8 +191,8 @@ mod tests {
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::shutdown::run_shutdown;
     use crate::test_support::{
-        Logs, Mux, OnAccept, StreamResult, TestClient, WAIT, config, hold_clock, pass, settle,
-        spawn_mux, spawn_mux_with, spawn_scripted_backend,
+        Logs, Mux, OnAccept, StreamResult, TestClient, WAIT, busy_until, config, hold_clock, pass,
+        settle, spawn_mux, spawn_mux_with, spawn_scripted_backend,
     };
 
     fn text(word: &str, n: usize) -> String {
@@ -1177,28 +1177,36 @@ mod tests {
         }
     }
 
+    /// Connect, and wait until the multiplexer has accepted that.
+    async fn connect_accepted(mux: &Mux) -> TcpStream {
+        let runtime = tokio::runtime::Handle::current().metrics();
+        let before = runtime.num_alive_tasks();
+        let tcp = TcpStream::connect(mux.addr).await.unwrap();
+        // The new one is for the handshake.
+        busy_until(async || runtime.num_alive_tasks() > before).await;
+        tcp
+    }
+
     #[tokio::test(start_paused = true)]
     async fn connection_without_a_handshake_is_dropped() {
         hold_clock();
         let mux = Mux::spawn_with(config(Vec::new())).await;
-        let tcp = TcpStream::connect(mux.addr).await.unwrap();
-        settle().await;
+        let tcp = connect_accepted(&mux).await;
         pass(HANDSHAKE_TIMEOUT.as_secs() - 1).await;
         tcp.writable().await.unwrap();
         assert!(!is_closed(&tcp));
         pass(2).await;
-        assert!(is_closed(&tcp));
+        busy_until(async || is_closed(&tcp)).await;
     }
 
     /// Accept a client that has sent these bytes, and let time go by before the
     /// task for its handshake first runs. Returns its end, and how many clients
-    /// are connected then.
+    /// are connected, once that one is or has been turned away.
     async fn first_run_after(delay: Duration, sent: &[u8]) -> (TcpStream, i64) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(sent).await.unwrap();
-        settle().await;
         let (dispatch_tx, _dispatch_rx) = mpsc::channel(1);
         let metrics = Arc::new(Metrics::new().unwrap());
         let (_phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
@@ -1219,8 +1227,9 @@ mod tests {
             assert!(futures_util::poll!(&mut server).is_pending());
         }
         tokio::time::advance(delay).await;
-        settle().await;
-        (tcp, metrics.active_connections.get())
+        let connected = || metrics.active_connections.get();
+        busy_until(async || is_closed(&tcp) || connected() == 1).await;
+        (tcp, connected())
     }
 
     #[tokio::test(start_paused = true)]
@@ -1264,8 +1273,7 @@ mod tests {
     async fn slow_handshake_succeeds() {
         hold_clock();
         let mux = Mux::spawn_with(config(Vec::new())).await;
-        let tcp = TcpStream::connect(mux.addr).await.unwrap();
-        settle().await;
+        let tcp = connect_accepted(&mux).await;
         pass(HANDSHAKE_TIMEOUT.as_secs() - 1).await;
         let mut c = TestClient::over(tcp).await;
         // The limit is for the handshake only.
@@ -1305,14 +1313,16 @@ mod tests {
         Arc::get_mut(&mut config).unwrap().max_connections = 1;
         let mux = Mux::spawn_with(config).await;
         let mut only = TestClient::connect(mux.addr).await;
+        let refused = async || {
+            let tcp = TcpStream::connect(mux.addr).await.unwrap();
+            busy_until(async || is_closed(&tcp)).await;
+        };
         for _ in 0..5 {
-            let _ = TcpStream::connect(mux.addr).await.unwrap();
+            refused().await;
         }
-        settle().await;
         assert_eq!(logs.counts("WARN", "refused"), [1]);
         pass(1).await;
-        let _ = TcpStream::connect(mux.addr).await.unwrap();
-        settle().await;
+        refused().await;
         assert_eq!(logs.counts("WARN", "refused"), [1, 5]);
         only.sync().await;
     }

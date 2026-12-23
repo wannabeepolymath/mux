@@ -550,40 +550,41 @@ mod tests {
         }
     }
 
-    /// The backend pings without a pause from before the hand-off on.
+    /// The backend pings without a pause from before the hand-off on: far more
+    /// than an idle connection may send are on their way until the `start` comes.
     #[tokio::test]
     async fn request_beats_a_flood_of_pings() {
-        let (ws, backend) = connection().await;
-        let (mut tx, mut rx) = backend.split();
+        const PINGS: usize = 1000;
+        let ping = || Message::Ping("flood".into());
+        let (ws, mut backend) = connection().await;
+        for _ in 0..PINGS {
+            backend.feed(ping()).await.unwrap();
+        }
+        backend.flush().await.unwrap();
+        arrived(&ws, 7 * PINGS).await;
         let backend = tokio::spawn(async move {
-            let flood = async { while tx.feed(Message::Ping("flood".into())).await.is_ok() {} };
-            let start = async {
-                loop {
-                    let msg = rx.next().await.expect("closed without a start");
-                    if let Message::Text(start) = msg.expect("closed without a start") {
-                        return start;
-                    }
+            let start = loop {
+                match backend.next().await {
+                    // One for each that was read. The multiplexer has to read all
+                    // that are ahead of the `done`, so they must not pile up.
+                    Some(Ok(Message::Pong(_))) => backend.send(ping()).await.unwrap(),
+                    Some(Ok(Message::Text(start))) => break start,
+                    other => panic!("{other:?} instead of the start"),
                 }
             };
-            let start = tokio::select! {
-                _ = flood => panic!("connection lost"),
-                start = start => start,
-            };
-            let queued = r#"{"type":"queued","queue_depth":0}"#;
-            let done = r#"{"type":"done","audio_duration":1.0}"#;
-            let finish = async {
-                tx.send(Message::text(queued)).await.unwrap();
-                tx.send(Message::binary("sample")).await.unwrap();
-                tx.send(Message::text(done)).await.unwrap();
-                tx.close().await.unwrap();
-            };
+            for answer in [
+                Message::text(r#"{"type":"queued","queue_depth":0}"#),
+                Message::binary("sample"),
+                Message::text(r#"{"type":"done","audio_duration":1.0}"#),
+            ] {
+                backend.send(answer).await.unwrap();
+            }
+            backend.close(None).await.unwrap();
             // Read to the end: closing with Pongs unread would send a reset,
             // which can overtake the `done`.
-            tokio::join!(finish, async { while let Some(Ok(_)) = rx.next().await {} });
+            while let Some(Ok(_)) = backend.next().await {}
             start
         });
-        // Far more than an idle connection may send.
-        arrived(&ws, 7 * 1000).await;
         let DispatchEvent::StreamCompleted(result) = report(ws, Some(request())).await else {
             panic!("the request was not taken");
         };

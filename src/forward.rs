@@ -322,7 +322,7 @@ mod tests {
     use super::*;
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::client::router::BinaryRouter;
-    use crate::test_support::{WAIT, request, routed_request, waiting_audio};
+    use crate::test_support::{WAIT, busy_until, request, routed_request, waiting_audio};
     use bytes::Bytes;
     use futures_util::future::poll_immediate;
     use std::cell::Cell;
@@ -332,7 +332,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::sync::Notify;
-    use tokio::task::{consume_budget, yield_now};
+    use tokio::task::consume_budget;
     use tokio::time::advance;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -447,16 +447,6 @@ mod tests {
         /// Wait until the attempt has forwarded `n` chunks.
         async fn forwarded(&self, n: usize) {
             busy_until(async || self.heard() >= n).await;
-        }
-    }
-
-    /// Wait without letting the runtime go idle. `WAIT` is real time here: the
-    /// paused clock would never end a test that is stuck.
-    async fn busy_until(mut reached: impl AsyncFnMut() -> bool) {
-        let since = Instant::now();
-        while !reached().await {
-            assert!(since.elapsed() < WAIT, "stuck");
-            yield_now().await;
         }
     }
 
@@ -671,8 +661,9 @@ mod tests {
         impl Future<Output = (ForwardResult, Duration)>,
     ) {
         let (ws, mut backend) = connection().await;
+        // Far more than the kernel holds, and no more than that takes time.
         let size = if when == When::WritingStart {
-            8 << 20
+            1 << 20
         } else {
             2
         };
