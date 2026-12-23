@@ -7,18 +7,22 @@ This repo contains:
 - `assignment/`: `mock_backend.py` and `test_client.py` used for evaluation, unmodified
 - `scripts/`: graceful-shutdown end-to-end test (`test-graceful-shutdown.sh`, which runs `shutdown_test.py`),
   and `lib.sh`, the start-up and cleanup code it shares with `run-all.sh`
+- `DESIGN.md`: how the multiplexer works, and its trade-offs and known limitations
+- `docs/superpowers/`: dated plans, specs and results, kept as a record
 
 ## Prereqs
 
+- macOS or Linux, with `bash` for the scripts
 - Rust (latest stable) + Cargo
-- Python 3.10+ (3.11+ recommended)
-- `lsof` (or `ss` on Linux), used by the scripts to check which process owns a port
+- Python 3.10+
+- `lsof` (or `ss` on Linux), used by the scripts to check which process owns a port. The
+  `--kill-backend` suite of the harness needs `lsof`
 - `tmux` (optional, only for the one-command runner below)
 
 Python dependency:
 
 ```bash
-python -m pip install -r requirements.txt
+python3 -m pip install -r requirements.txt
 ```
 
 ## Quick start (one command)
@@ -30,6 +34,7 @@ separated and you can detach without killing anything.
 ```bash
 ./run-all.sh                # chaos backends + correctness tests
 ./run-all.sh --calm         # backends without chaos
+./run-all.sh --heterogeneous # some backends slower than others
 ./run-all.sh --all          # full test suite
 ./run-all.sh -- --soak 120  # forward anything after `--` to test_client.py
 ./run-all.sh --no-tmux      # no tmux: test output in this terminal, other logs in .run-logs/
@@ -45,6 +50,9 @@ listening on all of its ports: the workers and the mock health port, then the
 multiplexer's WebSocket and metrics ports. It does not request `/health` or
 `/metrics`. It stops with an error if that process exits or takes too long, or
 if a port it needs is already in use.
+
+The script picks a Python that has the `websockets` module, and installs
+`requirements.txt` if it finds none. Set `PYTHON` to choose the interpreter.
 
 If you'd rather run each piece by hand, the sections below cover that.
 
@@ -66,16 +74,17 @@ From repo root:
 
 ```bash
 # Default: chaos mode ON
-python assignment/mock_backend.py --workers 8 --base-port 9100
+python3 assignment/mock_backend.py --workers 8 --base-port 9100
 
 # Calm mode (no chaos) for initial development
-python assignment/mock_backend.py --workers 8 --base-port 9100 --calm
+python3 assignment/mock_backend.py --workers 8 --base-port 9100 --calm
 
 # Custom chaos rates
-python assignment/mock_backend.py --workers 8 --base-port 9100 --crash-rate 0.15 --hang-rate 0.10
+python3 assignment/mock_backend.py --workers 8 --base-port 9100 --crash-rate 0.15 --hang-rate 0.10
 ```
 
 This starts workers on `9100..9107` and a backend health endpoint on `9099` (mock backend’s own endpoint).
+All workers run in one process.
 
 ## Run: multiplexer
 
@@ -90,15 +99,62 @@ In a separate terminal:
 
 Endpoints:
 - WebSocket: `ws://127.0.0.1:9000/v1/ws/speech`
-- Health: `http://127.0.0.1:9001/health`
+- Health: `http://127.0.0.1:9001/health` (503 while every circuit is open and during a shutdown)
 - Prometheus: `http://127.0.0.1:9001/metrics`
 
 Quick checks:
 
 ```bash
-curl -s http://127.0.0.1:9001/health | python -m json.tool
+curl -s http://127.0.0.1:9001/health | python3 -m json.tool
 curl -s http://127.0.0.1:9001/metrics | head
 ```
+
+### Flags
+
+Only `--backends` is required. `--help` prints the same list.
+
+| Flag | Default | Range | Meaning |
+|---|---|---|---|
+| `--backends` | none | at least one | Backends as `host:port`, comma-separated. See below. |
+| `--bind` | `0.0.0.0` | an IP address | Address that both ports listen on. `127.0.0.1` keeps them on this machine. |
+| `--port` | `9000` | 1 to 65535, or 0 for any free one | Port for client WebSocket connections. |
+| `--metrics-port` | `9001` | 1 to 65535, or 0 for any free one | Port for `/health` and `/metrics`. Must differ from `--port` unless both are 0. |
+| `--hang-timeout-secs` | `5` | 1 to 86400 | Longest time that a backend may send no audio during a request. |
+| `--circuit-threshold` | `3` | 1 or more | Failed requests in a row that open a backend's circuit. |
+| `--circuit-cooldown-secs` | `30` | 1 to 86400 | Time that a circuit stays open before the backend is probed. |
+| `--max-queue-depth` | `64` | 1 to 1000000 | Requests in the global queue. |
+| `--queue-timeout-secs` | `30` | 1 to 86400 | Longest wait in the queue. After that the request ends with an error. A retry waits anew. |
+| `--max-streams-per-conn` | `4` | 1 to 64 | Concurrent streams per client connection. |
+| `--max-connections` | `1024` | 1 or more | Client connections at the same time. One more is closed before the WebSocket handshake. |
+| `--max-retries` | `3` | 0 or more | Retries per request, so the attempts are one more than this. |
+| `--drain-timeout-ms` | `100` | 0 to 86400000 | How long the multiplexer waits for a backend to close a used connection first. 0: it does not wait. |
+| `--connect-timeout-secs` | `3` | 1 to 86400 | Limit for a connect to a backend, from the DNS lookup to the end of the handshake. |
+| `--client-buffer-bytes` | `262144` | 1 or more | Audio buffer per stream. When it is full, the oldest chunks are dropped. |
+| `--shutdown-timeout-secs` | `30` | 1 to 86400 | How long a shutdown waits for running streams before it cancels them. |
+
+A backend is a DNS name, an IPv4 address or an IPv6 address in brackets, always with a port
+from 1 to 65535: `tts-0.example:9100,10.0.0.5:9100,[::1]:9100`. A name is looked up at each
+connect, so it need not resolve at startup.
+
+The multiplexer refuses to start, with a message and exit status 2, if
+
+- `--backends` is missing, or an entry is not a valid `host:port`;
+- the same backend is given twice, also in another spelling (`localhost:9100,LocalHost.:9100`).
+  `localhost` and `127.0.0.1` are not recognised as the same;
+- `--port` and `--metrics-port` are equal and not 0;
+- a value is outside its range.
+
+It exits with status 1 if it cannot open one of its ports.
+
+`RUST_LOG` sets the log level, `info` by default. `RUST_LOG=tts_multiplexer=debug` shows each
+request and client connection.
+
+### Stopping it
+
+Ctrl-C (SIGINT) or SIGTERM starts a graceful shutdown: no new connections or requests, and
+running streams may finish within `--shutdown-timeout-secs`. A second signal ends them at once
+with an error. The exit status is 0 if everything was completed and all clients were
+disconnected, and 1 otherwise.
 
 ## Run tests (Python harness)
 
@@ -111,55 +167,73 @@ URL="ws://127.0.0.1:9000/v1/ws/speech"
 ### Correctness
 
 ```bash
-python assignment/test_client.py "$URL"
+python3 assignment/test_client.py "$URL"
 # or explicitly:
-python assignment/test_client.py "$URL" --correctness
+python3 assignment/test_client.py "$URL" --correctness
 ```
 
 ### Chaos survival (>95% required)
 
 ```bash
-python assignment/test_client.py "$URL" --chaos --requests 200 --concurrency 16
+python3 assignment/test_client.py "$URL" --chaos --requests 200 --concurrency 16
 ```
+
+<!-- MEASURED-RESULTS -->
 
 ### Stream multiplexing
 
 ```bash
-python assignment/test_client.py "$URL" --multiplex
+python3 assignment/test_client.py "$URL" --multiplex
 ```
 
 ### Slow consumer / backpressure
 
 ```bash
-python assignment/test_client.py "$URL" --slow-consumer
+python3 assignment/test_client.py "$URL" --slow-consumer
 ```
 
 ### Soak test (memory stability)
 
 ```bash
 # 10 minutes:
-python assignment/test_client.py "$URL" --soak 600 --concurrency 8
+python3 assignment/test_client.py "$URL" --soak 600 --concurrency 8
 ```
+
+The suite checks the success rate only. Watch the memory of the multiplexer beside it, for
+example with `ps -o rss= -p "$(pgrep -x tts-multiplexer)"`.
 
 ### Backend removal mid-test (circuit-breaker behavior)
 
 ```bash
-python assignment/test_client.py "$URL" --kill-backend 9107
+python3 assignment/test_client.py "$URL" --kill-backend 9107
 ```
+
+The suite sends SIGKILL to every process that `lsof -ti :9107` lists. That is each process with
+a socket on this port, at either end of a connection:
+
+- the mock backend. All its workers run in one process, so all of them end. To lose only one,
+  start that worker by itself: `--workers 7 --base-port 9100` in one process, and
+  `--workers 1 --base-port 9107 --health-port 9098` in another;
+- the multiplexer, if it runs on the same machine under the same user and is connected to the
+  worker at that moment. To test the loss of a backend without this, stop the process of the
+  worker yourself while another suite runs.
 
 ### Performance overhead comparison
 
 Compares TTFC through the multiplexer vs direct-to-backend:
 
 ```bash
-python assignment/test_client.py "$URL" --compare ws://127.0.0.1:9100/v1/ws/speech
+python3 assignment/test_client.py "$URL" --compare ws://127.0.0.1:9100/v1/ws/speech
 ```
 
 ### Full suite
 
 ```bash
-python assignment/test_client.py "$URL" --all
+python3 assignment/test_client.py "$URL" --all
 ```
+
+This runs correctness, multiplexing, chaos, slow consumer and a soak of 120 s. Backend removal
+and the overhead comparison run only if their own flags are given as well.
 
 ## Run Rust unit tests
 
@@ -167,3 +241,36 @@ python assignment/test_client.py "$URL" --all
 cargo test
 ```
 
+They need neither the mock backend nor Python: the tests start what they need on free local ports.
+
+## Run the graceful-shutdown test
+
+```bash
+cargo build --release
+scripts/test-graceful-shutdown.sh
+```
+
+The script does not build. It starts three calm mock backends, and for each case a multiplexer
+and a client. A case passes if the client saw what it should and the multiplexer exited with
+the expected status:
+
+| Case | What happens | Expected | Exit status |
+|---|---|---|---|
+| `clean-drain` | SIGTERM while a stream runs | The stream completes. A new connection and a new `start` are refused. | 0 |
+| `idle` | SIGINT with a client but no stream | The client is disconnected. | 0 |
+| `second-signal` | SIGTERM twice while a stream runs | The stream ends with an error. | 1 |
+| `deadline` | SIGTERM while a stream runs that takes longer than the timeout of 1 s | The stream ends with an error, not before the timeout. | 1 |
+
+In each case the connection has to close with code 1001. The script itself exits with 0 if all
+four cases pass, and with 1 if one fails.
+
+These environment variables change what it uses, for example to run it beside something else:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MUX_BIN` | `target/release/tts-multiplexer` | The binary to test. |
+| `PYTHON` | the first suitable one | The Python interpreter to try first. |
+| `MUX_PORT` | `9000` | Client port of the multiplexer. |
+| `METRICS_PORT` | `9199` | Its health and metrics port. |
+| `BACKEND_BASE_PORT` | `9100` | First of the three backend ports. |
+| `HEALTH_PORT` | `9099` | Health port of the mock backend. |
