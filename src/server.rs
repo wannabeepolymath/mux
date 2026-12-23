@@ -1171,12 +1171,13 @@ mod tests {
         assert!(listener.reuseaddr().unwrap());
     }
 
-    /// Whether the multiplexer has closed this connection, on which it never
-    /// sent anything.
+    /// Whether the multiplexer has closed this connection. Takes nothing that it
+    /// has sent: a test may still want to read that.
     fn is_closed(tcp: &TcpStream) -> bool {
-        match tcp.try_read(&mut [0]) {
-            Ok(n) => n == 0,
-            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        match futures_util::FutureExt::now_or_never(tcp.peek(&mut [0])) {
+            Some(Ok(n)) => n == 0,
+            Some(Err(_)) => true,
+            None => false,
         }
     }
 
