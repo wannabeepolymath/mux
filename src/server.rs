@@ -92,7 +92,9 @@ pub async fn run_server(
     mut phase_rx: watch::Receiver<ShutdownPhase>,
     finish_tx: watch::Sender<()>,
 ) {
-    tracing::info!("WebSocket server listening on {}", config.listen_addr);
+    // Not the configured address: with port 0 the system chose one.
+    let addr = listener.local_addr().unwrap_or(config.listen_addr);
+    tracing::info!("WebSocket server listening on {addr}");
 
     let slots = Arc::new(Semaphore::new(config.max_connections));
     let (mut refusals, mut failures) = (LogLimit::default(), LogLimit::default());
