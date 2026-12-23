@@ -95,7 +95,10 @@ impl Metrics {
         let registry = Registry::new();
 
         let requests_total = IntCounterVec::new(
-            Opts::new("mux_requests_total", "Total requests by terminal status"),
+            Opts::new(
+                "mux_requests_total",
+                "Requests by how they ended, and under retry the attempts that were retried",
+            ),
             &["status"],
         )?;
         registry.register(Box::new(requests_total.clone()))?;
@@ -106,7 +109,7 @@ impl Metrics {
         let ttfc_seconds = Histogram::with_opts(
             HistogramOpts::new(
                 "mux_ttfc_seconds",
-                "Time from a request to its first chunk in seconds, with its wait and retries",
+                "Time from a start to the first chunk of the attempt that succeeded, in seconds",
             )
             .buckets(vec![0.1, 0.25, 0.5, 1.0, 2.5, 5.0]),
         )?;

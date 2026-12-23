@@ -29,7 +29,9 @@ python3 -m pip install -r requirements.txt
 
 `run-all.sh` builds the multiplexer, starts the 8 mock backends, starts the
 multiplexer, and runs the test client — each in its own tmux pane so logs stay
-separated and you can detach without killing anything.
+separated and you can detach without killing anything. The tmux session is
+always named `tts-mux`: a session of that name that already runs is ended first,
+with everything in its panes. `--no-tmux` does not touch it.
 
 ```bash
 ./run-all.sh                # chaos backends + correctness tests
@@ -52,7 +54,8 @@ multiplexer's WebSocket and metrics ports. It does not request `/health` or
 if a port it needs is already in use.
 
 The script picks a Python that has the `websockets` module, and installs
-`requirements.txt` if it finds none. Set `PYTHON` to choose the interpreter.
+`requirements.txt` if it finds none. `PYTHON` names the interpreter to try
+first; another one that has the module is taken before one that lacks it.
 
 If you'd rather run each piece by hand, the sections below cover that.
 
@@ -126,11 +129,11 @@ Only `--backends` is required. `--help` prints the same list.
 | `--queue-timeout-secs` | none | 1 to 86400 | Longest wait in the queue. After that the request ends with an error. A retry waits anew. Without the flag a request waits until a backend takes it. |
 | `--max-streams-per-conn` | `4` | 1 to 64 | Concurrent streams per client connection. |
 | `--max-connections` | `1024` | 1 or more | Client connections at the same time. One more is closed before the WebSocket handshake. |
-| `--max-retries` | `3` | 0 or more | Retries per request, so the attempts are one more than this. |
+| `--max-retries` | `3` | 0 or more | Retries per request after an attempt that failed. A request that a backend gives back before it began does not use one, up to 3 times. |
 | `--drain-timeout-ms` | `100` | 0 to 86400000 | How long the multiplexer waits for a backend to close a used connection first. 0: it does not wait. |
 | `--connect-timeout-secs` | `3` | 1 to 86400 | Limit for a connect to a backend, from the DNS lookup to the end of the handshake. |
-| `--client-buffer-bytes` | `262144` | 1 or more | Audio buffer per stream. When it is full, the oldest chunks are dropped. |
-| `--shutdown-timeout-secs` | `30` | 1 to 86400 | How long a shutdown waits for running streams before it cancels them. |
+| `--client-buffer-bytes` | `262144` | 1 or more | Audio buffer per stream. When it is full, the oldest chunks are dropped. A chunk that is larger than the buffer is kept alone. |
+| `--shutdown-timeout-secs` | `30` | 1 to 86400 | How long a shutdown waits for running streams before it cancels them. The process ends within about one more second. |
 
 A backend is a DNS name, an IPv4 address or an IPv6 address in brackets, always with a port
 from 1 to 65535: `tts-0.example:9100,10.0.0.5:9100,[::1]:9100`. A name is looked up at each
@@ -172,7 +175,7 @@ python3 assignment/test_client.py "$URL"
 python3 assignment/test_client.py "$URL" --correctness
 ```
 
-### Chaos survival (>95% required)
+### Chaos survival (the assignment requires >95%; the harness passes from 95%)
 
 ```bash
 python3 assignment/test_client.py "$URL" --chaos --requests 200 --concurrency 16
@@ -188,8 +191,8 @@ time.
 The gate is not reached reliably, and the reason is in the mock, not in the retries:
 
 - A worker in the `hang` mode (5 % of its connections) sleeps for 300 s after `queued`. The
-  multiplexer gives the attempt up after `--hang-timeout-secs` and retries on another worker, and
-  the client gets its audio. But the worker keeps `active` set until its sleep is over and
+  multiplexer gives the attempt up after `--hang-timeout-secs` and, while the request has a retry
+  left, sends it to another worker, so the client gets its audio. But the worker keeps `active` set until its sleep is over and
   answers every new connection with `Worker busy`, whether or not the old connection is closed.
 - Each hang therefore takes one of the 8 workers away for 300 s. In two runs that recorded the
   state of the workers, all 8 were gone 210 to 240 s after the start, before the first came
@@ -200,8 +203,8 @@ The gate is not reached reliably, and the reason is in the mock, not in the retr
   than that for one of the few workers that are back.
 
 The mock has a way around this that the multiplexer does not use: a worker clears `active` when
-*any* of its connections ends, so a second connection to each worker, opened in advance and left
-idle, would free a hung one.
+any connection ends that it had accepted for a request, not only the one that runs it. A second
+connection to each worker, opened in advance and left idle, would therefore free a hung one.
 That would pass the gate by a bug of the mock and gain nothing with a real backend.
 
 `--queue-timeout-secs 30` makes the result worse (29 to 50.5 % in 8 runs): the harness checks its
@@ -249,6 +252,9 @@ a socket on this port, at either end of a connection:
   worker at that moment. To test the loss of a backend without this, stop the process of the
   worker yourself while another suite runs.
 
+The verdict does not depend on the kill: the suite passes when 26 of the 30 requests after it
+succeed, also when it found no process to kill. Look for its `Killed PID` line.
+
 ### Performance overhead comparison
 
 Compares TTFC through the multiplexer vs direct-to-backend:
@@ -257,8 +263,9 @@ Compares TTFC through the multiplexer vs direct-to-backend:
 python3 assignment/test_client.py "$URL" --compare ws://127.0.0.1:9100/v1/ws/speech
 ```
 
-Start the mock with `--calm --no-jitter` for this suite. It compares the medians of 10 requests
-each, and with jitter the mock draws the delay before the first chunk from 240 to 390 ms, so the
+Start the mock with `--calm --no-jitter` for this suite. It sends 10 requests each way and
+compares the medians of those that succeeded; if one side has none, it prints `SKIP` and still
+passes. With jitter the mock draws the delay before the first chunk from 240 to 390 ms, so the
 difference of the two medians is mostly chance: two runs showed +45 and +53 ms.
 
 **Measured** without jitter, four runs: 306.8 to 307.8 ms direct and 302.4 to 303.4 ms through
@@ -297,7 +304,7 @@ the expected status:
 | `clean-drain` | SIGTERM while a stream runs | The stream completes. A new connection and a new `start` are refused. | 0 |
 | `idle` | SIGINT with a client but no stream | The client is disconnected. | 0 |
 | `second-signal` | SIGTERM twice while a stream runs | The stream ends with an error. | 1 |
-| `deadline` | SIGTERM while a stream runs that takes longer than the timeout of 1 s | The stream ends with an error, not before the timeout. | 1 |
+| `deadline` | SIGTERM while a stream runs that takes longer than the timeout of 1 s | The stream ends with an error, not before the timeout (the script allows 10 % less for its own timing). | 1 |
 
 In each case the connection has to close with code 1001. The script itself exits with 0 if all
 four cases pass, and with 1 if one fails.

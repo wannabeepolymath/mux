@@ -97,7 +97,9 @@ that.
 immediately. The result carries a flag, `draining`, that says whether the connection is still to be
 read to its end. The client gets its `done` or `error`, and a retry goes back into the queue,
 without waiting for that. The backend stays `Draining` until the task sends `DrainEnded`, and only
-that lets it reconnect. `ConnectionLost` works the same way for a connection without a request.
+that lets it reconnect. `ConnectionLost` works the same way for a ready connection without a
+request. A connection lost in its settle window is drained first and then reported as a failed
+connect, with no `DrainEnded` after it.
 
 **Invariant:** `conn.is_some()` if and only if the state is `Ready`. `conn` is the warm slot: the
 sending end of a oneshot channel to the task that owns the socket. `BackendConn::take_for_dispatch`
@@ -123,8 +125,8 @@ always somebody who reads the socket.
    announced. A worker that is busy or restarting completes the handshake, then sends an `error` and
    closes. The window catches that before a request is spent on it. A connection lost here counts as
    a failed connect.
-4. **Idle.** `run_slot` sends `ConnectionEstablished` with the slot and then reads the connection
-   until a request arrives (`watch_idle`). Reading is what answers the Pings of the backend and what
+4. **Idle.** `connect_task` sends `ConnectionEstablished` with the slot, and `run_slot` then reads
+   the connection until a request arrives (`watch_idle`). Reading is what answers the Pings of the backend and what
    notices a close. Anything other than a Ping, a Pong or an ordinary close is a failure, as are
    more than 20 control frames in one second (`MAX_IDLE_FRAMES`).
 5. **Hand-off.** Before the task writes `start`, it looks at the frames that have already arrived
@@ -174,10 +176,11 @@ circuit opens ends the cooldown (`--circuit-cooldown-secs`, default 30 s), so an
 recovers without any traffic.
 
 After the cooldown the circuit is half-open and **one trial** follows. The backend is connected at
-once. If that connect fails, the circuit opens again. If it succeeds, the backend gets the next
+once, or when its old connection is drained if that takes longer. If that connect fails, the circuit opens again. If it succeeds, the backend gets the next
 suitable request ahead of all others, and that request decides: success closes the circuit, failure
 opens it. The backend has only one connection, so only one request is at risk. A request without
-retries left is not chosen for this purpose.
+retries left is not put ahead for this purpose; it can still get that backend by the ordinary
+ranking (section 7).
 
 The connect is the health check that the assignment asks for. The backend protocol has no other one:
 its only endpoint is `/v1/ws/speech`.
@@ -353,15 +356,16 @@ unsent frames of that stream are dropped, its `queued` included.
 | Waiting frames that are not audio | 512 | Close code 1008 |
 | Close handshake | 1 s | the socket is dropped |
 
-The silence counts from the last message, Pong or completed write. A slow client reaches a Ping only
+The silence counts from the last message or Pong of the client, or the last completed write other
+than a Ping. A slow client reaches a Ping only
 after the audio ahead of it, so a write that completes counts as a sign of life. The write limit is
 generous for the same reason: a client that reads at half the speed of playback stays well within
 it.
 
-**Close codes.** 1000: the client closed the connection, by the `close` message or by a Close frame.
-1001: the service ends. 1002: the client broke the WebSocket protocol. 1008: the client was given up
-at one of the limits above. 1009: a message was too large. After its Close frame the multiplexer
-reads on until the client closes, within the 1 s. A socket that is closed with unread input is
+**Close codes.** 1000: the client asked for the end by the `close` message. A Close frame of the
+client is answered with the code that it carries. 1001: the service ends. 1002: the client broke the WebSocket protocol. 1008: the client was given up
+at one of the limits above. 1009: a message was too large. After a Close frame with a code other
+than 1000 the multiplexer reads on until the client closes, within the 1 s. A socket that is closed with unread input is
 reset, and the client could miss the code.
 
 ### 8.2 The router: bounded buffers (`src/client/router.rs`, `buffer.rs`)
@@ -371,7 +375,8 @@ a chunk does not fit, the oldest chunks of that stream are dropped. The task tha
 never waits for a client, so a slow client cannot hold a backend. The cost is that such a client
 misses parts of the audio.
 
-**`queued`, `done` and `error`** are never dropped. They wait in the same buffer as the audio of
+**`queued`, `done` and `error`** are never dropped to make room. (A cancel takes back what its
+stream has not sent yet, and a client that is given up loses all that waits.) They wait in the same buffer as the audio of
 their stream, so each stream arrives in the order in which it was produced, and `done` comes after
 the last chunk. The writer takes one frame from each stream in turn. Frames that name no stream go
 first.
@@ -441,7 +446,8 @@ not answer the query within 2 s, the answer is 503 with a plain text.
 | `mux_backpressure_drops_total` | Audio chunks dropped for slow clients. |
 | `mux_shutdown_force_cancelled_total` | Requests that a shutdown ended at its deadline or at a second signal. |
 
-`mux_ttfc_seconds` is what a client experiences. The TTFC average in `/health` is what a backend
+`mux_ttfc_seconds` is close to what a client experiences: it ends when the chunk is read from the
+backend, not when the client has it, and it has only the requests that succeeded. The TTFC average in `/health` is what a backend
 does: it starts at the written `start` and has no wait in it.
 
 ### 10.3 Log
@@ -460,7 +466,8 @@ The log goes to standard output. `RUST_LOG` sets the filter; the default is `inf
   client could fill the log at the default level.
 
 Lines that can come at any rate are limited to one per second and say how many events they stand
-for: drops (per stream), refused connections, failed accepts. What a peer chose, such as stream ids
+for: drops (per stream, and once more for the rest when the stream ends), refused connections,
+failed accepts. What a peer chose, such as stream ids
 and error texts, is written escaped, so it cannot forge a line or control a terminal. At most 256
 bytes of a backend's text are kept (`MAX_DETAIL_BYTES`). Lines about a backend carry its address as
 it was given on the command line.
@@ -470,7 +477,9 @@ it was given on the command line.
 The first SIGINT or SIGTERM starts it:
 
 1. **Refuse.** The dispatcher is told first: it ends the queued requests with `server shutting down`
-   and rejects every later `start` in the same way. Then `/health` changes to `draining`, and the
+   and rejects every later `start` in the same way (one that repeats a live stream id keeps the
+   error for that, as in section 4). The message to the dispatcher is sent, not awaited: its
+   channel keeps the order, so no `start` after it is admitted. Then `/health` changes to `draining`, and the
    accept loop closes its listener, which frees the port. Whoever sees the shutdown can rely on new
    requests being refused.
 2. **Drain.** Requests in flight go on, with their retries. Connected clients stay connected. The
@@ -546,7 +555,9 @@ clients.
    single chunk that is larger than a buffer is held alone instead of being dropped, so with very
    large chunks (a backend may send up to 16 MiB) the bound is one chunk per buffer. All connections
    together can reach this times `--max-connections`. That flag and `--client-buffer-bytes` lower
-   it.
+   it. The figures are for the audio that waits in the router. Beside it a connection has the
+   frame that is being written, the buffers of the WebSocket and of the socket, and one message
+   of up to 1 MiB that is being read.
 10. **`--queue-timeout-secs` cannot be 0 and `--max-streams-per-conn` cannot exceed 64.** The bound
     of 512 waiting frames relies on both (section 8.2). With a timeout of 0 every `start` could be
     answered twice, and with many more streams a client that reads its replies could be given up.
@@ -587,5 +598,5 @@ clients.
 - **`scripts/test-graceful-shutdown.sh`** checks four shutdowns of the real binary, with what the
   client sees and the exit status.
 
-Measured results of the harness, and why the chaos gate of 95 % is not reached reliably, are in the
-README beside each command.
+Measured results for the chaos, soak and overhead suites, and why the chaos gate of 95 % is not
+reached reliably, are in the README beside their commands.

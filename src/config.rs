@@ -138,8 +138,8 @@ pub struct CliArgs {
     #[arg(long, default_value = "1024", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_connections: u32,
 
-    /// Max retry attempts per request (so total attempts = 1 + max_retries): 0 or
-    /// more
+    /// Max retries per request after an attempt that failed: 0 or more. A request
+    /// that a backend gives back before it began does not use one, up to 3 times
     #[arg(long, default_value = "3")]
     pub max_retries: u32,
 
@@ -154,14 +154,14 @@ pub struct CliArgs {
     #[arg(long, default_value = "3", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub connect_timeout_secs: u64,
 
-    /// Per-stream client-egress buffer size in bytes (drop-oldest at cap): 1 or
-    /// more
+    /// Per-stream client-egress buffer size in bytes (drop-oldest at cap; a chunk
+    /// that is larger is kept alone): 1 or more
     #[arg(long, default_value = "262144", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
     pub client_buffer_bytes: usize,
 
     /// Maximum time in seconds to wait for in-flight streams during graceful
     /// shutdown: 1 to 86400. After this, in-flight streams are force-cancelled and
-    /// the process exits.
+    /// the process exits, within about one more second.
     #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub shutdown_timeout_secs: u64,
 }
