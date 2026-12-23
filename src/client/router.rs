@@ -15,23 +15,24 @@ use super::buffer::{Chunk, StreamBuffer, StreamEvent};
 ///
 /// This also bounds the audio of finished streams: it goes ahead of their
 /// terminal, which still waits then. With the numbers below, 63 of them can be
-/// waiting when the last message is read. The 4 live streams, and 4 that the
-/// messages already read may start, make it 71 stream buffers, or 17.75 MiB
-/// per connection at the default 256 KiB. (A chunk larger than that is
-/// buffered alone.) With the most streams that may be allowed, 64 instead of 4,
-/// it is 191 buffers.
+/// waiting when there is room for a last message. The 4 live streams, 4 that the
+/// messages already read may start, and one that the last message starts when
+/// those have ended, make it 72 stream buffers, or 18 MiB per connection at the
+/// default 256 KiB. (A chunk larger than that is buffered alone.) With the most
+/// streams that may be allowed, 64 instead of 4, it is 192 buffers.
 const PAUSE_READING: usize = 64;
 
 /// With this many waiting frames, not counting audio, a client is given up: it
 /// does not read them.
 ///
-/// A client that reads cannot get here. Its last message is read when at most
-/// 63 frames wait. The dispatcher may have 257 earlier ones ahead of it: 256 in
-/// its channel, one in hand. It answers each of the 258 with one frame at most.
-/// A stream ends without a message only by a terminal of its own: those of the
-/// streams that were live, and of as many started by these messages. That makes
-/// 329 with the default limit of 4 streams, and 449 with 64, the highest that
-/// `--max-streams-per-conn` takes. (95 would be the last to stay below.)
+/// A client that reads cannot get here. There is room for its last message when
+/// at most 63 frames wait. The dispatcher may have 257 earlier ones ahead of it:
+/// 256 in its channel, one in hand. It answers each of the 258 with one frame at
+/// most. A stream ends without a message only by a terminal of its own: those of
+/// the streams that were live, of as many started by the earlier messages, and of
+/// one that the last starts, which may come when all those have ended. That makes
+/// 330 with the default limit of 4 streams, and 450 with 64, the highest that
+/// `--max-streams-per-conn` takes. (94 would be the last to stay below.)
 ///
 /// A queue timeout of 0 would break this: while no backend is free, every
 /// `start` would be answered twice, by its ack and by its error. That is why
