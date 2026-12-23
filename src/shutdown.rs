@@ -20,7 +20,8 @@ pub enum ShutdownPhase {
 }
 
 /// The SIGINT (Ctrl-C) and SIGTERM that arrive from now on. Listened for once
-/// only: what arrives while nobody waits is delivered to the next who does.
+/// only: what arrives while nobody waits is delivered to the next who does, but
+/// several of the same kind may be delivered as one.
 #[cfg(unix)]
 pub fn signals() -> impl Stream<Item = ()> + Send + Unpin + 'static {
     use tokio::signal::unix::{SignalKind, signal};
@@ -182,7 +183,8 @@ pub async fn supervise<const N: usize, F: Future<Output = Result<(), String>>>(
     }
 }
 
-/// Log how the process ends, as its last line, and return its exit status.
+/// Log how the process ends, and return its exit status. Only a task that still
+/// runs may log anything after that.
 pub fn exit_status(end: &Result<(), String>) -> i32 {
     match end {
         Ok(()) => {
