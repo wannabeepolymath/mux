@@ -218,8 +218,9 @@ dropped.
    or sends `error`.
 6. **Reconnect.** The backend is reconnected as soon as its old connection is drained.
 
-A request that waits in the queue for `--queue-timeout-secs` (default 30 s) ends with an `error`.
-The time counts from when it last entered the queue, so each retry has a wait of its own.
+A request waits in the queue until a backend takes it. If `--queue-timeout-secs` is given, it
+ends with an `error` after that time instead. The time counts from when it last entered the
+queue, so each retry has a wait of its own.
 
 The `done` that the client gets is made by the multiplexer. `audio_duration` is the backend's value
 or, if that is missing or makes no sense, computed from the audio bytes. `total_time` runs from the
@@ -274,7 +275,7 @@ failed on are available, it still waits as long as another one is *in rotation*
 The second case covers the short gap that follows every request. As soon as anything fails there,
 the backend is out of rotation and the retry takes what is available. Without this rule, a backend
 that fails quickly is quickly available again and could use up all the retries of a request while a
-healthy backend finishes a long stream. The queue timeout limits the wait.
+healthy backend finishes a long stream. A queue timeout, if one is set, limits the wait.
 
 ## 6. The end of a backend connection
 
@@ -379,7 +380,8 @@ Because these frames cannot be dropped, their number is bounded in two steps:
 
 - From **64** waiting frames on (`PAUSE_READING`), no more messages of this client are read. Its
   replies are the only thing that can grow, and they grow only with its messages.
-- At **512** (`MAX_WAITING`), the client is given up. A client that reads cannot get there. When its
+- At **512** (`MAX_WAITING`), the client is given up. A client that reads does not get there while
+  the dispatcher keeps up. When its
   last message is read, at most 63 frames wait. Up to 257 earlier messages are still on their way
   through the dispatcher (256 in the channel, one in hand), and each of the 258 is answered with one
   frame at most. In addition, one ending each is possible for the live streams, for as many started
@@ -518,11 +520,13 @@ clients.
 
 **Requests**
 
-6. **The default queue timeout equals the patience of the acceptance harness.** Both are 30 s
-   (`timeout` of `send_single_request` in `assignment/test_client.py`). A request that uses up its
-   wait gets an `error`, but the harness has counted it as timed out by then. The timeout is there
-   so that no request waits forever. If clients are to see that error in time,
-   `--queue-timeout-secs` has to be lower than their own limit.
+6. **A queued request waits without a limit of time by default.** The assignment bounds the queue
+   by its depth: the 65th request is refused at once, and the others wait for a backend, for ever
+   if none comes back. A client that will not wait cancels or disconnects, and its request leaves
+   the queue. `--queue-timeout-secs` ends the wait with an `error`; to reach clients in time it has
+   to be lower than their own limit. It is off by default because ending requests during an outage
+   only helps a client that has something better to do than to wait, and in the chaos suite it
+   costs requests that would have been served (README, "Chaos survival").
 7. **A retry starts the audio again.** The client gets the audio of the new attempt from its start,
    after whatever it already got from the failed one, and no message marks the change. The
    assignment allows it (`assignment/README.md`, line 48): "it's OK to restart from the beginning
@@ -546,6 +550,8 @@ clients.
 10. **`--queue-timeout-secs` cannot be 0 and `--max-streams-per-conn` cannot exceed 64.** The bound
     of 512 waiting frames relies on both (section 8.2). With a timeout of 0 every `start` could be
     answered twice, and with many more streams a client that reads its replies could be given up.
+    With a timeout of a few seconds the same can happen to a client whose replies and whose
+    messages in the dispatcher both stay untouched for that long; memory stays bounded.
 11. **A Close frame is not seen while reading is paused.** The same holds for a `cancel` or a
     `close` message. The connection and its streams then live on until the client takes its replies
     or the 30 s of `PAUSE_LIMIT` are over. Reading on would need another bound for what is read.
@@ -581,4 +587,5 @@ clients.
 - **`scripts/test-graceful-shutdown.sh`** checks four shutdowns of the real binary, with what the
   client sees and the exit status.
 
-<!-- MEASURED-RESULTS -->
+Measured results of the harness, and why the chaos gate of 95 % is not reached reliably, are in the
+README beside each command.

@@ -123,7 +123,7 @@ Only `--backends` is required. `--help` prints the same list.
 | `--circuit-threshold` | `3` | 1 or more | Failed requests in a row that open a backend's circuit. |
 | `--circuit-cooldown-secs` | `30` | 1 to 86400 | Time that a circuit stays open before the backend is probed. |
 | `--max-queue-depth` | `64` | 1 to 1000000 | Requests in the global queue. |
-| `--queue-timeout-secs` | `30` | 1 to 86400 | Longest wait in the queue. After that the request ends with an error. A retry waits anew. |
+| `--queue-timeout-secs` | none | 1 to 86400 | Longest wait in the queue. After that the request ends with an error. A retry waits anew. Without the flag a request waits until a backend takes it. |
 | `--max-streams-per-conn` | `4` | 1 to 64 | Concurrent streams per client connection. |
 | `--max-connections` | `1024` | 1 or more | Client connections at the same time. One more is closed before the WebSocket handshake. |
 | `--max-retries` | `3` | 0 or more | Retries per request, so the attempts are one more than this. |
@@ -178,7 +178,35 @@ python3 assignment/test_client.py "$URL" --correctness
 python3 assignment/test_client.py "$URL" --chaos --requests 200 --concurrency 16
 ```
 
-<!-- MEASURED-RESULTS -->
+**Measured:** 8 runs of this command, each against a fresh mock and a fresh multiplexer with
+default settings, succeeded for 43.5 to 87.5 % of the 200 requests, with a median of 71 %. Four
+more runs with a queue timeout of one day, which acts the same, reached 80.5 to 100 %. One of
+the 12 passed the gate of 95 %. No run logged an error or a panic, and the multiplexer ended
+every run with status 0. The numbers are from a development machine that did other work at the
+time.
+
+The gate is not reached reliably, and the reason is in the mock, not in the retries:
+
+- A worker in the `hang` mode (5 % of its connections) sleeps for 300 s after `queued`. The
+  multiplexer gives the attempt up after `--hang-timeout-secs` and retries on another worker, and
+  the client gets its audio. But the worker keeps `active` set until its sleep is over and
+  answers every new connection with `Worker busy`, whether or not the old connection is closed.
+- Each hang therefore takes one of the 8 workers away for 300 s. In two runs that recorded the
+  state of the workers, all 8 were gone 210 to 240 s after the start, before the first came
+  back. A run with few hangs ends first and passes.
+- While no worker is left, requests wait in the queue. The harness counts a request as timed out
+  when a message for it arrives later than 30 s after its `start`, so the 16 requests that wait
+  through the gap fail when they are served at last, and so does every request that waits longer
+  than that for one of the few workers that are back.
+
+The mock has a way around this that the multiplexer does not use: a worker clears `active` when
+*any* of its connections ends, so a second connection to each worker, opened in advance and left
+idle, would free a hung one.
+That would pass the gate by a bug of the mock and gain nothing with a real backend.
+
+`--queue-timeout-secs 30` makes the result worse (29 to 50.5 % in 8 runs): the harness checks its
+timeout only when a message arrives, so an error after 30 s lets each client go on to its next
+request, and the 200 requests are used up while the workers are still gone.
 
 ### Stream multiplexing
 
@@ -201,6 +229,9 @@ python3 assignment/test_client.py "$URL" --soak 600 --concurrency 8
 
 The suite checks the success rate only. Watch the memory of the multiplexer beside it, for
 example with `ps -o rss= -p "$(pgrep -x tts-multiplexer)"`.
+
+**Measured:** `--soak 600` against the calm mock served 2184 requests, all of
+them successfully, while the resident memory of the multiplexer went from 6.4 MB to 10.3 MB.
 
 ### Backend removal mid-test (circuit-breaker behavior)
 
@@ -225,6 +256,13 @@ Compares TTFC through the multiplexer vs direct-to-backend:
 ```bash
 python3 assignment/test_client.py "$URL" --compare ws://127.0.0.1:9100/v1/ws/speech
 ```
+
+Start the mock with `--calm --no-jitter` for this suite. It compares the medians of 10 requests
+each, and with jitter the mock draws the delay before the first chunk from 240 to 390 ms, so the
+difference of the two medians is mostly chance: two runs showed +45 and +53 ms.
+
+**Measured** without jitter, four runs: 306.8 to 307.8 ms direct and 302.4 to 303.4 ms through
+the multiplexer, so it adds no delay that this suite can measure.
 
 ### Full suite
 
