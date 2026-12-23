@@ -105,7 +105,8 @@ impl ForwardResult {
 /// hang timeout after that moment, whatever audio still comes, it ends as
 /// `Cancelled` and drops the connection. The dispatcher holds the sender until the
 /// attempt completes. If it drops it before that, or is gone itself, the attempt
-/// ends like that at once.
+/// ends like that at once, unless it has just ended by itself: then the drain of
+/// its connection comes first, as always.
 ///
 /// Returns as soon as the end is known. The connection comes back if the caller is
 /// to drain it, after it has reported the result. It does not if there is nothing
