@@ -140,8 +140,6 @@ fn killed_worker_is_replaced() {
     mux.wait_healthy(WAIT);
     let old = mux.worker(None);
     assert_eq!(mux.children(), [old]);
-    let group = pgrep(&["-g", &old.to_string()]);
-    assert_eq!(group, [old], "not in its own group");
 
     kill("-9", old);
     let killed = Instant::now();

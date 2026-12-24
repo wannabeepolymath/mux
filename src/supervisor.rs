@@ -3,6 +3,10 @@
 //! which inherits them. A worker that is killed or crashes is replaced, and the
 //! connections made in between wait in the backlog of the sockets. The supervisor
 //! has no connection to a backend, so what kills all who have one spares it.
+//!
+//! A worker ignores SIGINT and SIGTERM. The supervisor writes one byte to its
+//! standard input for each that it receives itself, so one that is sent to both
+//! counts once, and none comes too early.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -10,14 +14,15 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use futures_util::stream::{self, BoxStream, Stream, StreamExt};
+use futures_util::stream::{self, Stream, StreamExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::config::Config;
+use crate::shutdown::signals;
 
 /// Tells a worker the descriptors of its two listening sockets, as `3,4`: the one
 /// for clients, then the one for HTTP. Only a supervisor sets it.
@@ -73,22 +78,23 @@ async fn supervise(config: &Config) -> Result<i32, String> {
             LISTEN_FDS,
             format!("{},{}", fds[0].as_raw_fd(), fds[1].as_raw_fd()),
         )
-        .stdin(Stdio::piped())
-        // A Ctrl-C in a terminal goes to a whole group. The worker is to get it
-        // once, from here.
-        .process_group(0);
+        .stdin(Stdio::piped());
+    // Before the exec, so that there is no moment at which one would end it.
+    let ignore_signals = || {
+        for kind in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: `SIG_IGN` is no handler that could be called.
+            if unsafe { libc::signal(kind, libc::SIG_IGN) } == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: it calls only `signal`, which is safe between fork and exec, and
+    // does not allocate.
+    unsafe { worker.pre_exec(ignore_signals) };
 
     // From before the first worker, so that no signal leaves one behind.
-    let listen = |kind| signal(kind).map_err(failed("install a signal handler"));
-    let mut interrupt = listen(SignalKind::interrupt())?;
-    let mut terminate = listen(SignalKind::terminate())?;
-    let mut next_signal = async || {
-        tokio::select! {
-            _ = interrupt.recv() => libc::SIGINT,
-            _ = terminate.recv() => libc::SIGTERM,
-        }
-    };
-
+    let mut signals = signals();
     let mut shutting_down = false;
     let mut delay = Duration::ZERO;
     loop {
@@ -99,18 +105,17 @@ async fn supervise(config: &Config) -> Result<i32, String> {
                 tracing::info!(pid, "worker started");
                 // The worker takes its end for the end of this process, and
                 // `wait` would close it.
-                let _stdin = child.stdin.take();
+                let mut stdin = child.stdin.take();
                 let status = loop {
                     tokio::select! {
                         status = child.wait() => break status.map_err(failed("wait for the worker"))?,
-                        signal = next_signal() => {
+                        _ = signals.next() => {
                             shutting_down = true;
                             // From now on it is for the worker to refuse clients.
                             fds.clear();
-                            // Nothing if it was reaped, when its pid may be another's.
-                            if let Some(pid) = child.id() {
-                                // SAFETY: `kill` takes no pointers.
-                                unsafe { libc::kill(pid as libc::pid_t, signal) };
+                            if let Some(stdin) = &mut stdin {
+                                // It fails if the worker is gone, which `wait` tells.
+                                let _ = stdin.write_all(b"\n").await;
                             }
                         }
                     }
@@ -130,7 +135,7 @@ async fn supervise(config: &Config) -> Result<i32, String> {
             // The signal first: no worker is started after it.
             biased;
             // There is nothing to drain.
-            _ = next_signal() => return Ok(0),
+            _ = signals.next() => return Ok(0),
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -198,35 +203,33 @@ fn adopt(fd: RawFd) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-/// In a worker: the `signals`, and the end of the supervisor as one more, unless a
-/// signal came before it: that began the shutdown, and a second would cut it short.
-/// `pipe` ends when the supervisor does. It is read on a thread, as the runtime
-/// cannot stop a read of the standard input.
-pub fn or_supervisor_gone(
-    signals: impl Stream<Item = ()> + Send + Unpin + 'static,
+/// In a worker: what the supervisor wants, in place of signals. One item for each
+/// byte in the `pipe`. The end of the pipe is the end of the supervisor. It counts
+/// as an item only if no byte came before it: that began the shutdown, and a second
+/// item would cut it short. The pipe is read on a thread, as the runtime cannot
+/// stop a read of the standard input.
+pub fn orders(
     mut pipe: impl io::Read + Send + 'static,
-) -> BoxStream<'static, ()> {
-    let (gone_tx, gone_rx) = oneshot::channel();
+) -> impl Stream<Item = ()> + Send + Unpin + 'static {
+    let (tx, mut rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        let _ = io::copy(&mut pipe, &mut io::sink());
-        let _ = gone_tx.send(());
-    });
-    stream::unfold((signals, Some(gone_rx)), |(mut signals, gone)| async {
-        match gone {
-            Some(gone) => tokio::select! {
-                biased;
-                signal = signals.next() => signal?,
-                _ = gone => tracing::warn!("the supervisor is gone"),
-            },
-            None => signals.next().await?,
+        let mut ordered = false;
+        while pipe.read_exact(&mut [0]).is_ok() {
+            ordered = true;
+            let _ = tx.send(());
         }
-        Some(((), (signals, None)))
-    })
-    .boxed()
+        if !ordered {
+            tracing::warn!("the supervisor is gone");
+            let _ = tx.send(());
+        }
+    });
+    // It must not end: whoever waits for the next item would take that for one.
+    stream::poll_fn(move |cx| rx.poll_recv(cx)).chain(stream::pending())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::os::fd::IntoRawFd;
 
     use super::*;
@@ -294,16 +297,14 @@ mod tests {
         assert!(error.contains(&not_open.to_string()), "{error}");
     }
 
-    /// It begins a shutdown, but never cuts short one that a signal began.
     #[tokio::test]
-    async fn end_of_the_supervisor_counts_as_a_first_signal_only() {
-        for (sent, seen) in [(0, 1), (1, 1), (2, 2)] {
-            let sent = stream::iter(vec![(); sent]).chain(stream::pending());
-            let mut signals = or_supervisor_gone(sent, io::empty());
-            for _ in 0..seen {
-                signals.next().await.unwrap();
+    async fn each_byte_is_an_order_and_the_end_is_one_only_without_any() {
+        for (bytes, orders_seen) in [(0, 1), (1, 1), (2, 2)] {
+            let mut orders = orders(io::repeat(0).take(bytes));
+            for _ in 0..orders_seen {
+                orders.next().await.unwrap();
             }
-            let more = tokio::time::timeout(Duration::from_millis(50), signals.next());
+            let more = tokio::time::timeout(Duration::from_millis(50), orders.next());
             assert!(more.await.is_err());
         }
     }

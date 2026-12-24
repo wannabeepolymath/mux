@@ -89,12 +89,13 @@ async fn serve(config: Config, inherited: Option<String>) -> ! {
         }
     };
 
-    let signals = signals();
     #[cfg(unix)]
     let signals = match inherited {
-        Some(_) => supervisor::or_supervisor_gone(signals, std::io::stdin()),
-        None => signals.boxed(),
+        Some(_) => supervisor::orders(std::io::stdin()).boxed(),
+        None => signals().boxed(),
     };
+    #[cfg(not(unix))]
+    let signals = signals();
     let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
     let (finish_tx, _) = watch::channel(());
 
