@@ -22,7 +22,8 @@ pub enum BackendState {
     /// `DrainEnded` arrives. The drain itself runs inside the task that owns the
     /// connection — see `forward::drain_close`. An attempt without one (hung,
     /// stopped, or its connection lost during the write of `start`) goes to
-    /// `Disconnected` directly.
+    /// `Disconnected` directly, unless its slot has a standby: then this lasts
+    /// until the standby is closed.
     Draining,
     /// No connection, no in-flight connect. Transient — should immediately
     /// be followed by spawning a connect task (unless circuit is open). After a
