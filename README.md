@@ -126,7 +126,7 @@ Only `--backends` is required. `--help` prints the same list.
 | `--circuit-threshold` | `3` | 1 or more | Failed requests in a row that open a backend's circuit. |
 | `--circuit-cooldown-secs` | `30` | 1 to 86400 | Time that a circuit stays open before the backend is probed. |
 | `--max-queue-depth` | `64` | 1 to 1000000 | Requests in the global queue. |
-| `--queue-timeout-secs` | none | 1 to 86400 | Longest wait in the queue. After that the request ends with an error. A retry waits anew. Without the flag a request waits until a backend takes it. |
+| `--queue-timeout-secs` | none | 1 to 86400 | Longest wait in the queue. After that the request ends with an error. A retry waits anew. Without the flag a request waits until a backend takes it, or until every circuit is open: then it ends with an error at once. |
 | `--max-streams-per-conn` | `4` | 1 to 64 | Concurrent streams per client connection. |
 | `--max-connections` | `1024` | 1 or more | Client connections at the same time. One more is closed before the WebSocket handshake. |
 | `--max-retries` | `3` | 0 or more | Retries per request after an attempt that failed. A request that a backend gives back before it began does not use one, up to 3 times. |

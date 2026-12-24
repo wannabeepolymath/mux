@@ -124,7 +124,8 @@ pub struct CliArgs {
 
     /// Longest time in seconds that a request may wait in the queue for a
     /// backend: 1 to 86400. After that it ends with an error. A retry waits anew.
-    /// Without the flag a request waits until a backend takes it.
+    /// Without the flag a request waits until a backend takes it, or until
+    /// every circuit is open: then it ends with an error at once.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub queue_timeout_secs: Option<u64>,
 

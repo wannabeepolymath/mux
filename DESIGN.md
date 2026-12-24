@@ -547,10 +547,15 @@ clients.
 
 **Requests**
 
-6. **A queued request waits without a limit of time by default.** The assignment bounds the queue
-   by its depth: the 65th request is refused at once, and the others wait for a backend, for ever
-   if none comes back. A client that will not wait cancels or disconnects, and its request leaves
-   the queue. `--queue-timeout-secs` ends the wait with an `error`; to reach clients in time it has
+6. **A queued request waits without a limit of time by default, as long as a backend is in
+   service.** The assignment bounds the queue by its depth: the 65th request is refused at once,
+   and the others wait for a backend. When the last circuit opens, nobody can serve: the queue is
+   emptied with `no backend available: every circuit is open`, and new requests and retries get
+   the same answer at once until a cooldown ends and a probe is under way (`any_can_attempt`,
+   which also decides `unavailable` in `/health`). Without that, clients of a service whose
+   backends are all gone would wait without end. The cost is for a single backend: a request that
+   fails on it three times in a row ends with this error and does not wait for the cooldown. A
+   client that will not wait cancels or disconnects, and its request leaves the queue. `--queue-timeout-secs` ends the wait with an `error`; to reach clients in time it has
    to be lower than their own limit. It is off by default because ending requests during an outage
    only helps a client that has something better to do than to wait, and in the chaos suite it
    cost requests that would have been served, measured before the standby connection existed
