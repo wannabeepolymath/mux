@@ -121,6 +121,9 @@ struct InFlight {
 /// nobody takes would go round forever.
 const MAX_FREE_RETURNS: u32 = 3;
 
+/// The error of a request that is not in flight while every circuit is open.
+const NO_BACKEND: &str = "no backend available: every circuit is open";
+
 // ── Dispatcher actor ────────────────────────────────────────────────────
 
 pub struct Dispatcher {
@@ -306,6 +309,11 @@ impl Dispatcher {
             return;
         }
 
+        if !self.any_can_attempt() {
+            self.reject(key, &req.channel, NO_BACKEND.into());
+            return;
+        }
+
         let channel = req.channel.clone();
         let queue_depth = self.queue.len();
         self.last_admission += 1;
@@ -474,7 +482,8 @@ impl Dispatcher {
 
     /// Count a failed attempt against the backend, and against the request if
     /// its client still waits: that is retried, or ended with an error if it has
-    /// no retries left. Reconnecting the backend is up to the caller.
+    /// no retries left or every circuit is open now. Reconnecting the backend is
+    /// up to the caller.
     fn charge_failure(
         &mut self,
         backend_id: BackendId,
@@ -498,7 +507,7 @@ impl Dispatcher {
 
         if !wanted {
             tracing::debug!(stream = ?request.stream_id.0, "stream already ended, not retrying");
-        } else if request.retries_remaining > 0 {
+        } else if request.retries_remaining > 0 && self.any_can_attempt() {
             self.metrics
                 .requests_total
                 .with_label_values(&["retry"])
@@ -510,7 +519,10 @@ impl Dispatcher {
             self.requeue(request);
         } else {
             let retries = self.config.max_retries;
-            let message = format!("backend unavailable after {retries} retries");
+            let message = match request.retries_remaining {
+                0 => format!("backend unavailable after {retries} retries"),
+                _ => NO_BACKEND.into(),
+            };
             self.fail_request(request.key(), &request.channel, message);
         }
 
@@ -548,6 +560,20 @@ impl Dispatcher {
             let message = format!("not dispatched within {limit:?}");
             self.fail_request(request.key(), &request.channel, message);
         }
+    }
+
+    /// End the requests in the queue if every circuit is open: nobody will take
+    /// them before a cooldown is over, and maybe not then.
+    fn fail_queue_if_none_can_attempt(&mut self) {
+        let requests = self.queue.len();
+        if requests == 0 || self.any_can_attempt() {
+            return;
+        }
+        while let Some(request) = self.queue.remove_at(0) {
+            self.fail_request(request.key(), &request.channel, NO_BACKEND.into());
+        }
+        self.metrics.queue_depth.set(0);
+        tracing::warn!(requests, "every circuit is open: ended the queued requests");
     }
 
     /// Take back a request that the backend cannot have begun: uncharged, or as
@@ -901,7 +927,8 @@ impl Dispatcher {
         self.try_dispatch();
     }
 
-    /// Attempt to match queued requests with available backends.
+    /// Attempt to match queued requests with available backends, and end them if
+    /// every circuit is open. Whatever may open one calls this afterwards.
     ///
     /// An available backend never waits while a request could use it. One that
     /// may not have it is skipped, not waited for: it is a retry that waits for
@@ -941,6 +968,7 @@ impl Dispatcher {
             }
             // Otherwise the next element shifted into our slot.
         }
+        self.fail_queue_if_none_can_attempt();
     }
 
     /// Hand the request to the backend's warm connection. Returns false if that
@@ -1106,6 +1134,12 @@ impl Dispatcher {
         });
     }
 
+    /// Whether any backend may get a connect or a request: not every circuit is
+    /// open. What `/health` calls "ok".
+    fn any_can_attempt(&self) -> bool {
+        self.backends.iter().any(|b| b.circuit.can_attempt())
+    }
+
     /// Build a snapshot of the dispatcher's state for the /health endpoint.
     fn snapshot(&self) -> HealthSnapshot {
         let backends = self
@@ -1126,7 +1160,7 @@ impl Dispatcher {
             })
             .collect();
 
-        let usable = self.backends.iter().any(|b| b.circuit.can_attempt());
+        let usable = self.any_can_attempt();
         HealthSnapshot {
             status: if usable { "ok" } else { UNAVAILABLE },
             backends,
@@ -2134,9 +2168,10 @@ mod warm_slot_tests {
     use super::connect::FAILED_CONNECTS_TO_OPEN;
     use super::*;
     use crate::backend::circuit::CircuitBreaker;
+    use crate::client::router::BinaryRouter;
     use crate::test_support::{
-        FakeBackend, Logs, Mux, OnAccept, Seen, TestClient, WAIT, busy_until, hold_clock, settle,
-        spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
+        FakeBackend, Logs, Mux, OnAccept, Seen, TestClient, WAIT, busy_until, hold_clock,
+        routed_request, settle, spawn_lingering_backend, spawn_scripted_backend, waiting_errors,
     };
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -3742,7 +3777,10 @@ mod warm_slot_tests {
             complete(&mut d, 0, job, ForwardOutcome::SlotLost(failed()));
             assert_eq!(d.backends[0].reconnect_attempt, refusals);
             assert_eq!(d.backends[0].scoring.total_requests, 0);
-            let head = d.queue.peek_at(0).unwrap();
+            let Some(head) = d.queue.peek_at(0) else {
+                assert_eq!(refusals, FAILED_CONNECTS_TO_OPEN);
+                break;
+            };
             assert_eq!(head.retries_remaining, 3);
             let key = head.key();
             d.handle_cancel(key);
@@ -3980,6 +4018,125 @@ mod warm_slot_tests {
         run_one(&mut d, ForwardOutcome::BackendCrashed);
         assert_shown(&d, "open", "circuit_open");
         assert_eq!(cooldowns_ended(&mut d).await, 1);
+    }
+
+    /// Submit a request with retries left, and return what its client is sent.
+    fn submit(d: &mut Dispatcher) -> Arc<BinaryRouter> {
+        let (mut request, client) = routed_request();
+        request.retries_remaining = 3;
+        d.handle_new_request(request);
+        client
+    }
+
+    /// How many requests are queued, by the metric, and how many ended so.
+    fn queued_and(d: &Dispatcher, status: &str) -> (i64, u64) {
+        let ended = d.metrics.requests_total.with_label_values(&[status]);
+        assert_eq!(d.metrics.queue_depth.get(), d.queue.len() as i64);
+        (d.metrics.queue_depth.get(), ended.get())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_requests_end_when_the_last_circuit_opens_and_new_ones_at_once() {
+        for backends in [1, 2] {
+            let (logs, _guard) = Logs::capture();
+            let mut d = dispatcher(backends);
+            // Not over before the last circuit opens.
+            Arc::make_mut(&mut d.config).circuit_cooldown = Duration::from_secs(3600);
+            (0..backends).for_each(|b| d.spawn_connect(BackendId(b)));
+            let clients = [submit(&mut d), submit(&mut d)];
+            while d.snapshot().status == "ok" {
+                assert_eq!(queued_and(&d, "error"), (2, 0));
+                match d.dispatch_rx.recv().await.unwrap() {
+                    DispatchEvent::ConnectionLost {
+                        backend_id,
+                        epoch,
+                        loss,
+                        draining,
+                    } => d.handle_connection_lost(backend_id, epoch, loss, draining),
+                    _ => panic!("not a refused connect"),
+                }
+            }
+            for client in clients {
+                assert_eq!(waiting_errors(&client), [NO_BACKEND]);
+            }
+            assert_eq!(queued_and(&d, "error"), (0, 2));
+
+            assert_eq!(waiting_errors(&submit(&mut d)), [NO_BACKEND]);
+            assert_eq!(queued_and(&d, "error"), (0, 3));
+            assert!(d.live.is_empty());
+            // The new one was refused: it was never in the queue.
+            let emptied = logs.lines("ended the queued requests");
+            assert_eq!(emptied.len(), 1, "{emptied:?}");
+            assert!(emptied[0].contains(" WARN ") && emptied[0].contains("requests=2"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_circuit_ends_nothing_while_the_other_backend_is_only_busy() {
+        let mut d = dispatcher(2);
+        let mut running = announce(&mut d, 1);
+        let first = submit(&mut d);
+        let second = submit(&mut d);
+        for _ in 0..FAILED_CONNECTS_TO_OPEN {
+            lose(&mut d, failed());
+        }
+        assert_shown(&d, "open", "circuit_open");
+        let third = submit(&mut d);
+        advance(Duration::from_secs(3600)).await;
+        assert_eq!(queued_and(&d, "error"), (2, 0));
+        assert_eq!(d.in_flight.len(), 1);
+        for client in [&first, &second, &third] {
+            assert!(waiting_errors(client).is_empty());
+        }
+        for served in 1..=3 {
+            complete(&mut d, 1, running.try_recv().unwrap(), success());
+            assert_eq!(queued_and(&d, "success").1, served);
+            running = announce(&mut d, 1);
+        }
+        assert_eq!(queued_and(&d, "error"), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_waits_for_a_probe_and_ends_if_that_fails() {
+        for reached in [true, false] {
+            let mut d = dispatcher(1);
+            half_open(&mut d);
+            let client = submit(&mut d);
+            assert_eq!(queued_and(&d, "error"), (1, 0));
+            assert!(waiting_errors(&client).is_empty());
+            if reached {
+                let job = announce(&mut d, 0).try_recv().unwrap();
+                complete(&mut d, 0, job, success());
+                assert_eq!(queued_and(&d, "success"), (0, 1));
+            } else {
+                lose(&mut d, failed());
+                assert_eq!(waiting_errors(&client), [NO_BACKEND]);
+                assert_eq!(queued_and(&d, "error"), (0, 1));
+            }
+        }
+    }
+
+    /// A failed request, and a refused one that would come back uncharged.
+    #[tokio::test(start_paused = true)]
+    async fn request_whose_attempt_opens_the_last_circuit_ends_with_retries_left() {
+        for outcome in [
+            ForwardOutcome::BackendCrashed,
+            ForwardOutcome::SlotLost(failed()),
+        ] {
+            let mut d = dispatcher(2);
+            for _ in 0..FAILED_CONNECTS_TO_OPEN {
+                lose(&mut d, failed());
+            }
+            d.backends[1].circuit = CircuitBreaker::new(1);
+            d.backends[1].reconnect_attempt = FAILED_CONNECTS_TO_OPEN - 1;
+            let mut job_rx = announce(&mut d, 1);
+            let client = submit(&mut d);
+            complete(&mut d, 1, job_rx.try_recv().unwrap(), outcome);
+            assert_eq!(waiting_errors(&client), [NO_BACKEND]);
+            assert_eq!(queued_and(&d, "error"), (0, 1));
+            assert_eq!(queued_and(&d, "retry"), (0, 0));
+            assert!(d.live.is_empty());
+        }
     }
 
     /// The hand-off is charged and opens the circuit; the report about the dead
@@ -4261,7 +4418,8 @@ mod queue_wait_tests {
     /// Other events must not put the end off, and each request has its own.
     #[tokio::test(start_paused = true)]
     async fn every_queued_request_ends_when_its_own_time_is_up() {
-        let d = dispatcher(0);
+        let d = dispatcher(1);
+        let _busy = occupy(&d);
         let tx = d.sender();
         tokio::spawn(d.run());
         let begin = Clock::now();
@@ -4283,8 +4441,9 @@ mod queue_wait_tests {
     /// ack and nothing else.
     #[tokio::test(start_paused = true)]
     async fn queued_request_waits_on_when_no_limit_is_set() {
-        let mut d = dispatcher(0);
+        let mut d = dispatcher(1);
         Arc::make_mut(&mut d.config).queue_timeout = None;
+        let _busy = occupy(&d);
         let tx = d.sender();
         tokio::spawn(d.run());
         let (request, client) = watched();
@@ -4311,6 +4470,14 @@ mod queue_wait_tests {
             slot,
         };
         d.dispatch_tx.try_send(ready).ok().unwrap();
+        job_rx
+    }
+
+    /// The same, and a request that keeps it busy for as long as this is held.
+    fn occupy(d: &Dispatcher) -> oneshot::Receiver<SlotJob> {
+        let job_rx = announce(d);
+        let start = DispatchEvent::NewRequest(watched().0);
+        d.dispatch_tx.try_send(start).ok().unwrap();
         job_rx
     }
 
@@ -4346,7 +4513,7 @@ mod queue_wait_tests {
     /// Events that dispatch nothing, and there is always another one waiting.
     #[tokio::test(start_paused = true)]
     async fn overdue_request_ends_however_many_events_are_waiting() {
-        let mut d = dispatcher(0);
+        let mut d = dispatcher(1);
         d.handle_new_request(watched().0);
         advance(LIMIT + TICK / 2).await;
         let tx = d.sender();
