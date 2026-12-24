@@ -97,6 +97,8 @@ impl Mux {
         let (output, writer) = io::pipe().unwrap();
         let process = command
             .env("NO_COLOR", "1")
+            // The ports and the workers are read from lines at this level.
+            .env("RUST_LOG", "info")
             .stdin(Stdio::null())
             .stdout(writer.try_clone().unwrap())
             .stderr(writer)
@@ -260,7 +262,8 @@ async fn mux_with_request(change: impl FnOnce(&mut Command)) -> (Mux, Client, on
     change(&mut command);
     let mux = Mux::spawn(command);
     let url = format!("ws://127.0.0.1:{}/v1/ws/speech", mux.client_port());
-    let (mut client, _) = connect_async(&url).await.unwrap();
+    let connected = tokio::time::timeout(WAIT, connect_async(&url)).await;
+    let (mut client, _) = connected.expect("no handshake").unwrap();
     let start = r#"{"type":"start","stream_id":"a","text":"hello","speaker_id":0}"#;
     client.send(start.into()).await.unwrap();
     let request = tokio::time::timeout(WAIT, taken.recv()).await;
