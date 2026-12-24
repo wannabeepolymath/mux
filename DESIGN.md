@@ -127,8 +127,9 @@ always somebody who reads the socket.
    a failed connect.
 4. **Standby.** While the connection settles, a second one to the same address is opened and
    watched for the same 10 ms (`open_standby`). It never gets a request. Its only purpose is to be
-   closed when the slot ends, see below. If it cannot be opened in 3 tries, the slot goes on
-   without it; that, or losing it later, says nothing about the backend and counts nowhere.
+   closed when the slot ends, see below. If it cannot be opened in 3 tries, or within 500 ms for
+   all of them (`STANDBY_BUDGET`), the slot goes on without it; that, or losing it later, says
+   nothing about the backend and counts nowhere.
    `--no-standby` leaves this step out.
 5. **Idle.** `connect_task` sends `ConnectionEstablished` with the slot, and `run_slot` then reads
    the connection until a request arrives (`watch_idle`). Reading is what answers the Pings of the backend and what
