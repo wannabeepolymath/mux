@@ -2231,6 +2231,10 @@ mod warm_slot_tests {
             (ForwardOutcome::MalformedResponse("x".into()), true, 0),
             (ForwardOutcome::BackendError("x".into()), true, 0),
             (ForwardOutcome::SlotLost(failed()), true, 1),
+            // These only if the slot has a standby.
+            (ForwardOutcome::SlotLost(closed()), true, 0),
+            (ForwardOutcome::BackendHung, true, 0),
+            (ForwardOutcome::Cancelled, false, 0),
         ] {
             let label = format!("{outcome:?}");
             let mut d = dispatcher(1);

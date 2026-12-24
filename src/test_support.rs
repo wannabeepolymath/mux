@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -268,6 +269,8 @@ pub struct Seen {
     /// The text of every `start` received.
     pub texts: Vec<String>,
     pub pongs: usize,
+    /// Connections that the multiplexer closed with a Close before any `start`.
+    pub closes: usize,
     /// Connections that the multiplexer closed or dropped while the backend,
     /// waiting at a gate, was not done with the request.
     pub cut_short: usize,
@@ -290,6 +293,12 @@ impl FakeBackend {
         };
         let in_time = tokio::time::timeout(WAIT, poll).await;
         in_time.expect("backend did not see it in time");
+    }
+
+    /// Open a gate, see `spawn_scripted_backend`.
+    pub fn release(&self, gate: &str) {
+        let mut seen = self.seen.lock().unwrap();
+        seen.released.insert(gate.to_owned());
     }
 
     /// The time between one connection attempt and the next.
@@ -416,6 +425,7 @@ async fn serve_one_request(
                 }
             }
             Message::Pong(_) => seen.lock().unwrap().pongs += 1,
+            Message::Close(_) if !closed => seen.lock().unwrap().closes += 1,
             _ => {}
         }
     };
@@ -557,8 +567,7 @@ impl Mux {
     /// Open the gate on every backend: "until:x" waits for `release("x")`.
     pub fn release(&self, gate: &str) {
         for backend in &self.backends {
-            let mut seen = backend.seen.lock().unwrap();
-            seen.released.insert(gate.to_owned());
+            backend.release(gate);
         }
     }
 
@@ -791,6 +800,54 @@ pub async fn spawn_lingering_backend() -> FakeBackend {
         }
         #[allow(unreachable_code)]
         Some(())
+    });
+    backend
+}
+
+/// Backend that is busy by the rule of the mock: from a `start` until the end of
+/// any connection that it did not refuse. The text "hang" gets a `queued` and
+/// then nothing for this long, also if the multiplexer closes the connection.
+pub async fn spawn_mock_worker(hang: Duration) -> FakeBackend {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let backend = FakeBackend {
+        addr,
+        seen: seen.clone(),
+    };
+    let busy = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            seen.lock().unwrap().accepted.push(Instant::now());
+            let (seen, busy) = (seen.clone(), busy.clone());
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.ok()?;
+                if busy.load(Ordering::Relaxed) {
+                    let error = json!({"type": "error", "message": "Worker busy"});
+                    ws.send(Message::text(error.to_string())).await.ok()?;
+                    return ws.close(None).await.ok();
+                }
+                match ws.next().await {
+                    Some(Ok(Message::Text(start))) => {
+                        busy.store(true, Ordering::Relaxed);
+                        seen.lock().unwrap().starts += 1;
+                        let queued = json!({"type": "queued", "queue_depth": 0});
+                        let _ = ws.send(Message::text(queued.to_string())).await;
+                        if start.contains("hang") {
+                            tokio::time::sleep(hang).await;
+                        } else {
+                            let _ = ws.send(chunk_of("word")).await;
+                            let done = json!({"type": "done", "audio_duration": 1.0});
+                            let _ = ws.send(Message::text(done.to_string())).await;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) => seen.lock().unwrap().closes += 1,
+                    _ => {}
+                }
+                busy.store(false, Ordering::Relaxed);
+                ws.close(None).await.ok()
+            });
+        }
     });
     backend
 }

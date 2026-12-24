@@ -416,14 +416,15 @@ fn loss_before_start(frame: Option<Result<Message, WsError>>) -> Option<Connecti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::WarmSlot;
     use crate::backend::circuit::CircuitState;
     use crate::backend::connection::MAX_DETAIL_BYTES;
     use crate::backend::state::BackendState;
     use crate::dispatch::{Dispatcher, PendingRequest};
     use crate::metrics::Metrics;
     use crate::test_support::{
-        Mux, OnAccept, TestClient, WAIT, config, request, routed_request, spawn_scripted_backend,
-        waiting_audio,
+        Logs, Mux, OnAccept, TestClient, WAIT, config, request, routed_request, spawn_mock_worker,
+        spawn_scripted_backend, waiting_audio,
     };
     use futures_util::SinkExt;
     use std::collections::HashMap;
@@ -814,10 +815,12 @@ mod tests {
     }
 
     /// The mock refuses with an error, or with a plain close, right after the
-    /// handshake.
+    /// handshake. Nobody accepts the standby, if there is one: that is not waited
+    /// for.
     #[tokio::test]
     async fn refusal_on_connect_is_never_announced() {
-        for message in [Some("Worker unavailable (restarting)"), None] {
+        let error = Some("Worker unavailable (restarting)");
+        for (message, standby) in [(error, false), (None, false), (error, true), (None, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let backend = async {
@@ -829,16 +832,219 @@ mod tests {
                 ws.close(None).await.unwrap();
                 while let Some(Ok(_)) = ws.next().await {}
             };
-            let config = config(vec![addr]);
+            let mut config = config(vec![addr]);
+            let c = Arc::make_mut(&mut config);
+            (c.standby, c.connect_timeout) = (standby, 6 * WAIT);
             let (tx, mut rx) = mpsc::channel(8);
             let name = addr.to_string().parse().unwrap();
             let connect = connect_task(name, one_lookup(), BackendId(0), 7, 0, config, tx);
-            tokio::join!(connect, backend);
+            let both = async { tokio::join!(connect, backend) };
+            let in_time = tokio::time::timeout(WAIT, both).await;
+            in_time.expect("waits for the standby");
             let Some(DispatchEvent::ConnectionLost { loss, .. }) = rx.recv().await else {
                 panic!("announced, {message:?}");
             };
             assert!(matches!(loss, ConnectionLoss::Failed(_)), "{loss:?}");
             assert!(rx.recv().await.is_none());
+        }
+    }
+
+    /// The standby on, and a drain that ends only when the backend closes.
+    fn with_standby(c: &mut Config) {
+        (c.standby, c.drain_timeout) = (true, WAIT);
+    }
+
+    /// The backend is busy until its hang is over, or another connection ends.
+    #[tokio::test]
+    async fn standby_frees_a_backend_that_hangs() {
+        for standby in [true, false] {
+            // The first is longer than any helper waits.
+            let hang = [Duration::from_millis(600), 6 * WAIT][usize::from(standby)];
+            let mux = Mux::over_with(vec![spawn_mock_worker(hang).await], |c| {
+                with_standby(c);
+                c.standby = standby;
+                c.hang_timeout = Duration::from_millis(300);
+                c.max_retries = 0;
+            })
+            .await;
+            mux.all_ready().await;
+            let since = Instant::now();
+            let mut client = TestClient::connect(mux.addr).await;
+            client.start("s1", "hang").await;
+            let s1 = client.finish(1).await.remove("s1").unwrap();
+            assert_eq!(s1.terminal["type"], "error", "{:?}", s1.terminal);
+            mux.all_ready().await;
+            if standby {
+                let seen = mux.backends[0].seen.lock().unwrap();
+                assert_eq!((seen.accepted.len(), seen.closes), (4, 1), "refused");
+            } else {
+                assert!(since.elapsed() >= hang, "not busy: {:?}", since.elapsed());
+            }
+            client.start("s2", "word").await;
+            let s2 = client.finish(1).await.remove("s2").unwrap();
+            assert_eq!(s2.terminal["type"], "done", "{:?}", s2.terminal);
+        }
+    }
+
+    /// Wait until backend 0 is announced ready, and tell the dispatcher.
+    async fn announced(d: &mut Dispatcher) {
+        let ready = next_report(d).await;
+        let DispatchEvent::ConnectionEstablished { epoch, slot, .. } = ready else {
+            panic!("not announced");
+        };
+        d.handle_connection_established(BackendId(0), epoch, slot);
+    }
+
+    /// The backend refuses this many tries to open the standby, for each slot.
+    #[tokio::test]
+    async fn slot_serves_and_is_replaced_with_a_standby_or_without() {
+        for refused in [0, 1, STANDBY_TRIES] {
+            let has_standby = refused < STANDBY_TRIES;
+            let connects = 1 + refused + usize::from(has_standby);
+            let script = move |n| match n % connects {
+                n if (1..=refused).contains(&n) => OnAccept::Refuse("Worker busy"),
+                _ => OnAccept::Serve,
+            };
+            let backend = spawn_scripted_backend(script).await;
+            let mut config = config(vec![backend.addr]);
+            with_standby(Arc::make_mut(&mut config));
+            let mut d = Dispatcher::new(config, Arc::new(Metrics::new().unwrap()));
+            d.spawn_reconnect_if_circuit_allows(BackendId(0));
+            announced(&mut d).await;
+            let seen = || {
+                let seen = backend.seen.lock().unwrap();
+                (seen.accepted.len(), seen.starts, seen.closes)
+            };
+            assert_eq!(seen(), (connects, 0, 0), "{refused} refused");
+
+            d.handle_new_request(request());
+            let DispatchEvent::StreamCompleted(result) = next_report(&mut d).await else {
+                panic!("the request did not end, {refused} refused");
+            };
+            let outcome = &result.outcome;
+            let served = matches!(outcome, ForwardOutcome::Success { .. });
+            assert!(served && result.draining, "{outcome:?}");
+            d.handle_stream_completed(result);
+            let ended = next_report(&mut d).await;
+            let DispatchEvent::DrainEnded { backend_id, epoch } = ended else {
+                panic!("drain did not end, {refused} refused");
+            };
+            // The backend has seen the end of the standby, and no new connect.
+            let closed = usize::from(has_standby);
+            assert_eq!(seen(), (connects, 1, closed), "{refused} refused");
+            d.handle_drain_ended(backend_id, epoch);
+            announced(&mut d).await;
+            assert_eq!(seen(), (2 * connects, 1, closed), "{refused} refused");
+            let b = &d.backends[0];
+            assert_eq!(b.state, BackendState::Ready);
+            assert_eq!(b.reconnect_attempt, 0);
+            assert_eq!(b.circuit.state(), CircuitState::Closed);
+        }
+    }
+
+    #[tokio::test]
+    async fn standby_that_closes_during_a_request_does_not_disturb_it() {
+        let (logs, _guard) = Logs::capture();
+        let script = |n| match n {
+            1 => OnAccept::CloseIdleAt("standby"),
+            _ => OnAccept::Serve,
+        };
+        let mux = Mux::over_with(vec![spawn_scripted_backend(script).await], with_standby).await;
+        mux.all_ready().await;
+        let mut client = TestClient::connect(mux.addr).await;
+        let text = "one until:go two";
+        client.start("s1", text).await;
+        mux.started(text).await;
+        mux.release("standby");
+        let noticed = |_: &_| !logs.lines("standby connection lost").is_empty();
+        mux.backends[0].wait_for(noticed).await;
+        assert_eq!(mux.health().await.backends[0].state, "busy");
+        mux.release("go");
+        let s1 = client.finish(1).await.remove("s1").unwrap();
+        assert_eq!(s1.terminal["type"], "done", "{:?}", s1.terminal);
+        assert_eq!(s1.words, ["one", "two"]);
+        mux.all_ready().await;
+        let seen = mux.backends[0].seen.lock().unwrap();
+        assert_eq!((seen.accepted.len(), seen.starts, seen.closes), (4, 1, 0));
+    }
+
+    /// A slot of backend 0 that is ready, and the reports about it.
+    async fn announced_slot(config: Arc<Config>) -> (WarmSlot, mpsc::Receiver<DispatchEvent>) {
+        let (tx, mut rx) = mpsc::channel(8);
+        let name = config.backend_addrs[0].clone();
+        let task = connect_task(name, one_lookup(), BackendId(0), 7, 0, config, tx);
+        tokio::spawn(task);
+        let Some(DispatchEvent::ConnectionEstablished { slot, .. }) = rx.recv().await else {
+            panic!("not announced");
+        };
+        (slot, rx)
+    }
+
+    /// The connection of the request itself is not drained after these ends.
+    #[tokio::test]
+    async fn hung_or_stopped_attempt_has_a_drain_only_with_a_standby() {
+        for (standby, stopped) in [(true, false), (true, true), (false, false), (false, true)] {
+            let backend = spawn_mock_worker(6 * WAIT).await;
+            let mut config = config(vec![backend.addr]);
+            let c = Arc::make_mut(&mut config);
+            with_standby(c);
+            c.standby = standby;
+            c.hang_timeout = [Duration::from_millis(100), 6 * WAIT][usize::from(stopped)];
+            let (slot, mut rx) = announced_slot(config).await;
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
+            let mut request = request();
+            request.text = "hang".into();
+            assert!(slot.send(SlotJob { request, cancel_rx }).is_ok());
+            backend.wait_for(|seen| seen.starts == 1).await;
+            // Dropping the sender stops the attempt.
+            let _running = (!stopped).then_some(cancel_tx);
+            let Some(DispatchEvent::StreamCompleted(result)) = rx.recv().await else {
+                panic!("the attempt did not end");
+            };
+            match result.outcome {
+                ForwardOutcome::BackendHung => assert!(!stopped),
+                ForwardOutcome::Cancelled => assert!(stopped),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(result.draining, standby);
+            if standby {
+                let ended = rx.recv().await;
+                assert!(matches!(ended, Some(DispatchEvent::DrainEnded { .. })));
+                assert_eq!(backend.seen.lock().unwrap().closes, 1);
+            }
+            assert!(rx.recv().await.is_none(), "one report too many");
+        }
+    }
+
+    /// The dispatcher drops the slot, or its first connection is lost.
+    #[tokio::test]
+    async fn standby_is_answered_while_idle_and_closed_with_an_unused_slot() {
+        for dropped in [true, false] {
+            let script = |n| match n {
+                0 => OnAccept::CloseIdleAt("lose"),
+                _ => OnAccept::PingEvery(Duration::from_millis(60)),
+            };
+            let backend = spawn_scripted_backend(script).await;
+            let mut config = config(vec![backend.addr]);
+            with_standby(Arc::make_mut(&mut config));
+            let (slot, mut rx) = announced_slot(config).await;
+            backend.wait_for(|seen| seen.pongs > 0).await;
+            if dropped {
+                drop(slot);
+            } else {
+                backend.release("lose");
+                let lost = rx.recv().await;
+                let Some(DispatchEvent::ConnectionLost { draining, .. }) = lost else {
+                    panic!("not reported as lost");
+                };
+                assert!(draining);
+                let ended = rx.recv().await;
+                assert!(matches!(ended, Some(DispatchEvent::DrainEnded { .. })));
+            }
+            let end = tokio::time::timeout(WAIT, rx.recv()).await;
+            assert!(end.expect("task stuck").is_none(), "one report too many");
+            let closes = backend.seen.lock().unwrap().closes;
+            assert_eq!(closes, 1 + usize::from(dropped));
         }
     }
 
