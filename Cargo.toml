@@ -16,6 +16,9 @@ axum = "0.8"
 prometheus = "0.13"
 clap = { version = "4", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tower = "0.5"

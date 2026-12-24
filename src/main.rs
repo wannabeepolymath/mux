@@ -8,6 +8,8 @@ mod metrics;
 mod protocol;
 mod server;
 mod shutdown;
+#[cfg(unix)]
+mod supervisor;
 #[cfg(test)]
 mod test_support;
 mod types;
@@ -17,6 +19,8 @@ use std::sync::Arc;
 use clap::Parser;
 use config::{CliArgs, Config};
 use dispatch::Dispatcher;
+#[cfg(unix)]
+use futures_util::StreamExt;
 use metrics::Metrics;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -33,9 +37,11 @@ async fn bind_listeners(config: &Config) -> Result<(TcpListener, TcpListener), S
     ))
 }
 
-#[tokio::main]
-async fn main() {
-    let config = Config::from_cli(CliArgs::parse()).unwrap_or_else(|e| e.exit());
+fn main() {
+    let args = CliArgs::parse();
+    #[cfg(unix)]
+    let supervised = !args.no_supervisor;
+    let config = Config::from_cli(args).unwrap_or_else(|e| e.exit());
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -44,6 +50,20 @@ async fn main() {
         )
         .init();
 
+    #[cfg(unix)]
+    if supervised {
+        match std::env::var_os(supervisor::LISTEN_FDS) {
+            Some(fds) => serve(config, Some(fds.to_string_lossy().into_owned())),
+            None => std::process::exit(supervisor::run(&config)),
+        }
+    }
+    serve(config, None)
+}
+
+/// Run the service in this process until it ends. In a worker, `inherited` says
+/// where the supervisor put the listening sockets.
+#[tokio::main]
+async fn serve(config: Config, inherited: Option<String>) -> ! {
     tracing::info!(?config, "TTS Multiplexer starting");
 
     let config = Arc::new(config);
@@ -56,7 +76,12 @@ async fn main() {
         }
     };
 
-    let (listener, http_listener) = match bind_listeners(&config).await {
+    let listeners = match &inherited {
+        #[cfg(unix)]
+        Some(fds) => supervisor::inherited_listeners(fds),
+        _ => bind_listeners(&config).await,
+    };
+    let (listener, http_listener) = match listeners {
         Ok(listeners) => listeners,
         Err(e) => {
             tracing::error!("{e}");
@@ -65,6 +90,11 @@ async fn main() {
     };
 
     let signals = signals();
+    #[cfg(unix)]
+    let signals = match inherited {
+        Some(_) => supervisor::or_supervisor_gone(signals, std::io::stdin()),
+        None => signals.boxed(),
+    };
     let (phase_tx, phase_rx) = watch::channel(ShutdownPhase::Running);
     let (finish_tx, _) = watch::channel(());
 

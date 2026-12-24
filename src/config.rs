@@ -171,6 +171,12 @@ pub struct CliArgs {
     /// the process exits, within about one more second.
     #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub shutdown_timeout_secs: u64,
+
+    /// Run everything in the one process. Without the flag the process that is
+    /// started only binds the ports and runs the service in a child process, which
+    /// it replaces when that is killed or crashes
+    #[arg(long)]
+    pub no_supervisor: bool,
 }
 
 #[derive(Debug, Clone)]

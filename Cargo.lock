@@ -994,6 +994,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures-util",
+ "libc",
  "prometheus",
  "serde",
  "serde_json",
