@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -65,6 +66,10 @@ fn jitter_pct(center_ms: u64, pct: u64) -> i64 {
 /// straight away; this only has to outlast that.
 const SETTLE_WINDOW: Duration = Duration::from_millis(10);
 
+/// How often it is tried to open the standby of a slot, before the slot goes
+/// without one. A refusal by chance is not repeated so often.
+const STANDBY_TRIES: usize = 3;
+
 /// Most Pings and Pongs an idle connection may send in one second. Keepalives
 /// come seconds apart; this leaves room for a few that a stall held back.
 const MAX_IDLE_FRAMES: u32 = 20;
@@ -86,25 +91,69 @@ const MAX_MESSAGE: usize = 16 << 20;
 /// addresses are tried in the resolver's order, one after the other, until one
 /// completes the handshake; if none does, the error is that of the last.
 async fn open(addr: &BackendAddr, lookup: &Arc<Semaphore>) -> Result<BackendWs, WsError> {
-    let url = format!("ws://{addr}/v1/ws/speech");
-    // No Nagle, for low TTFC.
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE))
-        .max_frame_size(Some(MAX_MESSAGE))
-        .max_write_buffer_size(MAX_WRITE_BUFFER);
     let mut error = io::Error::other("the name has no address").into();
     for address in addresses(addr, lookup).await? {
-        let attempt = async {
-            let tcp = TcpStream::connect(address).await?;
-            tcp.set_nodelay(true)?;
-            client_async_with_config(&url, MaybeTlsStream::Plain(tcp), Some(config)).await
-        };
-        match attempt.await {
-            Ok((ws, _response)) => return Ok(ws),
+        match open_at(addr, address).await {
+            Ok(ws) => return Ok(ws),
             Err(e) => error = e,
         }
     }
     Err(error)
+}
+
+/// Open a connection to the backend `addr` at this one of its addresses.
+async fn open_at(addr: &BackendAddr, address: SocketAddr) -> Result<BackendWs, WsError> {
+    let url = format!("ws://{addr}/v1/ws/speech");
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+        .max_write_buffer_size(MAX_WRITE_BUFFER);
+    let tcp = TcpStream::connect(address).await?;
+    // No Nagle, for low TTFC.
+    tcp.set_nodelay(true)?;
+    let tcp = MaybeTlsStream::Plain(tcp);
+    let (ws, _response) = client_async_with_config(&url, tcp, Some(config)).await?;
+    Ok(ws)
+}
+
+/// Open the standby of a slot whose connection is `primary`, and watch it as long
+/// as that one before it counts as open. None if the slot has to do without.
+///
+/// It goes to the address of `primary`: another one of the same name may be
+/// another worker, and a lookup that hangs would fail the next connect.
+async fn open_standby(
+    addr: &BackendAddr,
+    primary: Option<SocketAddr>,
+    config: &Config,
+) -> Option<BackendWs> {
+    let address = primary.filter(|_| config.standby)?;
+    for _ in 0..STANDBY_TRIES {
+        let attempt = tokio::time::timeout(config.connect_timeout, open_at(addr, address));
+        let error = match attempt.await {
+            Ok(Ok(mut ws)) => {
+                let settle = tokio::time::timeout(SETTLE_WINDOW, watch_idle(&mut ws));
+                match settle.await {
+                    Ok(loss) => format!("{loss:?}"),
+                    Err(_) => return Some(ws),
+                }
+            }
+            Ok(Err(e)) => format!("connect: {e}"),
+            Err(_) => "connect timeout".into(),
+        };
+        tracing::debug!(%addr, error, "standby connection not opened");
+    }
+    None
+}
+
+/// Read the standby, so that its Pings are answered, and drop it if it is lost.
+/// Never ends. Cancel-safe.
+async fn hold_standby(standby: &mut Option<BackendWs>, addr: &BackendAddr) -> Infallible {
+    if let Some(ws) = standby {
+        let loss = watch_idle(ws).await;
+        tracing::debug!(%addr, ?loss, "standby connection lost");
+        *standby = None;
+    }
+    std::future::pending().await
 }
 
 /// Where to connect to for `addr`. Fails at once if an earlier lookup of this
@@ -141,6 +190,13 @@ fn resolve(name: &str) -> io::Result<Vec<SocketAddr>> {
 /// `StreamCompleted` (it did), unless the dispatcher dropped the slot. If that
 /// says that the connection is still to be drained, a `DrainEnded` follows.
 ///
+/// With `Config::standby` it also holds a second connection to the backend, which
+/// never gets a request, and closes it when the slot ends. The mock needs that: a
+/// worker that hangs refuses connects, though the connection of the request was
+/// closed, until the handler of any other connection it has accepted ends. It is
+/// opened while the first one settles, and the slot is announced when that is
+/// over. Losing it, or not getting one, says nothing about the backend.
+///
 /// `attempt` controls the backoff delay (0 = immediate, higher = exponential).
 /// `epoch` is echoed in every report about the connection but `StreamCompleted`,
 /// which needs none: the dispatcher does not replace a connection before that.
@@ -162,17 +218,30 @@ pub async fn connect_task(
 
     let error = match tokio::time::timeout(config.connect_timeout, open(&addr, &lookup)).await {
         Ok(Ok(mut ws)) => {
-            let settle = tokio::time::timeout(SETTLE_WINDOW, watch_idle(&mut ws));
-            let Ok(loss) = settle.await else {
-                let (slot, job_rx) = oneshot::channel();
-                let ready = DispatchEvent::ConnectionEstablished {
-                    backend_id,
-                    epoch,
-                    slot,
-                };
-                let _ = dispatch_tx.send(ready).await;
-                run_slot(ws, job_rx, backend_id, &addr, epoch, &config, dispatch_tx).await;
-                return;
+            let address = match ws.get_ref() {
+                MaybeTlsStream::Plain(tcp) => tcp.peer_addr().ok(),
+                _ => None,
+            };
+            let standby = open_standby(&addr, address, &config);
+            let settle = async { tokio::join!(standby, tokio::time::sleep(SETTLE_WINDOW)).0 };
+            let loss = tokio::select! {
+                biased;
+                // Drops the standby, and so closes it.
+                loss = watch_idle(&mut ws) => loss,
+                standby = settle => {
+                    let (slot, job_rx) = oneshot::channel();
+                    let ready = DispatchEvent::ConnectionEstablished {
+                        backend_id,
+                        epoch,
+                        slot,
+                    };
+                    let _ = dispatch_tx.send(ready).await;
+                    run_slot(
+                        ws, standby, job_rx, backend_id, &addr, epoch, &config, dispatch_tx,
+                    )
+                    .await;
+                    return;
+                }
             };
             forward::drain_close(&mut ws, config.drain_timeout).await;
             // Lost this early, even a plain close counts as a failed connect.
@@ -192,17 +261,64 @@ pub async fn connect_task(
     let _ = dispatch_tx.send(lost).await;
 }
 
-/// Hold a warm connection until it gets a request, and run that; or until it is
-/// lost, and report that.
+/// Run a slot to its end and report that, then drain its connection and close its
+/// standby.
+#[allow(clippy::too_many_arguments)]
 async fn run_slot(
-    mut ws: BackendWs,
-    mut job_rx: oneshot::Receiver<SlotJob>,
+    ws: BackendWs,
+    mut standby: Option<BackendWs>,
+    job_rx: oneshot::Receiver<SlotJob>,
     backend_id: BackendId,
     addr: &BackendAddr,
     epoch: u64,
     config: &Config,
     dispatch_tx: mpsc::Sender<DispatchEvent>,
 ) {
+    let ended = tokio::select! {
+        biased;
+        ended = run_primary(ws, job_rx, backend_id, addr, epoch, config) => ended,
+        never = hold_standby(&mut standby, addr) => match never {},
+    };
+    let (report, ws) = ended.unzip();
+    let ws = ws.flatten();
+    let reported = report.is_some();
+    let draining = ws.is_some() || standby.is_some();
+    // First, so that nobody waits for the drain but the next connect.
+    if let Some(mut report) = report {
+        // A `ConnectionLost` from here always says so.
+        if let DispatchEvent::StreamCompleted(result) = &mut report {
+            result.draining = draining;
+        }
+        let _ = dispatch_tx.send(report).await;
+    }
+    let drain = async {
+        if let Some(mut ws) = ws {
+            forward::drain_close(&mut ws, config.drain_timeout).await;
+        }
+    };
+    let close = async {
+        if let Some(mut ws) = standby {
+            forward::active_close(&mut ws, config.drain_timeout).await;
+        }
+    };
+    tokio::join!(drain, close);
+    if reported && draining {
+        let ended = DispatchEvent::DrainEnded { backend_id, epoch };
+        let _ = dispatch_tx.send(ended).await;
+    }
+}
+
+/// Hold a warm connection until it gets a request, and run that; or until it is
+/// lost. Returns the report of that, and the connection if it is to be drained.
+/// None if the dispatcher dropped the slot: then the connection is closed.
+async fn run_primary(
+    mut ws: BackendWs,
+    mut job_rx: oneshot::Receiver<SlotJob>,
+    backend_id: BackendId,
+    addr: &BackendAddr,
+    epoch: u64,
+    config: &Config,
+) -> Option<(DispatchEvent, Option<BackendWs>)> {
     let (job, loss) = tokio::select! {
         // The request first: a backend that keeps the socket readable must not
         // keep it waiting. A loss that is already visible still beats it.
@@ -211,7 +327,7 @@ async fn run_slot(
             let Ok(job) = job else {
                 // The dispatcher dropped the slot, or is gone itself.
                 forward::active_close(&mut ws, config.drain_timeout).await;
-                return;
+                return None;
             };
             (Some(job), visible_loss(&mut ws).await)
         }
@@ -222,7 +338,7 @@ async fn run_slot(
             (job_rx.try_recv().ok(), Some(loss))
         }
     };
-    let (report, ws) = match (job, loss) {
+    Some(match (job, loss) {
         (Some(SlotJob { request, cancel_rx }), None) => {
             let hang_timeout = config.hang_timeout;
             let attempt =
@@ -248,15 +364,7 @@ async fn run_slot(
             };
             (report, Some(ws))
         }
-    };
-    // First, so that nobody waits for the drain but the next connect.
-    let _ = dispatch_tx.send(report).await;
-    if let Some(mut ws) = ws {
-        forward::drain_close(&mut ws, config.drain_timeout).await;
-        drop(ws);
-        let ended = DispatchEvent::DrainEnded { backend_id, epoch };
-        let _ = dispatch_tx.send(ended).await;
-    }
+    })
 }
 
 /// Read a connection that has no request yet until it is lost. Reading is also
@@ -394,7 +502,7 @@ mod tests {
         let config = config(Vec::new());
         let addr = "127.0.0.1:1".parse().unwrap();
         let (tx, mut rx) = mpsc::channel(8);
-        let run = run_slot(ws, job_rx, BackendId(0), &addr, 7, &config, tx);
+        let run = run_slot(ws, None, job_rx, BackendId(0), &addr, 7, &config, tx);
         tokio::time::timeout(WAIT, run).await.expect("slot stuck");
         // A request that comes too late must bounce, not vanish.
         assert!(slot.is_none_or(|slot| slot.is_closed()));
@@ -494,7 +602,7 @@ mod tests {
         let tx = d.sender();
         tokio::spawn(async move {
             let addr = &config.backend_addrs[0];
-            run_slot(ws, job_rx, BackendId(0), addr, 1, &config, tx).await;
+            run_slot(ws, None, job_rx, BackendId(0), addr, 1, &config, tx).await;
         });
         let shown = |d: &Dispatcher| {
             let b = &d.backends[0];

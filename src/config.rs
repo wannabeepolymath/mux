@@ -154,6 +154,13 @@ pub struct CliArgs {
     #[arg(long, default_value = "3", value_parser = clap::value_parser!(u64).range(1..=DAY))]
     pub connect_timeout_secs: u64,
 
+    /// Keep no standby connections. Without the flag each backend slot keeps a
+    /// second, idle connection, which is closed when the slot's request ends: that
+    /// frees a backend that a hung request would keep busy. The flag is for
+    /// backends that do not accept a second connection
+    #[arg(long)]
+    pub no_standby: bool,
+
     /// Per-stream client-egress buffer size in bytes (drop-oldest at cap; a chunk
     /// that is larger is kept alone): 1 or more
     #[arg(long, default_value = "262144", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
@@ -181,6 +188,8 @@ pub struct Config {
     pub max_retries: u32,
     pub drain_timeout: Duration,
     pub connect_timeout: Duration,
+    /// Whether each backend slot keeps a second connection, see `connect_task`.
+    pub standby: bool,
     pub client_buffer_bytes: usize,
     pub shutdown_timeout: Duration,
 }
@@ -219,6 +228,7 @@ impl Config {
             max_retries: args.max_retries,
             drain_timeout: Duration::from_millis(args.drain_timeout_ms),
             connect_timeout: Duration::from_secs(args.connect_timeout_secs),
+            standby: !args.no_standby,
             client_buffer_bytes: args.client_buffer_bytes,
             shutdown_timeout: Duration::from_secs(args.shutdown_timeout_secs),
         })
@@ -237,6 +247,14 @@ mod tests {
             let config = Config::from_cli(args).unwrap();
             assert_eq!(config.queue_timeout, secs.map(Duration::from_secs));
         }
+    }
+
+    #[test]
+    fn standby_is_on_unless_switched_off() {
+        let backends = ["--backends", "127.0.0.1:9100"];
+        assert!(parse(&backends).unwrap().standby);
+        let off = [&backends[..], &["--no-standby"]].concat();
+        assert!(!parse(&off).unwrap().standby);
     }
 
     #[test]

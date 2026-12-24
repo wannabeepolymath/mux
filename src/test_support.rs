@@ -32,7 +32,9 @@ use crate::types::{BackendId, ConnId, RequestId, StreamId};
 pub const WAIT: Duration = Duration::from_secs(10);
 
 /// The hang and queue timeouts are longer than `WAIT`: a test whose backend is
-/// silent or missing cannot be rescued by them.
+/// silent or missing cannot be rescued by them. No standby connections, unlike on
+/// the command line: the tests script what a fake backend does by the number of
+/// the connection. Those about the standby switch it on.
 pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
     let named = |addr: SocketAddr| addr.to_string().parse().unwrap();
     Arc::new(Config {
@@ -49,6 +51,7 @@ pub fn config(backend_addrs: Vec<SocketAddr>) -> Arc<Config> {
         max_retries: 3,
         drain_timeout: Duration::from_millis(100),
         connect_timeout: Duration::from_secs(3),
+        standby: false,
         client_buffer_bytes: 262144,
         shutdown_timeout: Duration::from_secs(5),
     })

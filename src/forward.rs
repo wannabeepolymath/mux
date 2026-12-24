@@ -47,7 +47,8 @@ pub struct ForwardResult {
     pub request_id: RequestId,
     pub stream_id: StreamId,
     pub outcome: ForwardOutcome,
-    /// The connection is still to be drained. A `DrainEnded` follows.
+    /// The connection is still to be drained, or the standby of its slot to be
+    /// closed. A `DrainEnded` follows.
     pub draining: bool,
     pub channel: ClientChannel,
     pub text: String,

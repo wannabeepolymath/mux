@@ -30,7 +30,8 @@ pub enum DispatchEvent {
     /// the connection still has to be drained, the result says so, and the backend
     /// is Draining until the `DrainEnded`. That is after every end but a hang (the
     /// server is asleep and won't FIN), a stopped attempt, and a connection lost
-    /// during the write of `start`.
+    /// during the write of `start`; and after those too if the slot still had its
+    /// standby, which is closed then.
     StreamCompleted(ForwardResult),
     /// The drain that a `StreamCompleted` or `ConnectionLost` announced is over,
     /// and the connection closed: the backend can reconnect.
