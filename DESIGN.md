@@ -125,16 +125,31 @@ always somebody who reads the socket.
    announced. A worker that is busy or restarting completes the handshake, then sends an `error` and
    closes. The window catches that before a request is spent on it. A connection lost here counts as
    a failed connect.
-4. **Idle.** `connect_task` sends `ConnectionEstablished` with the slot, and `run_slot` then reads
+4. **Standby.** While the connection settles, a second one to the same address is opened and
+   watched for the same 10 ms (`open_standby`). It never gets a request. Its only purpose is to be
+   closed when the slot ends, see below. If it cannot be opened in 3 tries, the slot goes on
+   without it; that, or losing it later, says nothing about the backend and counts nowhere.
+   `--no-standby` leaves this step out.
+5. **Idle.** `connect_task` sends `ConnectionEstablished` with the slot, and `run_slot` then reads
    the connection until a request arrives (`watch_idle`). Reading is what answers the Pings of the backend and what
    notices a close. Anything other than a Ping, a Pong or an ordinary close is a failure, as are
    more than 20 control frames in one second (`MAX_IDLE_FRAMES`).
-5. **Hand-off.** Before the task writes `start`, it looks at the frames that have already arrived
+6. **Hand-off.** Before the task writes `start`, it looks at the frames that have already arrived
    (`visible_loss`). If they show that the connection is lost, the request goes back untouched. If
    the task has already given the connection up, the dispatcher's send fails and the request stays
    with the dispatcher.
-6. **Attempt.** `forward::run_forwarding` runs the one request (section 4).
-7. **Report and drain.** `StreamCompleted` or `ConnectionLost`, then the drain, then `DrainEnded`.
+7. **Attempt.** `forward::run_forwarding` runs the one request (section 4).
+8. **Report and drain.** `StreamCompleted` or `ConnectionLost`, then the drain of the connection
+   and the close of the standby, then `DrainEnded`. The backend is reconnected only after that.
+
+**Why the standby.** A worker of the mock that hangs keeps its busy flag for 300 s and turns every
+new connection away, although the multiplexer has closed the connection of the request. The worker
+clears the flag when the handler of any connection ends that it had admitted, so closing the
+standby makes it take connections again at once. Without it the 8 workers are gone one after the
+other, each for 300 s, and the chaos suite does not reach its 95 % (README, "Chaos survival").
+This relies on that behaviour of the worker. A backend that stays busy until its hang is over is
+not helped, and one that refuses a second connection costs up to 3 failed tries per slot before
+it is used without a standby: `--no-standby` is for that one.
 
 An idle connection that the backend closes after it was ready for at least 1 s (`MIN_READY_TIME`) is
 ordinary recycling: the backend is reconnected at once. A close before that counts as a failed
@@ -178,7 +193,7 @@ recovers without any traffic.
 After the cooldown the circuit is half-open and **one trial** follows. The backend is connected at
 once, or when its old connection is drained if that takes longer. If that connect fails, the circuit opens again. If it succeeds, the backend gets the next
 suitable request ahead of all others, and that request decides: success closes the circuit, failure
-opens it. The backend has only one connection, so only one request is at risk. A request without
+opens it. The backend has only one connection that takes a request, so only one request is at risk. A request without
 retries left is not put ahead for this purpose; it can still get that backend by the ordinary
 ranking (section 7).
 
@@ -292,7 +307,9 @@ backend close first:
 - With a value of 0 there is no wait, and the multiplexer usually closes first.
 
 There is no drain when there is nothing to wait for: the backend hangs, the attempt was stopped, or
-`start` could not be written. The socket is then dropped at once. A warm connection that the
+`start` could not be written. The socket is then dropped at once. The standby of the slot is closed
+with a Close frame in every case (`active_close`), and the backend shows as `Draining` until that
+is done. A warm connection that the
 dispatcher does not want is closed with a Close frame, for which it has 50 ms, and then drained
 (`active_close`).
 
@@ -535,7 +552,8 @@ clients.
    the queue. `--queue-timeout-secs` ends the wait with an `error`; to reach clients in time it has
    to be lower than their own limit. It is off by default because ending requests during an outage
    only helps a client that has something better to do than to wait, and in the chaos suite it
-   costs requests that would have been served (README, "Chaos survival").
+   cost requests that would have been served, measured before the standby connection existed
+   (README, "Chaos survival").
 7. **A retry starts the audio again.** The client gets the audio of the new attempt from its start,
    after whatever it already got from the failed one, and no message marks the change. The
    assignment allows it (`assignment/README.md`, line 48): "it's OK to restart from the beginning
@@ -598,5 +616,5 @@ clients.
 - **`scripts/test-graceful-shutdown.sh`** checks four shutdowns of the real binary, with what the
   client sees and the exit status.
 
-Measured results for the chaos, soak and overhead suites, and why the chaos gate of 95 % is not
-reached reliably, are in the README beside their commands.
+Measured results for the chaos, soak and overhead suites, and what the chaos gate of 95 % depends
+on, are in the README beside their commands.

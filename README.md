@@ -134,6 +134,7 @@ Only `--backends` is required. `--help` prints the same list.
 | `--connect-timeout-secs` | `3` | 1 to 86400 | Limit for a connect to a backend, from the DNS lookup to the end of the handshake. |
 | `--client-buffer-bytes` | `262144` | 1 or more | Audio buffer per stream. When it is full, the oldest chunks are dropped. A chunk that is larger than the buffer is kept alone. |
 | `--shutdown-timeout-secs` | `30` | 1 to 86400 | How long a shutdown waits for running streams before it cancels them. The process ends within about one more second. |
+| `--no-standby` | off | a switch | Without it, each backend slot keeps a second, idle connection to its backend and closes it when the request of the slot has ended. Give it for backends that do not accept a second connection. |
 
 A backend is a DNS name, an IPv4 address or an IPv6 address in brackets, always with a port
 from 1 to 65535: `tts-0.example:9100,10.0.0.5:9100,[::1]:9100`. A name is looked up at each
@@ -181,35 +182,38 @@ python3 assignment/test_client.py "$URL" --correctness
 python3 assignment/test_client.py "$URL" --chaos --requests 200 --concurrency 16
 ```
 
-**Measured:** 8 runs of this command, each against a fresh mock and a fresh multiplexer with
-default settings, succeeded for 43.5 to 87.5 % of the 200 requests, with a median of 71 %. Four
-more runs with a queue timeout of one day, which acts the same, reached 80.5 to 100 %. One of
-the 12 passed the gate of 95 %. No run logged an error or a panic, and the multiplexer ended
+**Measured:** 17 runs of this suite, 16 with this command and one inside `--all`, each against a
+fresh mock with its default chaos and a fresh multiplexer with default settings: 14 runs
+succeeded for all 200 requests and 3 for 199 (99.5 %). Each of the 3 failed requests had used up
+its retries: four attempts in a row met a crash, a hang or a malformed answer. No run logged an
+error or a panic, no worker refused connections at the end of a run, and the multiplexer ended
 every run with status 0. The numbers are from a development machine that did other work at the
 time.
 
-The gate is not reached reliably, and the reason is in the mock, not in the retries:
+What decides the result is the `hang` mode of the mock:
 
-- A worker in the `hang` mode (5 % of its connections) sleeps for 300 s after `queued`. The
-  multiplexer gives the attempt up after `--hang-timeout-secs` and, while the request has a retry
-  left, sends it to another worker, so the client gets its audio. But the worker keeps `active` set until its sleep is over and
-  answers every new connection with `Worker busy`, whether or not the old connection is closed.
-- Each hang therefore takes one of the 8 workers away for 300 s. In two runs that recorded the
-  state of the workers, all 8 were gone 210 to 240 s after the start, before the first came
-  back. A run with few hangs ends first and passes.
-- While no worker is left, requests wait in the queue. The harness counts a request as timed out
-  when a message for it arrives later than 30 s after its `start`, so the 16 requests that wait
-  through the gap fail when they are served at last, and so does every request that waits longer
-  than that for one of the few workers that are back.
+- A worker in this mode (5 % of its connections) sleeps for 300 s after `queued`. The multiplexer
+  gives the attempt up after `--hang-timeout-secs` and sends the request to another worker, so
+  the client gets its audio. But the worker keeps `active` set until its sleep is over and answers
+  every new connection with `Worker busy`, although the connection of the request is closed.
+- Left alone, each hang takes one of the 8 workers away for 300 s, and after 210 to 240 s all 8
+  are gone. Requests then wait in the queue, and the harness counts a request as timed out when a
+  message for it arrives later than 30 s after its `start`. Without the standby connection below,
+  three runs on the same machine reached 75.5, 88 and 91.5 %.
+- A worker clears `active` when the handler of any connection ends that it had admitted, not only
+  the one that runs the request. So each backend slot holds a second connection, the standby: it
+  is opened together with the first, never gets a request, and is closed when the request of the
+  slot has ended. A worker that hangs takes connections again at once (DESIGN.md, section 3.2).
 
-The mock has a way around this that the multiplexer does not use: a worker clears `active` when
-any connection ends that it had accepted for a request, not only the one that runs it. A second
-connection to each worker, opened in advance and left idle, would therefore free a hung one.
-That would pass the gate by a bug of the mock and gain nothing with a real backend.
+The standby relies on that behaviour of the worker. A backend that keeps its busy state until
+the hang is over stays away for that long, as before, and the standby then costs one idle
+connection per backend. `--no-standby` turns it off for backends that do not accept a second
+connection.
 
-`--queue-timeout-secs 30` makes the result worse (29 to 50.5 % in 8 runs): the harness checks its
-timeout only when a message arrives, so an error after 30 s lets each client go on to its next
-request, and the 200 requests are used up while the workers are still gone.
+Measured before the standby existed: `--queue-timeout-secs 30` made the result worse (29 to
+50.5 % in 8 runs). The harness checks its timeout only when a message arrives, so an error after
+30 s lets each client go on to its next request, and the 200 requests were used up while the
+workers were still gone.
 
 ### Stream multiplexing
 
@@ -236,6 +240,11 @@ example with `ps -o rss= -p "$(pgrep -x tts-multiplexer)"`.
 **Measured:** `--soak 600` against the calm mock served 2184 requests, all of
 them successfully, while the resident memory of the multiplexer went from 6.4 MB to 10.3 MB.
 
+`--soak 600` with 16 clients against the mock with its default chaos served 1074 requests, 99.5 %
+of them successfully. The resident memory was 4.9 MB before the first request and then moved
+between 6.3 and 11.0 MB without a trend: it averaged 9.2 MB in the first minute and 10.0 MB in the
+last.
+
 ### Backend removal mid-test (circuit-breaker behavior)
 
 ```bash
@@ -248,9 +257,10 @@ a socket on this port, at either end of a connection:
 - the mock backend. All its workers run in one process, so all of them end. To lose only one,
   start that worker by itself: `--workers 7 --base-port 9100` in one process, and
   `--workers 1 --base-port 9107 --health-port 9098` in another;
-- the multiplexer, if it runs on the same machine under the same user and is connected to the
-  worker at that moment. To test the loss of a backend without this, stop the process of the
-  worker yourself while another suite runs.
+- the multiplexer, if it runs on the same machine under the same user: it keeps warm connections
+  to every worker, so it is nearly always on that list. A run here killed both, and none of the
+  30 requests after it could succeed. To test the loss of a backend without this, stop the
+  process of the worker yourself while another suite runs.
 
 The verdict does not depend on the kill: the suite passes when 26 of the 30 requests after it
 succeed, also when it found no process to kill. Look for its `Killed PID` line.
@@ -266,7 +276,8 @@ python3 assignment/test_client.py "$URL" --compare ws://127.0.0.1:9100/v1/ws/spe
 Start the mock with `--calm --no-jitter` for this suite. It sends 10 requests each way and
 compares the medians of those that succeeded; if one side has none, it prints `SKIP` and still
 passes. With jitter the mock draws the delay before the first chunk from 240 to 390 ms, so the
-difference of the two medians is mostly chance: two runs showed +45 and +53 ms.
+difference of the two medians is mostly chance: two runs showed +45 and +53 ms, and one against
+the mock with its default chaos showed -13.6 ms.
 
 **Measured** without jitter, four runs: 306.8 to 307.8 ms direct and 302.4 to 303.4 ms through
 the multiplexer, so it adds no delay that this suite can measure.
