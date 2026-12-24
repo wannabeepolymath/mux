@@ -121,13 +121,17 @@ async fn supervise(config: &Config) -> Result<i32, String> {
                 let signal = status.signal();
                 tracing::warn!(pid, signal, "worker was ended by a signal; restarting it");
             }
+            // There was no pause yet, so it is the first.
+            Err(e) if delay.is_zero() => return Err(format!("failed to start a worker: {e}")),
             Err(e) => tracing::error!("failed to start a worker: {e}"),
         }
         delay = restart_delay(delay, started.elapsed());
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
+            // The signal first: no worker is started after it.
+            biased;
             // There is nothing to drain.
             _ = next_signal() => return Ok(0),
+            _ = tokio::time::sleep(delay) => {}
         }
     }
 }
