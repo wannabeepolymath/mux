@@ -442,14 +442,15 @@ mod tests {
     use crate::dispatch::{Dispatcher, PendingRequest};
     use crate::metrics::Metrics;
     use crate::test_support::{
-        Logs, Mux, OnAccept, TestClient, WAIT, config, request, routed_request, spawn_mock_worker,
-        spawn_scripted_backend, waiting_audio,
+        Logs, Mux, OnAccept, TestClient, WAIT, busy_until, config, hold_clock, request,
+        routed_request, settle, spawn_mock_worker, spawn_scripted_backend, waiting_audio,
     };
     use futures_util::SinkExt;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::time::advance;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::protocol::Role;
     use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -914,12 +915,13 @@ mod tests {
         d.handle_connection_established(BackendId(0), epoch, slot);
     }
 
-    /// The backend refuses this many tries to open the standby, for each slot.
+    /// The backend refuses this many tries to open the standby, for each slot. The
+    /// third is the last.
     #[tokio::test]
     async fn slot_serves_and_is_replaced_with_a_standby_or_without() {
-        for refused in [0, 1, STANDBY_TRIES] {
-            let has_standby = refused < STANDBY_TRIES;
-            let connects = 1 + refused + usize::from(has_standby);
+        for (refused, connects, has_standby) in
+            [(0, 2, true), (1, 3, true), (2, 4, true), (3, 4, false)]
+        {
             let script = move |n| match n % connects {
                 n if (1..=refused).contains(&n) => OnAccept::Refuse("Worker busy"),
                 _ => OnAccept::Serve,
@@ -959,6 +961,44 @@ mod tests {
             assert_eq!(b.reconnect_attempt, 0);
             assert_eq!(b.circuit.state(), CircuitState::Closed);
         }
+    }
+
+    /// The clock stands still but for what the test lets pass.
+    #[tokio::test(start_paused = true)]
+    async fn slot_does_not_wait_long_for_a_standby_that_gets_no_handshake() {
+        hold_clock();
+        let script = |n| match n % 2 {
+            1 => OnAccept::NoHandshake,
+            _ => OnAccept::Serve,
+        };
+        let backend = spawn_scripted_backend(script).await;
+        let mut config = config(vec![backend.addr]);
+        with_standby(Arc::make_mut(&mut config));
+        let mut d = Dispatcher::new(config, Arc::new(Metrics::new().unwrap()));
+        d.spawn_reconnect_if_circuit_allows(BackendId(0));
+        let accepted = || backend.seen.lock().unwrap().accepted.len();
+        busy_until(async || accepted() == 2).await;
+        advance(Duration::from_millis(490)).await;
+        settle().await;
+        assert!(d.dispatch_rx.is_empty(), "the standby was given up early");
+        advance(Duration::from_millis(20)).await;
+        settle().await;
+        assert!(!d.dispatch_rx.is_empty(), "still waits for the standby");
+        announced(&mut d).await;
+        assert_eq!(accepted(), 2);
+
+        tokio::time::resume();
+        d.handle_new_request(request());
+        let DispatchEvent::StreamCompleted(result) = next_report(&mut d).await else {
+            panic!("the request did not end");
+        };
+        let outcome = &result.outcome;
+        let served = matches!(outcome, ForwardOutcome::Success { .. });
+        assert!(served, "{outcome:?}");
+        d.handle_stream_completed(result);
+        let b = &d.backends[0];
+        assert_eq!(b.reconnect_attempt, 0);
+        assert_eq!(b.circuit.state(), CircuitState::Closed);
     }
 
     #[tokio::test]
@@ -1032,6 +1072,70 @@ mod tests {
                 assert_eq!(backend.seen.lock().unwrap().closes, 1);
             }
             assert!(rx.recv().await.is_none(), "one report too many");
+        }
+    }
+
+    /// The connection of the request takes no `start`, so only the standby is left
+    /// to be closed. Its backend answers the Close when it is read from again.
+    #[tokio::test]
+    async fn drain_after_an_unsent_start_ends_with_the_close_of_the_standby() {
+        let (mut ws, _backend) = connection().await;
+        ws.get_mut().shutdown().await.unwrap();
+        let (standby, mut standby_backend) = connection().await;
+        let (slot, job_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
+        let request = request();
+        assert!(slot.send(SlotJob { request, cancel_rx }).is_ok());
+        let mut config = config(Vec::new());
+        with_standby(Arc::make_mut(&mut config));
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            let addr = "127.0.0.1:1".parse().unwrap();
+            let standby = Some(standby);
+            run_slot(ws, standby, job_rx, BackendId(0), &addr, 7, &config, tx).await;
+        });
+
+        let Some(DispatchEvent::StreamCompleted(result)) = rx.recv().await else {
+            panic!("the attempt did not end");
+        };
+        let ForwardOutcome::SlotLost(ConnectionLoss::Closed(loss)) = &result.outcome else {
+            panic!("{:?}", result.outcome);
+        };
+        assert!(loss.starts_with("send start: "), "{loss}");
+        assert!(result.draining);
+        let close = standby_backend.next().await;
+        assert!(matches!(close, Some(Ok(Message::Close(_)))), "{close:?}");
+        settle().await;
+        assert!(rx.is_empty(), "the standby is not closed yet");
+        assert!(standby_backend.next().await.is_none());
+        drop(standby_backend);
+        let ended = tokio::time::timeout(WAIT, rx.recv()).await.unwrap();
+        assert!(matches!(
+            ended,
+            Some(DispatchEvent::DrainEnded { epoch: 7, .. })
+        ));
+        assert!(rx.recv().await.is_none(), "one report too many");
+    }
+
+    /// Neither backend reads. The clock moves only when everybody waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn dropped_slot_closes_both_connections_at_the_same_time() {
+        let (ws, backend) = connection().await;
+        let (standby, standby_backend) = connection().await;
+        let (slot, job_rx) = oneshot::channel();
+        drop(slot);
+        let config = config(Vec::new());
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let since = tokio::time::Instant::now();
+        let standby = Some(standby);
+        run_slot(ws, standby, job_rx, BackendId(0), &addr, 7, &config, tx).await;
+        let (took, drain) = (since.elapsed(), config.drain_timeout);
+        assert!(took >= drain && took < 2 * drain, "{took:?}");
+        assert!(rx.recv().await.is_none(), "reported");
+        for mut backend in [backend, standby_backend] {
+            let close = backend.next().await;
+            assert!(matches!(close, Some(Ok(Message::Close(_)))), "{close:?}");
         }
     }
 

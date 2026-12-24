@@ -239,6 +239,8 @@ pub fn waiting_audio(router: &Arc<BinaryRouter>) -> Vec<Bytes> {
 pub enum OnAccept {
     /// Stay silent until the `start`, then serve it.
     Serve,
+    /// Take the TCP connection, and never answer the handshake.
+    NoHandshake,
     /// Ping at this interval, as the mock's keepalive does, until the `start`;
     /// then serve it.
     PingEvery(Duration),
@@ -360,6 +362,10 @@ async fn serve_one_request(
     on_accept: OnAccept,
     seen: Arc<Mutex<Seen>>,
 ) -> Option<()> {
+    if matches!(on_accept, OnAccept::NoHandshake) {
+        let _open = tcp;
+        return std::future::pending().await;
+    }
     let mut ws = tokio_tungstenite::accept_async(tcp).await.ok()?;
     let idle_end = async {
         match on_accept {
