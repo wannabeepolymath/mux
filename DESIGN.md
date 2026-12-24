@@ -519,6 +519,41 @@ The last log line gives the reason for status 1. Whoever stops the process shoul
 `--shutdown-timeout-secs` plus about 1 s: up to 500 ms for the force-cancel and 500 ms for the
 clients.
 
+### 10.5 Supervisor and worker (`src/supervisor.rs`)
+
+Unless `--no-supervisor` is given, the process that is started does not serve. It is the
+**supervisor**: it checks the command line, binds the two listening sockets, and starts the same
+executable as its one child, the **worker**, which inherits the sockets and is the service that
+the rest of this document describes. The supervisor has a current-thread runtime, no connection to
+a backend and 1 to 2 MB of resident memory.
+
+- **Restart.** A worker that a signal ends which nobody asked for (SIGKILL, a crash) is replaced:
+  after 100 ms, and after up to 5 s while workers die within 10 s of their start
+  (`restart_delay`). The sockets stay open in the supervisor, so a client that connects in between
+  waits in their backlog and is not refused. The streams that the dead worker ran are lost, and so
+  are its counters and the scores and circuits of the backends. A worker that exits by itself,
+  with any status, is not replaced: the supervisor exits with that status.
+- **Sockets.** The descriptors keep their numbers across exec, and a private environment variable
+  (`TTS_MULTIPLEXER_LISTEN_FDS`) names them. The worker takes one over only after it has checked
+  that it is a listening socket. A port that is taken is reported once by the supervisor, with
+  status 1, as before.
+- **Shutdown.** The worker ignores SIGINT and SIGTERM, from before it runs. For each one that the
+  supervisor receives it writes one byte to the worker's standard input, which is a pipe, and the
+  worker takes the first byte as the first signal of section 10.4 and the second as the second. So
+  a signal that is sent to both processes (`pkill`, Ctrl-C) counts once, and one that comes before
+  the worker is ready is not lost. After the first signal the supervisor starts no worker, closes
+  its copies of the sockets, so that new clients are refused as section 10.4 says, and exits with
+  the worker's status.
+- **A supervisor that is killed.** The pipe ends, and the worker takes that as a first signal: it
+  drains and exits. No worker is left behind that nobody watches.
+
+**Why.** The harness's backend-removal suite sends SIGKILL to every process that has a socket on
+the port of the worker, at either end. That includes the multiplexer, which holds warm connections
+to every worker. In one process the service was gone with the worker; now it is back before the
+suite sends its next request, with the dead worker's circuit opening as intended. The same holds
+for any other sudden end of the process. The cost is a second process, signals that must go to
+the supervisor (a SIGTERM to the worker alone does nothing), and state that a restart loses.
+
 ## 11. Trade-offs and known limitations
 
 **Backends and circuits**
@@ -621,6 +656,11 @@ clients.
   backends: correctness, multiplexing, chaos, slow consumer, soak, backend removal, and overhead.
 - **`scripts/test-graceful-shutdown.sh`** checks four shutdowns of the real binary, with what the
   client sees and the exit status.
+- **`tests/supervisor.rs`** runs the real binary as supervisor and worker: a killed worker is
+  replaced and clients wait meanwhile, signals to one or both processes, a killed supervisor, a
+  port that is taken, and `--no-supervisor`.
 
-Measured results for the chaos, soak and overhead suites, and what the chaos gate of 95 % depends
-on, are in the README beside their commands.
+Measured results for the chaos, soak, backend removal and overhead suites, and what the chaos gate
+of 95 % depends on, are in the README beside their commands. The five performance targets of the
+assignment, with a CPU profile at saturation, are in its section "Performance targets of the
+assignment".

@@ -6,8 +6,11 @@ This repo contains:
 - `src/`: Rust multiplexer (client WebSocket server + backend dispatcher + forwarding + metrics/health)
 - `assignment/`: `mock_backend.py` and `test_client.py` used for evaluation, unmodified
 - `scripts/`: graceful-shutdown end-to-end test (`test-graceful-shutdown.sh`, which runs `shutdown_test.py`),
-  and `lib.sh`, the start-up and cleanup code it shares with `run-all.sh`
+  and `lib.sh`, the start-up and cleanup code it shares with `run-all.sh`; `throughput.py`
+  measures the throughput at saturation
 - `DESIGN.md`: how the multiplexer works, and its trade-offs and known limitations
+- `docs/flamegraph.svg`: CPU profile of the multiplexer at saturation, explained under
+  "Performance targets of the assignment"
 - `docs/superpowers/`: dated plans, specs and results, kept as a record
 
 ## Prereqs
@@ -134,6 +137,7 @@ Only `--backends` is required. `--help` prints the same list.
 | `--connect-timeout-secs` | `3` | 1 to 86400 | Limit for a connect to a backend, from the DNS lookup to the end of the handshake. |
 | `--client-buffer-bytes` | `262144` | 1 or more | Audio buffer per stream. When it is full, the oldest chunks are dropped. A chunk that is larger than the buffer is kept alone. |
 | `--shutdown-timeout-secs` | `30` | 1 to 86400 | How long a shutdown waits for running streams before it cancels them. The process ends within about one more second. |
+| `--no-supervisor` | off | a switch | Run everything in one process. Without it the process that is started only binds the ports and runs the service in a child process, which it replaces when that is killed. |
 | `--no-standby` | off | a switch | Without it, each backend slot keeps a second, idle connection to its backend and closes it when the request of the slot has ended. Give it for backends that do not accept a second connection. |
 
 A backend is a DNS name, an IPv4 address or an IPv6 address in brackets, always with a port
@@ -159,6 +163,20 @@ Ctrl-C (SIGINT) or SIGTERM starts a graceful shutdown: no new connections or req
 running streams may finish within `--shutdown-timeout-secs`. A second signal ends them at once
 with an error. The exit status is 0 if everything was completed and all clients were
 disconnected, and 1 otherwise.
+
+### Two processes
+
+`tts-multiplexer` runs as two processes unless `--no-supervisor` is given: the one that you
+start, the supervisor, holds the two ports and serves nothing, and its child, the worker, is the
+service. If the worker is killed or crashes, the supervisor starts a new one about 100 ms later
+on the same ports. Clients that connect in between wait and are not refused; the streams that
+the old worker ran are lost, and `/metrics` starts again from 0.
+
+- Send signals to the process that you started. A signal to both, as from `pkill tts-multiplexer`
+  or Ctrl-C, counts once. SIGTERM or SIGINT to the worker alone does nothing.
+- SIGKILL to the worker gets a new worker. SIGKILL to the supervisor makes the worker shut down
+  gracefully and exit.
+- Exit statuses, log lines and the timing of a shutdown are the same in both modes.
 
 ## Run tests (Python harness)
 
@@ -188,7 +206,7 @@ succeeded for all 200 requests and 3 for 199 (99.5 %). Each of the 3 failed requ
 its retries: four attempts in a row met a crash, a hang or a malformed answer. No run logged an
 error or a panic, no worker refused connections at the end of a run, and the multiplexer ended
 every run with status 0. The numbers are from a development machine that did other work at the
-time.
+time. Six more runs on the build with the supervisor: 4 at 100 % and 2 at 99.5 %.
 
 What decides the result is the `hang` mode of the mock:
 
@@ -235,15 +253,16 @@ python3 assignment/test_client.py "$URL" --soak 600 --concurrency 8
 ```
 
 The suite checks the success rate only. Watch the memory of the multiplexer beside it, for
-example with `ps -o rss= -p "$(pgrep -x tts-multiplexer)"`.
+example with `ps -o rss= -p "$(pgrep -n -x tts-multiplexer)"`: the newest process of that name is
+the worker.
 
 **Measured:** `--soak 600` against the calm mock served 2184 requests, all of
 them successfully, while the resident memory of the multiplexer went from 6.4 MB to 10.3 MB.
 
-`--soak 600` with 16 clients against the mock with its default chaos served 1074 requests, 99.5 %
-of them successfully. The resident memory was 4.9 MB before the first request and then moved
-between 6.3 and 11.0 MB without a trend: it averaged 9.2 MB in the first minute and 10.0 MB in the
-last.
+`--soak 600` with 16 clients against the mock with its default chaos served 1155 requests, 99.9 %
+of them successfully. The resident memory of the worker process, read every 10 s, moved between
+3.8 and 11.2 MB without a trend: it averaged 7.3 MB in the first minute and 7.3 MB in the last.
+The supervisor stays at 1 to 2 MB.
 
 ### Backend removal mid-test (circuit-breaker behavior)
 
@@ -258,12 +277,19 @@ a socket on this port, at either end of a connection:
   start that worker by itself: `--workers 7 --base-port 9100` in one process, and
   `--workers 1 --base-port 9107 --health-port 9098` in another;
 - the multiplexer, if it runs on the same machine under the same user: it keeps warm connections
-  to every worker, so it is nearly always on that list. A run here killed both, and none of the
-  30 requests after it could succeed. To test the loss of a backend without this, stop the
-  process of the worker yourself while another suite runs.
+  to every worker, so it is nearly always on that list. What is killed is the worker process of
+  the multiplexer (see "Two processes"); the supervisor starts a new one on the same ports while
+  the suite sleeps for its 2 s.
 
 The verdict does not depend on the kill: the suite passes when 26 of the 30 requests after it
-succeed, also when it found no process to kill. Look for its `Killed PID` line.
+succeed, also when it found no process to kill. Look for its `Killed PID` lines.
+
+**Measured**, with worker 9107 in a process of its own: three runs, each with 20 of 20 requests
+before the kill, two `Killed PID` lines (the mock worker and the worker of the multiplexer) and
+30 of 30 after it. With all 8 mock workers in one process the kill ends every backend, so no
+request after it can succeed: that run had 20 of 20 before and 0 of 30 after, each of the 30
+ended at once with `no backend available: every circuit is open`, and the multiplexer still shut
+down with status 0. With `--no-supervisor` the kill ends the multiplexer itself.
 
 ### Performance overhead comparison
 
@@ -290,6 +316,48 @@ python3 assignment/test_client.py "$URL" --all
 
 This runs correctness, multiplexing, chaos, slow consumer and a soak of 120 s. Backend removal
 and the overhead comparison run only if their own flags are given as well.
+
+## Performance targets of the assignment
+
+Measured on a development machine (Apple silicon, macOS) that did other work at the time, with
+the release build and default flags.
+
+| Target | Measured | How |
+|---|---|---|
+| Chunk forwarding overhead below 500 µs at p50 and 2 ms at p99 | p50 below 100 µs, p99 below 500 µs | `mux_chunk_forward_seconds` in `/metrics`: from the read of a chunk to the end of its write to the client. Calm mock, `--all`: 92.6 % of 5363 chunks below 100 µs, 99.76 % below 500 µs, mean 66 µs. Default chaos, `--soak 600`: 76.4 % of 9788 below 100 µs, 99.1 % below 500 µs, 99.7 % below 2 ms. |
+| Throughput at saturation above 95 % of the theoretical maximum, with 2N clients | 98.5 to 99.1 % | `python3 scripts/throughput.py target/release/tts-multiplexer`: 16 clients on 8 calm workers without jitter for 90 s. 3.79 to 3.81 requests per second against 3.84. The same with `--no-standby`. |
+| Memory growth below 5 MB in 10 minutes | no growth | `--soak 600`, see "Soak test" above. |
+| Chaos survival above 95 % | 99.5 to 100 % | see "Chaos survival" above. |
+| No cross-contamination | none | `--multiplex`, 5 of 5 checks, in every `--all` run. |
+
+The time to the first chunk through the multiplexer is no longer than direct, see "Performance
+overhead comparison" above.
+
+### Where the CPU time goes
+
+![Flamegraph of the worker process at saturation](docs/flamegraph.svg)
+
+`docs/flamegraph.svg` (open the file itself in a browser to zoom and search) is the worker
+process under the load of the throughput measurement, sampled with `sample` for 60 s at 1 kHz
+from a release build with debug symbols, and drawn with `inferno`. Only samples on the CPU are
+shown, and the frames with which tokio starts its threads are cut off.
+
+- The multiplexer is idle nearly all the time: 579 of 45,648 samples per thread were on the CPU,
+  1.3 % of one core. The release build without the sampler used 0.8 s of CPU time in 90 s. What
+  limits the throughput is the service time of the workers, not the multiplexer.
+- 58 % of the CPU time is in the tasks of `dispatch`. Nearly all of it is in the 8 backend slots
+  (`connect_task`): they open a new connection and its standby for each request (TCP connect and
+  WebSocket handshake, 16 %), read the frames of the backend, and close both connections. The
+  actor that makes every scheduling decision (`Dispatcher::run`) takes about 5 %, so the single
+  thread of the design is far from being the limit.
+- 26 % is in the tasks of the client connections (`serve_client`, `client_writer`): reading
+  requests and writing the frames.
+- 15 % is the runtime itself: parking and waking threads, and the I/O and timer driver.
+- By leaf: 27 % in the system calls `sendto`, `recvfrom`, `connect`, `socket` and `close`, and
+  9 % in `bzero`. tungstenite fills the free part of its read buffer (128 KiB by default) with
+  zeros before each read. A smaller `read_buffer_size` would remove most of that. It was left
+  alone: it is 0.1 % of one core, and the forwarding time is 5 times below its target.
+- JSON (`serde_json`), metrics and logging together are below 3 %.
 
 ## Run Rust unit tests
 
