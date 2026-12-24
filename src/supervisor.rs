@@ -5,13 +5,13 @@
 //! has no connection to a backend, so what kills all who have one spares it.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use futures_util::stream::{self, BoxStream, Stream, StreamExt};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
@@ -160,20 +160,38 @@ pub fn inherited_listeners(value: &str) -> Result<(TcpListener, TcpListener), St
     Ok((adopt(clients)?, adopt(http)?))
 }
 
-/// Take over a socket that listens. To listen again changes nothing for it, keeps
-/// the connections that wait, and fails for a file or a connection.
-fn adopt(fd: RawFd) -> io::Result<TcpListener> {
-    set_cloexec(fd, true)?;
-    // SAFETY: it is open, as the call above shows, and the supervisor passed it on
-    // for this process to own. Nothing else here knows of it.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let socket = TcpSocket::from_std_stream(fd.into());
-    // `listen` would pick a port for a socket that has none.
-    if socket.local_addr()?.port() == 0 {
-        return Err(io::ErrorKind::AddrNotAvailable.into());
+/// Whether a descriptor is a TCP socket that listens. Fails if it is no socket.
+fn listens(fd: RawFd) -> io::Result<bool> {
+    // macOS has `SO_ACCEPTCONN` but does not let it be read. The first byte of what
+    // it tells of a TCP socket is the state, and 1 is `TCPS_LISTEN`.
+    #[cfg(target_vendor = "apple")]
+    let (level, name) = (libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO);
+    #[cfg(not(target_vendor = "apple"))]
+    let (level, name) = (libc::SOL_SOCKET, libc::SO_ACCEPTCONN);
+    let mut value = [0u8; size_of::<libc::c_int>()];
+    let mut len = value.len() as libc::socklen_t;
+    // SAFETY: the pointers are to `len` bytes and to `len`, which outlive the call.
+    // It fails for an `fd` that is not open or no socket.
+    match unsafe { libc::getsockopt(fd, level, name, value.as_mut_ptr().cast(), &mut len) } {
+        0 if cfg!(target_vendor = "apple") => Ok(value[0] == 1),
+        0 => Ok(value != [0; 4]),
+        _ => Err(io::Error::last_os_error()),
     }
-    // The backlog that both have from `bind_listeners`.
-    socket.listen(128)
+}
+
+/// Take over a socket that listens. Any other descriptor is left as it is: what
+/// it belongs to may still use it.
+fn adopt(fd: RawFd) -> io::Result<TcpListener> {
+    if !listens(fd)? {
+        return Err(io::Error::other("it does not listen"));
+    }
+    set_cloexec(fd, true)?;
+    // SAFETY: it is open and listens, as `listens` has shown. This process has
+    // opened no such socket itself, so it is the one that was passed on to it, and
+    // `parse_fds` has seen to it that none is taken over twice.
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
 }
 
 /// In a worker: the `signals`, and the end of the supervisor as one more, unless a
@@ -246,26 +264,27 @@ mod tests {
 
     #[tokio::test]
     async fn adopted_socket_keeps_its_port_and_what_waits_for_it() {
-        let bound = crate::server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        // Blocking, which tokio would refuse.
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = bound.local_addr().unwrap();
-        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let fd = bound.into_std().unwrap().into_raw_fd();
-        let adopted = adopt(fd).unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let adopted = adopt(bound.into_raw_fd()).unwrap();
         assert_eq!(adopted.local_addr().unwrap(), addr);
         let (_, peer) = adopted.accept().await.unwrap();
         assert_eq!(peer, client.local_addr().unwrap());
     }
 
     #[tokio::test]
-    async fn descriptor_that_is_no_listening_socket_is_refused() {
+    async fn descriptor_that_is_no_listening_socket_is_refused_and_left_open() {
         let file = std::fs::File::open("/dev/null").unwrap();
-        assert!(adopt(file.into_raw_fd()).is_err());
-        let unbound = TcpSocket::new_v4().unwrap();
-        assert!(adopt(unbound.into_raw_fd()).is_err());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_nonblocking(true).unwrap();
-        assert!(adopt(client.into_raw_fd()).is_err());
+        let bound = tokio::net::TcpSocket::new_v4().unwrap();
+        bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        for fd in [file.as_raw_fd(), client.as_raw_fd(), bound.as_raw_fd()] {
+            assert!(adopt(fd).is_err());
+            set_cloexec(fd, true).expect("it was closed");
+        }
         let not_open = RawFd::MAX;
         let error = inherited_listeners(&format!("{not_open},3")).unwrap_err();
         assert!(error.contains(&not_open.to_string()), "{error}");
